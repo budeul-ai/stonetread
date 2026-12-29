@@ -129,6 +129,24 @@ impl PyTaskHandle {
         )
     }
 
+    /// Agent keys on this task's delegation path and in reports it received.
+    #[pyo3(signature = (*, by))]
+    fn context_agents<'py>(
+        &self,
+        py: Python<'py>,
+        by: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let task = self.inner.clone();
+        let by = convert::author(by, "by")?;
+        errors::coroutine(
+            py,
+            async move { Ok(task.context_agents(&by).await?) },
+            |py, agents| {
+                Ok(PyList::new(py, agents.iter().map(stonetread::AgentKey::as_str))?.into_any())
+            },
+        )
+    }
+
     /// Return one outcome per tool call, without arguments or payloads.
     #[pyo3(signature = (*, by))]
     fn tool_outcomes<'py>(
@@ -197,6 +215,24 @@ impl PyTaskHandle {
         errors::coroutine(
             py,
             async move { Ok(task.steer(&by, &message_id, &message).await?) },
+            errors::none,
+        )
+    }
+
+    /// Deliver once per caller and conversation. Shares request IDs with `answer_once`.
+    #[pyo3(signature = (message, *, by, request_id))]
+    fn steer_once<'py>(
+        &self,
+        py: Python<'py>,
+        #[pyo3(from_py_with = convert::text_arg)] message: String,
+        by: &Bound<'py, PyAny>,
+        request_id: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let task = self.inner.clone();
+        let by = convert::author(by, "by")?;
+        errors::coroutine(
+            py,
+            async move { Ok(task.steer_once(&by, &request_id, &message).await?) },
             errors::none,
         )
     }

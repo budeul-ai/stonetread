@@ -511,7 +511,7 @@ pub(crate) fn new_run(request: &NewRun) -> Result<()> {
     )
 }
 
-fn answer(answer: &Answer) -> Result<()> {
+pub(crate) fn answer(answer: &Answer) -> Result<()> {
     answer.question_id.validate()?;
     if let AnswerKind::Reject { reason } = &answer.kind {
         check_error_text(reason)?;

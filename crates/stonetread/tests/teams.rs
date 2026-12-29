@@ -456,6 +456,14 @@ async fn peer_messages_stay_in_their_team(store: Shared, clock: ClockOffset) {
     }
 }
 
+async fn check_child_context(task: &TaskHandle) {
+    assert_eq!(
+        task.context_agents(&author()).await.unwrap(),
+        vec![AgentKey::from("lead"), AgentKey::from("mail")]
+    );
+    assert!(task.context_agents(&Author::user("other")).await.is_err());
+}
+
 /// A second assignment is a new task but reuses the child's private history.
 async fn followup_reuses_only_the_child_instance(store: Shared, clock: ClockOffset) {
     let paused = Pause::new();
@@ -476,10 +484,8 @@ async fn followup_reuses_only_the_child_instance(store: Shared, clock: ClockOffs
     let root = start(&rt, &thread).await;
     paused.entered().await;
     waiting(&root).await;
-    let instance = rt
-        .tasks(&thread)
-        .await
-        .unwrap()
+    let rows = rt.tasks(&thread).await.unwrap();
+    let instance = rows
         .into_iter()
         .find(|t| t.agent == "mail")
         .unwrap()
@@ -507,6 +513,7 @@ async fn followup_reuses_only_the_child_instance(store: Shared, clock: ClockOffs
         .find(|t| t.agent == "mail" && t.id != original.id())
         .unwrap();
     let followup = rt.task_handle(&thread, &next.id).await.unwrap();
+    check_child_context(&followup).await;
     let key = TaskInputKey::event("checks", "event");
     assert_eq!(
         followup.input_receipt(&by, key.clone()).await.unwrap(),
@@ -1466,3 +1473,5 @@ mod leads;
 mod inputs;
 #[path = "teams/lookup.rs"]
 mod lookup;
+#[path = "teams/subtree_limits.rs"]
+mod subtree_limits;

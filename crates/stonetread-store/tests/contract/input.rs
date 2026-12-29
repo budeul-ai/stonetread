@@ -1679,3 +1679,102 @@ pub async fn a4_thread_offer_rejects_wider_scope_atomically(h: &Harness) {
     assert_eq!(runs(h, "t-1").await, before);
     none(&h.store.grants(&GrantQuery::new()).await.unwrap());
 }
+
+pub async fn keyed_batch_rollback_and_replay(h: &Harness) {
+    use super::build::draft;
+    ended_on(h, "t", "r", Some(KIM), "approve", approval("approve")).await;
+    let batch = |answer: Answer| answering("t", KIM, vec![answer]).closed(ClosedQuestions::Fail);
+    let approve = Answer::approve("approve");
+    let refuse = Answer::reject("approve").reason("change of plans");
+    let accepted = std::slice::from_ref(&approve);
+    let rejected = std::slice::from_ref(&refuse);
+    let before = events(h, "t").await;
+    // An inconsistent replay proof must not be applied, even via the raw store.
+    assert_eq!(
+        h.store
+            .record_answer_once(batch(approve.clone()), "once", rejected, &quiet)
+            .await
+            .unwrap_err()
+            .code(),
+        ErrorCode::InvalidArgument
+    );
+    assert_eq!(
+        h.store
+            .record_answer_once(batch(approve.clone()), "once", accepted, &|_| vec![draft(
+                &"x".repeat(512)
+            )])
+            .await
+            .unwrap_err()
+            .code(),
+        ErrorCode::InvalidArgument
+    );
+    assert_eq!(
+        question_of(h, "t", "approve").await.status,
+        QuestionStatus::Pending
+    );
+    assert_eq!(events(h, "t").await, before);
+    none(&queued_runs(h, "t").await);
+
+    let (left, right) = tokio::join!(
+        h.store
+            .record_answer_once(batch(refuse.clone()), "once", rejected, &quiet),
+        h.second
+            .record_answer_once(batch(refuse.clone()), "once", rejected, &quiet)
+    );
+    assert_ne!(left.unwrap().is_some(), right.unwrap().is_some());
+    let after = runs(h, "t").await;
+    let probe = || input("t", KIM).closed(ClosedQuestions::Fail);
+    assert!(
+        h.second
+            .record_answer_once(probe(), "once", rejected, &quiet)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        h.second
+            .record_answer_once(probe(), "once", accepted, &quiet)
+            .await
+            .unwrap_err()
+            .code(),
+        ErrorCode::InvalidArgument
+    );
+    assert_eq!(call_of(h, "t", "approve").await.status, Rejected);
+    assert_eq!(runs(h, "t").await, after);
+}
+
+pub async fn keyed_nonblocking_replies_keep_the_submitted_type(h: &Harness) {
+    posted_and_finished(h, "t", "r", Some(KIM), "ask").await;
+    let answer = Answer::reply("ask:q1", json!(true));
+    let reply = |id: &str| {
+        input("t", KIM)
+            .closed(ClosedQuestions::Fail)
+            .reply_messages([answer_message(id, "ask:q1", "true").author(KIM)])
+    };
+    let submitted = std::slice::from_ref(&answer);
+    assert!(
+        h.store
+            .record_answer_once(reply("m1"), "response", submitted, &quiet)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let after = messages(h, "t").await;
+    assert!(
+        h.second
+            .record_answer_once(reply("m2"), "response", submitted, &quiet)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let other = [Answer::reply("ask:q1", json!("true"))];
+    assert_eq!(
+        h.second
+            .record_answer_once(reply("m2"), "response", &other, &quiet)
+            .await
+            .unwrap_err()
+            .code(),
+        ErrorCode::InvalidArgument
+    );
+    assert_eq!(messages(h, "t").await, after);
+}

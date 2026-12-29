@@ -295,6 +295,45 @@ impl Store for MemoryStore {
         })
     }
 
+    fn record_answer_once<'a>(
+        &'a self,
+        input: ThreadInput,
+        request_id: &'a str,
+        submitted: &'a [stonetread_core::Answer],
+        plan: EventPlan<'a>,
+    ) -> StoreFuture<'a, Option<InputOutcome>> {
+        Box::pin(async move {
+            let control = crate::receipt::Control::answers(&input, request_id, submitted)?;
+            self.with(|world, now| {
+                let scope = world
+                    .scopes
+                    .get(&input.scope)
+                    .and_then(|s| s.rows.parent.clone())
+                    .unwrap_or_else(|| input.scope.clone());
+                request::refuse_closed(world, &scope)?;
+                request::refuse_closed(world, &input.scope)?;
+                let closed =
+                    || stonetread_core::Error::question_not_pending(&submitted[0].question_id);
+                let parent = world.scopes.get(&scope).ok_or_else(closed)?;
+                if control.replayed(parent.rows.receipts.get(&control.key))? {
+                    return Ok(None);
+                }
+                if input.answers.is_empty() && input.messages.is_empty() {
+                    return Err(closed());
+                }
+                let outcome = input::record_input(world, now, input, plan)?;
+                // The world lock is still held. A child transaction cannot remove its owner.
+                let rows = &mut world
+                    .scopes
+                    .get_mut(&scope)
+                    .expect("locked parent scope")
+                    .rows;
+                Arc::make_mut(&mut rows.receipts).insert(control.key.clone(), control.entry());
+                Ok(Some(outcome))
+            })
+        })
+    }
+
     fn supports_delegated_approvals(&self) -> bool {
         true
     }

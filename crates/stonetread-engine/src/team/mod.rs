@@ -16,6 +16,7 @@ pub use outcomes::{TaskToolOutcome, ToolOutcomeReason};
 pub use reconciliation::RetryAccess;
 pub(crate) use reconciliation::may_read_observation;
 mod commands;
+mod context;
 mod conversation;
 mod wait;
 pub use conversation::TaskOptions;
@@ -25,6 +26,8 @@ pub(crate) use foreground::foreground_specs;
 mod leads;
 pub(crate) use leads::Leads;
 pub use leads::TaskLeadPolicyFn;
+mod limits;
+pub(crate) use limits::ChildTools;
 mod scheduler;
 mod state;
 
@@ -108,6 +111,7 @@ async fn save(
     team: &Team,
     origin: Origin<'_>,
     question: Option<&stonetread_core::Message>,
+    steer: Option<stonetread_core::TeamSteer<'_>>,
 ) -> Result<bool> {
     let previous = if record.version == 0 {
         None
@@ -146,7 +150,16 @@ async fn save(
     } else {
         result.as_ref().map(stonetread_core::TeamMessage::Answer)
     };
-    let written = if post.is_some() || (record.version == 0 && team.options.publish_result) {
+    let written = if let Some(command) = steer {
+        if origin.is_some() || post.is_some() || record.version == 0 {
+            return Err(invalid(
+                "steering requires an existing task and a host request",
+            ));
+        }
+        store
+            .save_team_with_steer(record, news, &plan, command)
+            .await?
+    } else if post.is_some() || (record.version == 0 && team.options.publish_result) {
         // Only the scheduler and the authenticated app may publish.
         if origin.is_some() {
             return Err(invalid("a worker cannot publish a task result"));
@@ -171,7 +184,7 @@ async fn update<T>(
     origin: Origin<'_>,
     edit: impl Fn(&mut Team, i64) -> Result<T>,
 ) -> Result<T> {
-    mutate(inner, root, origin, |_, team, now| {
+    mutate(inner, root, origin, None, |_, team, now| {
         let result = edit(team, now)?;
         team.resume_ready(now);
         Ok(result)
@@ -185,13 +198,16 @@ async fn mutate<T>(
     inner: &Inner,
     root: &str,
     origin: Origin<'_>,
+    steer: Option<stonetread_core::TeamSteer<'_>>,
     edit: impl Fn(&ThreadId, &mut Team, i64) -> Result<T>,
 ) -> Result<T> {
     for attempt in 0..64 {
         let (record, mut team, now) = scheduler::current(inner, root, None).await?;
         let result = edit(&record.thread, &mut team, now)?;
-        if serde_json::to_value(&team).map_err(|e| Error::store(e.to_string()))? == record.state
-            || save(inner, record, &team, origin, None).await?
+        if (steer.is_none()
+            && serde_json::to_value(&team).map_err(|e| Error::store(e.to_string()))?
+                == record.state)
+            || save(inner, record, &team, origin, None, steer).await?
         {
             return Ok(result);
         }
@@ -415,6 +431,7 @@ impl Engine {
             return Err(invalid("store does not support delegated approvals"));
         }
         let (request_id, instruction, question) = input.parts();
+        options.validate_subtrees()?;
         if let Some(timeout) = options.task_timeout
             && !(Duration::from_millis(1)..=Duration::from_hours(366 * 24)).contains(&timeout)
         {
@@ -465,7 +482,16 @@ impl Engine {
         for attempt in 0..64 {
             let mut candidate = team.clone();
             conversation::capture(&self.inner, thread, &mut candidate, question).await?;
-            if save(&self.inner, record.clone(), &candidate, origin, question).await? {
+            if save(
+                &self.inner,
+                record.clone(),
+                &candidate,
+                origin,
+                question,
+                None,
+            )
+            .await?
+            {
                 break;
             }
             if let Some(prior) = storage(&self.inner)?.team(&root).await? {

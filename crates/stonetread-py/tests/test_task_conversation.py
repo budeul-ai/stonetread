@@ -8,12 +8,45 @@ import pytest
 
 from stonetread import (
     Agent, Author, Collaboration, InvalidArgumentError, InvalidIdError, MemoryStore, Message,
-    MysqlStore, Runtime, TaskHandle, ThreadDeletedError,
+    MysqlStore, Runtime, Subagent, TaskHandle, ThreadDeletedError,
 )
 from stonetread.testing import Call, Pause, Reply, ScriptedProvider, Text
 from support.wait import wait_until
 
 OWNER = "user:sam"
+
+
+@pytest.mark.asyncio
+async def test_subtree_limits_apply_to_both_entry_points() -> None:
+    lead = Agent("lead", model="scripted:lead", collaboration=Collaboration(max_depth=3),
+                 subagents=[Subagent("desk", "Find material.")])
+    desk = Agent("desk", model="scripted:desk", subagents=[Subagent("reader", "Read a page.")])
+    worker = Agent("reader", model="scripted:reader")
+    plan = [Call("spawn_agent", {"agent": "desk", "task": "Prepare"}),
+            Call("wait_agent", {"tasks": [], "mode": "all", "timeout_ms": 30000}), Text("Done")]
+    model = ScriptedProvider().script("lead", plan * 2).script("desk", [Text("A"), Text("B")])
+    async with Runtime(store=MemoryStore(), agents=[lead, desk, worker], model_providers=[model]) as rt:
+        with pytest.raises(InvalidArgumentError):
+            await rt.start_task("a", "lead", "First", by=OWNER, request_id="one",
+                                subtree_limits={"desk": Collaboration(max_steps=0)})
+        assert await rt.tasks("a") == []
+        limits = {"desk": Collaboration(max_tasks=1, max_depth=1, max_steps=1)}
+        first = await rt.start_task("a", "lead", "First", by=OWNER, request_id="one", subtree_limits=limits)
+        assert (await first.wait()).status == "completed"
+        second = await rt.start_task_for_message(
+            "b", "lead", Message.user("Second", id="two"), by=OWNER, subtree_limits=limits,
+        )
+        assert (await second.wait()).status == "completed"
+        with pytest.raises(InvalidArgumentError):
+            await rt.start_task("a", "lead", "First", by=OWNER, request_id="one")
+    assert len(model.requests_for("desk")) == 2
+    for request in model.requests_for("desk"):
+        assert "spawn_agent" not in request.tool_names
+        assert "followup_task" not in request.tool_names
+        assert "interrupt_agent" not in request.tool_names
+        assert "close_agent" not in request.tool_names
+        assert "wait_agent" in request.tool_names
+    model.assert_done()
 
 
 def host(store: MemoryStore | MysqlStore, model: ScriptedProvider) -> Runtime:

@@ -83,6 +83,28 @@ async fn held(h: &Harness, t: &ExecutionScope, agent: &str) -> (RunHandle, Hold)
     (handle, hold)
 }
 
+// The harness wrapper implements ordinary answers but no atomic receipts.
+#[tokio::test]
+async fn unsupported_keyed_answers_never_fall_back_to_record_input() {
+    let h = Harness::memory(1).await;
+    let t = thread("room");
+    interrupted(&h, &t, "a", "1", "c1").await;
+    let worker = h.a();
+    worker.store.forget();
+    let error = worker
+        .engine
+        .answer_once(&t, "answer", vec![approve(&"c1".into())], &person("1"))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), ErrorCode::InvalidArgument);
+    assert_eq!(worker.store.count("record_input"), 0);
+    assert_eq!(
+        h.question(&t, &"c1".into()).await.status,
+        QuestionStatus::Pending
+    );
+    assert_eq!(h.runs(&t).await.len(), 1);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_answer_lets_the_queued_run_of_the_same_person_carry_on() {
     let h = Harness::memory(1).await;

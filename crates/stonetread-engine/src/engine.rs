@@ -986,17 +986,40 @@ impl Engine {
         answers: Vec<Answer>,
         by: &Author,
     ) -> Result<RunHandle> {
+        let scope = self.answer_target(scope, &answers, by).await?;
+        self.answer_in_scope(&scope, answers, by).await
+    }
+
+    /// Submit a keyed answer batch. Return only an acknowledgement, including
+    /// on replay, never a handle to another caller's private journal.
+    pub async fn answer_once(
+        &self,
+        scope: &ExecutionScope,
+        request_id: &str,
+        answers: Vec<Answer>,
+        by: &Author,
+    ) -> Result<()> {
+        let scope = self.answer_target(scope, &answers, by).await?;
+        self.answer_once_in(&scope, request_id, answers, by).await
+    }
+
+    async fn answer_target(
+        &self,
+        scope: &ExecutionScope,
+        answers: &[Answer],
+        by: &Author,
+    ) -> Result<ExecutionScope> {
         self.inner.open()?;
         let thread = scope.validate_conversation()?;
-        validate_answers(&answers)?;
+        validate_answers(answers)?;
         by.validate()?;
         self.inner.ensure_not_closed(thread).await?;
-        if let Some(delegated) = self.delegated_answers(thread, &answers).await?
+        if let Some(delegated) = self.delegated_answers(thread, answers).await?
             && let Some(first) = delegated.first()
         {
-            return self.answer_in_scope(&first.scope, answers, by).await;
+            return Ok(first.scope.clone());
         }
-        self.answer_in_scope(scope, answers, by).await
+        Ok(scope.clone())
     }
 
     /// Withdraw a pending approval when the host no longer permits the request.
@@ -1048,9 +1071,27 @@ impl Engine {
         answers: Vec<Answer>,
         by: &Author,
     ) -> Result<RunHandle> {
+        self.check_answer_run(run, &answers, by).await?;
+        self.answer_in_scope(&run.scope, answers, by).await
+    }
+
+    /// Submit keyed answers to this exact run, including a standalone run.
+    pub async fn answer_run_once(
+        &self,
+        run: &RunRef,
+        request_id: &str,
+        answers: Vec<Answer>,
+        by: &Author,
+    ) -> Result<()> {
+        self.check_answer_run(run, &answers, by).await?;
+        self.answer_once_in(&run.scope, request_id, answers, by)
+            .await
+    }
+
+    async fn check_answer_run(&self, run: &RunRef, answers: &[Answer], by: &Author) -> Result<()> {
         self.inner.open()?;
         self.run_handle(run).await?;
-        validate_answers(&answers)?;
+        validate_answers(answers)?;
         by.validate()?;
         let ids: Vec<_> = answers.iter().map(|a| a.question_id.clone()).collect();
         let questions = self
@@ -1066,7 +1107,7 @@ impl Engine {
         if let Some(missing) = ids.iter().find(|id| !owned.contains(*id)) {
             return Err(Error::question_not_pending(missing));
         }
-        self.answer_in_scope(&run.scope, answers, by).await
+        Ok(())
     }
 
     #[tracing::instrument(name="stonetread.answer",skip_all,fields(count=answers.len()))]
@@ -1094,21 +1135,8 @@ impl Engine {
             None => None,
         };
         let (input, skipped) = self
-            .inner
-            .questions
-            .prepare(OutsideInput {
-                by: Some(by.clone()),
-                answers,
-                ..OutsideInput::new(scope, ClosedQuestions::Fail)
-            })
+            .checked_answer(scope, answers, by, asked.as_ref())
             .await?;
-        // The permission callbacks can outlive an ancestor's deadline. Settle
-        // any elapsed team timers before the answer creates a grant or carrier.
-        if let Some(question) = &asked
-            && question.body.origin.task.is_some()
-        {
-            crate::team::check_task_question(&self.inner, question).await?;
-        }
         let outcome = self.inner.questions.commit(input, skipped).await?;
         let handles = queue::start_continued(&self.inner, outcome.continued).await;
         if let Some(parent) = parent {
@@ -1119,6 +1147,80 @@ impl Engine {
             Some(handle) => Ok(handle),
             None => Err(Error::question_not_pending(&first)),
         }
+    }
+
+    async fn checked_answer(
+        &self,
+        scope: &ExecutionScope,
+        answers: Vec<Answer>,
+        by: &Author,
+        asked: Option<&stonetread_core::QuestionRecord>,
+    ) -> Result<(
+        stonetread_core::ThreadInput,
+        Vec<stonetread_core::QuestionId>,
+    )> {
+        let (input, skipped) = self
+            .inner
+            .questions
+            .prepare(OutsideInput {
+                by: Some(by.clone()),
+                answers,
+                ..OutsideInput::new(scope, ClosedQuestions::Fail)
+            })
+            .await?;
+        // The permission callbacks can outlive an ancestor's deadline. Settle
+        // any elapsed team timers before the answer creates a grant or carrier.
+        if let Some(question) = asked
+            && question.body.origin.task.is_some()
+        {
+            crate::team::check_task_question(&self.inner, question).await?;
+        }
+        Ok((input, skipped))
+    }
+
+    async fn answer_once_in(
+        &self,
+        scope: &ExecutionScope,
+        request_id: &str,
+        answers: Vec<Answer>,
+        by: &Author,
+    ) -> Result<()> {
+        stonetread_core::MessageId::parse(request_id)?;
+        let first = answers
+            .first()
+            .ok_or_else(|| Error::invalid_argument("answer was given no answer"))?;
+        let asked = self
+            .inner
+            .store
+            .questions(&stonetread_core::QuestionQuery::new(scope).ids([&first.question_id]))
+            .await?
+            .into_iter()
+            .next();
+        if let Some(question) = &asked {
+            self.answer_parent(question).await?;
+        }
+        let input = match self
+            .checked_answer(scope, answers.clone(), by, asked.as_ref())
+            .await
+        {
+            Ok((input, _)) => input,
+            // Closed answers can only match a previously committed receipt.
+            // Never pass an unverified answer or message to the write path.
+            Err(error) if error.code() == stonetread_core::ErrorCode::QuestionNotPending => {
+                stonetread_core::ThreadInput::new(scope).by(by.clone())
+            }
+            Err(error) => return Err(error),
+        };
+        let plan = |moment: &stonetread_core::ThreadMoment| self.inner.translator.news(moment);
+        if let Some(outcome) = self
+            .inner
+            .store
+            .record_answer_once(input, request_id, &answers, &plan)
+            .await?
+        {
+            queue::start_continued(&self.inner, outcome.continued).await;
+        }
+        Ok(())
     }
 
     /// api.md `submit_tool_results`. One handle per run that carries on.

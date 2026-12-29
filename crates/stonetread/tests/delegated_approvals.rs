@@ -176,6 +176,9 @@ macro_rules! both {
     )*};
 }
 
+#[path = "delegated_approvals/keyed.rs"]
+mod keyed;
+
 #[path = "delegated_approvals/permissions.rs"]
 mod permissions;
 

@@ -32,6 +32,7 @@
 | 특정 run의 질문에 답하기 | `answer_run(&run.run_ref(), answers, &user)` | `answer(run, answers, by=user)` |
 | 정책 변경으로 승인 질문 한 건 철회 | [`withdraw_approval(&run.run_ref(), &question)`](permissions.md#withdraw-approval) | Rust 전용 |
 | 대화에서 질문에 답하기 | `answer(&thread, answers, &user)` | `answer(thread, answers, by=user)` |
+| 질문·답변과 요청 ID를 함께 접수 | `answer_once(&thread, request_id, answers, &user)` 또는 `answer_run_once(&run.run_ref(), request_id, answers, &user)` | `answer_once(thread_or_run, answers, by=user, request_id=request_id)` |
 | 브라우저 도구 결과 제출 | `submit_tool_results(&thread, results)` | `submit_tool_results(thread, results)` |
 
 `run()`과 `run_handle()`은 `RunHandle`을 반환한다. `run.wait()`는 해당 실행의 결과를 기다린다. 대화 run은 같은 thread의 메시지를 읽고 실행 순서를 공유한다. 독립 작업은 고유한 루트 ID로 이력을 구분한다. 접수 응답이 유실될 수 있는 작업은 호출 전에 `run_id`를 정한 뒤 재시도할 때 같은 입력과 ID를 사용한다. [실행 범위와 재접속](../components/runtime.mdx)
@@ -51,6 +52,7 @@
 | 기존 작업 열기 | `task_handle(&thread, task_id)` | `task_handle(thread, task_id)` |
 | 원 요청 ID로 최초 작업만 조회 | `task_for_request(&thread, request_id, &by)` | `task_for_request(thread, request_id, by)` |
 | 진행 중인 작업에 지시 추가 | `task.steer(&user, message_id, text)` | `task.steer(text, by=user, message_id=message_id)` |
+| 같은 사용자의 대화 전체에서 요청 ID를 확인하고 지시 추가 | `task.steer_once(&user, request_id, text)` | `task.steer_once(text, by=user, request_id=request_id)` |
 | [서버가 확인한 외부 알림 전달](collaboration.md#task-inputs) | `task.deliver_event(&user, TaskEvent::new(source, event_id, reference)?)` | `task.deliver_event(by=user, source=source, event_id=event_id, reference=reference)` |
 | 지시·알림 수신 기록 조회 | `task.input_receipt(&user, TaskInputKey::steer(id))` 또는 `TaskInputKey::event(source, event_id)` | `task.input_receipt(by=user, message_id=id)` 또는 `task.input_receipt(by=user, source=source, event_id=event_id)` |
 | [입력을 예약한 실행의 상태와 응답 유무](collaboration.md#task-inputs) | `task.input_observation(&user, key)` | `task.input_observation(by=user, message_id=id)` 또는 `task.input_observation(by=user, source=source, event_id=event_id)` |

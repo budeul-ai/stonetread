@@ -92,8 +92,33 @@ impl TeamStore for MysqlStore {
     ) -> StoreFuture<'a, bool> {
         Box::pin(async move {
             crate::checks::team_record(&record)?;
-            self.retry(|| Box::pin(save(self, &record, news.clone(), plan, origin, None)))
+            self.retry(|| Box::pin(save(self, &record, news.clone(), plan, origin, None, None)))
                 .await
+        })
+    }
+
+    fn save_team_with_steer<'a>(
+        &'a self,
+        record: TeamRecord,
+        news: Vec<ThreadNews>,
+        plan: EventPlan<'a>,
+        steer: stonetread_core::TeamSteer<'a>,
+    ) -> StoreFuture<'a, bool> {
+        Box::pin(async move {
+            crate::checks::team_record(&record)?;
+            let key = crate::receipt::Control::steer(steer)?;
+            self.retry(|| {
+                Box::pin(save(
+                    self,
+                    &record,
+                    news.clone(),
+                    plan,
+                    None,
+                    None,
+                    Some(&key),
+                ))
+            })
+            .await
         })
     }
 
@@ -109,7 +134,7 @@ impl TeamStore for MysqlStore {
             if let Some(change) = result {
                 crate::checks::team_message(&record, change)?;
             }
-            self.retry(|| Box::pin(save(self, &record, news.clone(), plan, None, result)))
+            self.retry(|| Box::pin(save(self, &record, news.clone(), plan, None, result, None)))
                 .await
         })
     }
@@ -135,13 +160,19 @@ async fn save(
     plan: EventPlan<'_>,
     origin: Option<(&stonetread_core::RunRef, u32)>,
     publication: Option<TeamMessage<'_>>,
+    control: Option<&crate::receipt::Control>,
 ) -> Res<bool> {
     let scope = ExecutionScope::from(&record.thread);
     let mut tx = Tx::scope_or_new(store, &scope).await?;
     let result = async {
         // Stop and cleanup revisions are still needed after archival.
-        if record.version == 0 || tx.scope.deleted || publication.is_some() {
+        if record.version == 0 || tx.scope.deleted || publication.is_some() || control.is_some() {
             tx.refuse_closed()?;
+        }
+        if let Some(key) = control
+            && key.replayed(super::input::read_entry(&mut tx, &key.key).await?.as_ref())?
+        {
+            return Ok(true);
         }
         if let Some(TeamMessage::Question { seq, .. }) = publication
             && tx.scope.last_message_seq.checked_add(1) != Some(seq)
@@ -198,6 +229,9 @@ async fn save(
         };
         if updated.rows_affected() != 1 {
             return Ok(false);
+        }
+        if let Some(key) = control {
+            super::input::save_receipt(&mut tx, &key.key, &key.entry()).await?;
         }
         if let Some(change) = publication {
             let stored = match change {

@@ -227,7 +227,8 @@ impl Team {
             job.input.clear();
             job.step_keys.clear();
             job.mailbox.clear();
-            job.read.clear();
+            // Each child belongs to one parent. Keep this bounded set of IDs
+            // so a retained report can still be checked after truncation.
             job.view.progress.clear();
             if job.view.id != root {
                 job.view.instruction =
@@ -433,10 +434,12 @@ mod tests {
             let id = format!("root.{n}");
             child.view.id.clone_from(&id);
             child.view.instance_id.clone_from(&id);
+            team.job_mut("root").expect("root").read.insert(id.clone());
             team.jobs.insert(id, child.clone());
         }
         team.storage_failure("root");
         assert_eq!(team.jobs["root"].view.status, TaskStatus::Failed);
+        assert_eq!(team.jobs["root"].read.len(), 255);
         assert!(
             team.jobs["root.1"]
                 .view

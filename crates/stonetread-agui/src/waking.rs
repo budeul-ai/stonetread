@@ -105,6 +105,27 @@ impl TeamStore for Waking {
         })
     }
 
+    fn save_team_with_steer<'a>(
+        &'a self,
+        record: TeamRecord,
+        news: Vec<ThreadNews>,
+        plan: EventPlan<'a>,
+        steer: stonetread_core::TeamSteer<'a>,
+    ) -> StoreFuture<'a, bool> {
+        Box::pin(async move {
+            let scope = ExecutionScope::from(&record.thread);
+            let publish = !news.is_empty();
+            let saved = self
+                .team_backend()?
+                .save_team_with_steer(record, news, plan, steer)
+                .await?;
+            if saved && publish {
+                self.tailer.wake(&scope);
+            }
+            Ok(saved)
+        })
+    }
+
     fn save_team_with_message<'a>(
         &'a self,
         record: TeamRecord,
@@ -236,6 +257,26 @@ impl Store for Waking {
         Box::pin(async move {
             let result = self.inner.record_input(input, plan).await;
             self.woke(&thread_id, result)
+        })
+    }
+
+    fn record_answer_once<'a>(
+        &'a self,
+        input: ThreadInput,
+        request_id: &'a str,
+        submitted: &'a [stonetread_core::Answer],
+        plan: EventPlan<'a>,
+    ) -> StoreFuture<'a, Option<InputOutcome>> {
+        let scope = input.scope.clone();
+        Box::pin(async move {
+            let outcome = self
+                .inner
+                .record_answer_once(input, request_id, submitted, plan)
+                .await?;
+            if outcome.is_some() {
+                self.tailer.wake(&scope);
+            }
+            Ok(outcome)
         })
     }
 

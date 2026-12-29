@@ -408,6 +408,27 @@ fn task_leads(
     Ok(builder)
 }
 
+fn task_options(
+    skills: &Bound<'_, PyAny>,
+    task_timeout: Option<&Bound<'_, PyAny>>,
+    subtree_limits: Option<&Bound<'_, PyDict>>,
+) -> PyResult<stonetread::TaskOptions> {
+    let mut options = stonetread::TaskOptions::new().skills(convert::strings(skills, "skills")?);
+    if let Some(timeout) = convert::opt_duration(task_timeout, "task_timeout")? {
+        options = options.task_timeout(timeout);
+    }
+    if let Some(limits) = subtree_limits {
+        for (agent, policy) in limits.copy()?.iter() {
+            let policy = policy.cast::<crate::tasks::PyCollaboration>()?;
+            options = options.subtree_limits(
+                convert::name(&agent, "subtree agent")?,
+                policy.get().value.clone(),
+            );
+        }
+    }
+    Ok(options)
+}
+
 /// Bind the runtime's providers, agents, Python callbacks and shared data.
 /// A setting left as `None` keeps the Rust builder's default.
 fn builder_from(
@@ -832,6 +853,34 @@ fn client_tools_from(py: Python<'_>, tools: &Bound<'_, PyAny>) -> PyResult<Vec<a
     Ok(specs)
 }
 
+enum AnswerTarget {
+    Thread(ThreadId),
+    Run(RunRef),
+}
+
+fn answer_batch(
+    thread: &Bound<'_, PyAny>,
+    answers: &Bound<'_, PyAny>,
+) -> PyResult<(AnswerTarget, Vec<stonetread::Answer>)> {
+    let target = if let Ok(id) = thread.cast::<PyString>() {
+        AnswerTarget::Thread(thread_id(id.to_str()?))
+    } else {
+        AnswerTarget::Run(run_ref_of(thread)?)
+    };
+    let mut list = Vec::new();
+    for answer in answers.try_iter()? {
+        let answer = answer?;
+        let answer = answer.cast::<PyAnswer>().map_err(|_| {
+            PyTypeError::new_err(format!(
+                "answers is a list of Answer (Answer.approve(..), .reject(..), .reply(..)), not {}",
+                type_name(&answer)
+            ))
+        })?;
+        list.push(answer.get().value.clone());
+    }
+    Ok((target, list))
+}
+
 fn run_ref_of(run: &Bound<'_, PyAny>) -> PyResult<RunRef> {
     if let Ok(handle) = run.cast::<PyRunHandle>() {
         return Ok(handle.get().handle.run_ref());
@@ -1147,7 +1196,7 @@ impl NativeRuntime {
     }
 
     #[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)] // Named Python options.
-    #[pyo3(signature = (thread, agent, instruction, by, request_id, *, inherit_context, publish_result, reply_to, refuse_questions, reuse_thread_grants, skills, task_timeout=None))]
+    #[pyo3(signature = (thread, agent, instruction, by, request_id, *, inherit_context, publish_result, reply_to, refuse_questions, reuse_thread_grants, skills, task_timeout=None, subtree_limits=None))]
     fn start_task<'py>(
         &self,
         py: Python<'py>,
@@ -1163,18 +1212,15 @@ impl NativeRuntime {
         reuse_thread_grants: bool,
         skills: &Bound<'py, PyAny>,
         task_timeout: Option<&Bound<'py, PyAny>>,
+        subtree_limits: Option<&Bound<'py, PyDict>>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let mut options = stonetread::TaskOptions::new()
-            .skills(convert::strings(skills, "skills")?)
+        let mut options = task_options(skills, task_timeout, subtree_limits)?
             .inherit_context(inherit_context)
             .publish_result(publish_result)
             .refuse_questions(refuse_questions)
             .reuse_thread_grants(reuse_thread_grants);
         if let Some(seq) = reply_to {
             options = options.reply_to(seq);
-        }
-        if let Some(timeout) = convert::opt_duration(task_timeout, "task_timeout")? {
-            options = options.task_timeout(timeout);
         }
         let thread = thread_id(thread);
         let by = author(by, "by")?;
@@ -1198,7 +1244,7 @@ impl NativeRuntime {
     }
 
     #[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)] // Named Python options.
-    #[pyo3(signature = (thread, agent, message, by, *, inherit_context, publish_result, refuse_questions, reuse_thread_grants, skills, task_timeout=None))]
+    #[pyo3(signature = (thread, agent, message, by, *, inherit_context, publish_result, refuse_questions, reuse_thread_grants, skills, task_timeout=None, subtree_limits=None))]
     fn start_task_for_message<'py>(
         &self,
         py: Python<'py>,
@@ -1212,16 +1258,13 @@ impl NativeRuntime {
         reuse_thread_grants: bool,
         skills: &Bound<'py, PyAny>,
         task_timeout: Option<&Bound<'py, PyAny>>,
+        subtree_limits: Option<&Bound<'py, PyDict>>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let mut options = stonetread::TaskOptions::new()
-            .skills(convert::strings(skills, "skills")?)
+        let options = task_options(skills, task_timeout, subtree_limits)?
             .inherit_context(inherit_context)
             .publish_result(publish_result)
             .refuse_questions(refuse_questions)
             .reuse_thread_grants(reuse_thread_grants);
-        if let Some(timeout) = convert::opt_duration(task_timeout, "task_timeout")? {
-            options = options.task_timeout(timeout);
-        }
         let thread = thread_id(thread);
         let by = author(by, "by")?;
         let input = convert::message_from_py(message)?;
@@ -1504,37 +1547,48 @@ impl NativeRuntime {
         answers: &Bound<'py, PyAny>,
         by: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        enum Target {
-            Thread(ThreadId),
-            Run(RunRef),
-        }
-        let target = if let Ok(id) = thread.cast::<PyString>() {
-            Target::Thread(thread_id(id.to_str()?))
-        } else {
-            Target::Run(run_ref_of(thread)?)
-        };
-        let mut list = Vec::new();
-        for answer in answers.try_iter()? {
-            let answer = answer?;
-            let answer = answer.cast::<PyAnswer>().map_err(|_| {
-                PyTypeError::new_err(format!(
-                    "answers is a list of Answer (Answer.approve(..), .reject(..), .reply(..)), not {}",
-                    type_name(&answer)
-                ))
-            })?;
-            list.push(answer.get().value.clone());
-        }
+        let (target, list) = answer_batch(thread, answers)?;
         let by = author(by, "by")?;
         let runtime = self.rt(py)?;
         errors::awaitable(
             py,
             async move {
                 Ok(match target {
-                    Target::Thread(thread) => runtime.answer(&thread, list, &by).await?,
-                    Target::Run(run) => runtime.answer_run(&run, list, &by).await?,
+                    AnswerTarget::Thread(thread) => runtime.answer(&thread, list, &by).await?,
+                    AnswerTarget::Run(run) => runtime.answer_run(&run, list, &by).await?,
                 })
             },
             handle_to_py,
+        )
+    }
+
+    fn answer_once<'py>(
+        &self,
+        py: Python<'py>,
+        thread: &Bound<'py, PyAny>,
+        answers: &Bound<'py, PyAny>,
+        by: &Bound<'py, PyAny>,
+        request_id: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let (target, list) = answer_batch(thread, answers)?;
+        let by = author(by, "by")?;
+        let runtime = self.rt(py)?;
+        errors::awaitable(
+            py,
+            async move {
+                match target {
+                    AnswerTarget::Thread(thread) => {
+                        runtime.answer_once(&thread, &request_id, list, &by).await?;
+                    }
+                    AnswerTarget::Run(run) => {
+                        runtime
+                            .answer_run_once(&run, &request_id, list, &by)
+                            .await?;
+                    }
+                }
+                Ok(())
+            },
+            errors::none,
         )
     }
 

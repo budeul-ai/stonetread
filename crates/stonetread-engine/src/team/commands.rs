@@ -113,9 +113,7 @@ impl Team {
         now: i64,
     ) -> Result<Value> {
         let parent = self.job(id)?;
-        if parent.depth >= self.policy.max_depth
-            || self.jobs.len() >= self.policy.max_tasks as usize
-        {
+        if !self.capacity(parent)?.spawn {
             return Err(invalid("team size or depth limit reached"));
         }
         let followup = exec.name == "followup_task";
@@ -429,7 +427,7 @@ pub(crate) async fn guard(live: &Live) -> Result<(), Exit> {
 }
 
 /// Yield for a wait or a message, otherwise reserve a model step for the whole team.
-pub(crate) async fn before_step(live: &Live) -> Result<bool, Exit> {
+pub(crate) async fn before_step(live: &mut Live) -> Result<bool, Exit> {
     let record = &live.owned.record;
     let Some(link) = &record.request.team else {
         return Ok(false);
@@ -445,11 +443,12 @@ pub(crate) async fn before_step(live: &Live) -> Result<bool, Exit> {
             |team, now| {
                 let j = team.job(&link.task)?;
                 if j.run != record.run_id || j.view.status.is_terminal() || j.deadline <= now {
-                    return Ok(true);
+                    return Ok(None);
                 }
                 if j.waiting.is_some() || !j.mailbox.is_empty() {
-                    return Ok(true);
+                    return Ok(None);
                 }
+                let capacity = team.capacity(j)?;
                 if !j.step_keys.contains(&key) {
                     let settings = &live.owned.settings;
                     if let Some(limit) = settings.operation_max_tokens {
@@ -468,10 +467,13 @@ pub(crate) async fn before_step(live: &Live) -> Result<bool, Exit> {
                     if team.steps >= max_steps {
                         return Err(crate::budget::exhausted("team model step"));
                     }
+                    if !capacity.step {
+                        return Err(crate::budget::exhausted("subtree model step"));
+                    }
                     team.steps += 1;
                     team.job_mut(&link.task)?.step_keys.insert(key.clone());
                 }
-                Ok(false)
+                Ok(Some(team.child_tools(&link.task, capacity.spawn)))
             },
         )
     })
@@ -505,5 +507,9 @@ pub(crate) async fn before_step(live: &Live) -> Result<bool, Exit> {
             return Err(Exit::Lost);
         }
     }
-    result
+    let Some(child_tools) = result? else {
+        return Ok(true);
+    };
+    live.table.child_tools = child_tools;
+    Ok(false)
 }
