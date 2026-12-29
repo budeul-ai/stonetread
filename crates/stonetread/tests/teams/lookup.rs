@@ -89,6 +89,7 @@ async fn lookup_by_request(store: Shared, clock: ClockOffset) {
         .delete_thread(&ExecutionScope::from(&t), &|_| vec![])
         .await
         .unwrap();
+    assert!(matches!(b.context_agents(&by).await, Err(e) if e.code() == ErrorCode::ThreadDeleted));
     for request in [key, "never-submitted"] {
         let result = next.task_for_request(&t, request, &by).await;
         assert!(matches!(result, Err(e) if e.code() == ErrorCode::ThreadDeleted));

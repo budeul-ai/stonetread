@@ -362,7 +362,7 @@ pub(super) async fn current(
         }
         // This revision contains only transitions proven by committed run
         // records. Reload on either success or conflict before applying edits.
-        save(inner, row, &team, None, None).await?;
+        save(inner, row, &team, None, None, None).await?;
     }
     Err(Error::store("too much contention while settling a task"))
 }
@@ -492,7 +492,7 @@ pub(super) async fn reconcile(inner: &Arc<Inner>, root: &str) -> Result<()> {
         }
         if inner
             .health
-            .with_deadline(save(inner, row, &team, None, None))
+            .with_deadline(save(inner, row, &team, None, None, None))
             .await?
             && !team.active()
         {

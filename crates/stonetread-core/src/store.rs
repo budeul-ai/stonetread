@@ -1739,6 +1739,26 @@ pub trait Store: Send + Sync + 'static {
         plan: EventPlan<'a>,
     ) -> StoreFuture<'a, InputOutcome>;
 
+    /// Atomically record a checked answer batch and bind its request ID in the
+    /// owning conversation (or standalone root). Compare the original ordered
+    /// answers, before non-blocking replies were converted to messages.
+    /// A matching receipt returns `None`, a conflict fails. An empty checked
+    /// input only probes for a previous acceptance and must never create one.
+    /// Stores without this atomicity refuse the call.
+    fn record_answer_once<'a>(
+        &'a self,
+        _input: ThreadInput,
+        _request_id: &'a str,
+        _submitted: &'a [Answer],
+        _plan: EventPlan<'a>,
+    ) -> StoreFuture<'a, Option<InputOutcome>> {
+        Box::pin(async {
+            Err(Error::invalid_argument(
+                "store does not support keyed answers",
+            ))
+        })
+    }
+
     /// Store answers, client results and an independent plan per newly added ordinary message.
     /// Routes are resolved by the application before acquiring the scope lock. Apply the
     /// input rules (A1–A10 and C1–C4) and reserve a first run for each new ordinary message

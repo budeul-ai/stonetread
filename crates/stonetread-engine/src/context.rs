@@ -133,7 +133,13 @@ pub(crate) fn build_request(input: &ContextInput<'_>) -> (ModelRequest, Vec<Stri
     }
     messages[0] = ChatMessage::system(system_text(input, !marks.is_empty()));
     let request = ModelRequest::new(input.model, messages)
-        .tools(input.tools.iter().cloned())
+        .tools(
+            input
+                .tools
+                .iter()
+                .filter(|t| input.table.advertise(t))
+                .cloned(),
+        )
         .params(input.params.clone());
     (request, marks)
 }

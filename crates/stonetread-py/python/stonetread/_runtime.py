@@ -255,6 +255,12 @@ def _task_ids(tasks: Sequence[TaskHandle | str]) -> list[str]:
     return [t.id if isinstance(t, TaskHandle) else t for t in tasks]
 
 
+def _check_answers(answers: Sequence[Answer]) -> None:
+    if isinstance(answers, Answer):
+        raise TypeError("answers is a list: write [Answer.approve(..)]")
+    _list(answers, "answers", "Answer.approve")
+
+
 def _list(value: object, what: str, item: str) -> None:
     """A single item where a list goes is the commonest slip; say so plainly."""
     if isinstance(value, (str, bytes)) or not isinstance(value, Iterable):
@@ -892,6 +898,7 @@ class Runtime:
         inherit_context: bool = False, publish_result: bool = False, reply_to: int | None = None,
         refuse_questions: bool = False, reuse_thread_grants: bool = False,
         skills: Sequence[str] = (), task_timeout: Seconds | None = None,
+        subtree_limits: Mapping[str, Collaboration] | None = None,
     ) -> TaskHandle:
         """Start a private task. Retry with the same request_id, instruction and options.
 
@@ -902,6 +909,8 @@ class Runtime:
         independently permits use of approvals remembered in this conversation.
         skills selects instructions the app authorizes this root to read.
         These choices never authorize tool execution or grant access to children.
+        subtree_limits adds per-delegation task, relative depth and model-step
+        ceilings by agent key. All enclosing limits continue to apply.
         task_timeout sets an elapsed time limit including queueing, message
         waits and approvals. operation_timeout still bounds actual execution.
         """
@@ -910,6 +919,7 @@ class Runtime:
             inherit_context=inherit_context, publish_result=publish_result, reply_to=reply_to,
             refuse_questions=refuse_questions, reuse_thread_grants=reuse_thread_grants,
             skills=skills, task_timeout=task_timeout,
+            subtree_limits=None if subtree_limits is None else dict(subtree_limits),
         )
 
     async def start_task_for_message(
@@ -917,16 +927,18 @@ class Runtime:
         inherit_context: bool = False, publish_result: bool = False,
         refuse_questions: bool = False, reuse_thread_grants: bool = False,
         skills: Sequence[str] = (), task_timeout: Seconds | None = None,
+        subtree_limits: Mapping[str, Collaboration] | None = None,
     ) -> TaskHandle:
         """Atomically admit a public question with its private task.
 
-        Retry with the original message and selected skills. Approval and timeout options apply to
-        the task tree in the same way as in start_task.
+        Retry with the original message, selected skills and subtree_limits.
+        The same task tree limits as in start_task apply.
         """
         return await self._rt().start_task_for_message(
             thread, agent, message, by, inherit_context=inherit_context, publish_result=publish_result,
             refuse_questions=refuse_questions, reuse_thread_grants=reuse_thread_grants,
             skills=skills, task_timeout=task_timeout,
+            subtree_limits=None if subtree_limits is None else dict(subtree_limits),
         )
 
     async def wait_tasks(
@@ -1107,11 +1119,21 @@ class Runtime:
         private continuation. A closed question raises QuestionNotPendingError.
         If by cannot answer, AnswerNotAllowedError is raised before writing.
         """
-        if isinstance(answers, Answer):
-            raise TypeError("answers is a list: write [Answer.approve(..)]")
-        _list(answers, "answers", "Answer.approve")
+        _check_answers(answers)
         handle: RunHandle = await self._rt().answer(thread, answers, by)
         return handle
+
+    async def answer_once(
+        self, thread: str | RunHandle | RunRef, answers: Sequence[Answer], *, by: str | Author, request_id: str,
+    ) -> None:
+        """Accept a decision once per caller and conversation or standalone run.
+        Repeat the exact answer batch after a lost response. Reusing this ID for
+        different input, including task.steer_once, raises InvalidArgumentError.
+        This only acknowledges acceptance. Use the task handle or a run
+        observer for completion. The original interrupted run stays final.
+        """
+        _check_answers(answers)
+        await self._rt().answer_once(thread, answers, by, request_id)
 
     async def submit_tool_results(self, thread: str, results: Sequence[ClientToolResult]) -> list[RunHandle]:
         """Hands in client tool results. Returns one handle per run that carries on. A second

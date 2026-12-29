@@ -114,6 +114,12 @@ async fn exercise(
             .task_handle(&thread, question.origin.task.as_deref().context("origin")?)
             .await?;
         ensure!(child.id() != root.id());
+        // No report yet. Only the desk's own path includes both roles.
+        ensure!(root.context_agents(account).await? == [AgentKey::from("lead")]);
+        ensure!(
+            child.context_agents(account).await?
+                == [AgentKey::from("desk"), AgentKey::from("lead")]
+        );
         if action == "withdraw" {
             active.store(false, Ordering::Release);
         }
@@ -148,6 +154,10 @@ async fn exercise(
             ensure!(child.reconcile_retry(account, &target, &receipt).await?);
         }
         ensure!(root.wait().await?.status == TaskStatus::Completed);
+        // Recheck these roles against current access before using the desk's report.
+        ensure!(
+            root.context_agents(account).await? == [AgentKey::from("desk"), AgentKey::from("lead")]
+        );
         let calls = child.tool_outcomes(account).await?;
         ensure!(calls.len() == 2 && calls[0].status == stonetread::ToolCallStatus::Succeeded);
         let expected = match action {

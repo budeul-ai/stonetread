@@ -43,7 +43,7 @@
 pub mod agent;
 mod collaboration;
 pub use collaboration::{
-    Collaboration, TaskSource, TaskStatus, TeamLink, TeamMessage, TeamRecord, TeamStore,
+    Collaboration, TaskSource, TaskStatus, TeamLink, TeamMessage, TeamRecord, TeamSteer, TeamStore,
 };
 pub mod dispatch;
 pub use dispatch::{

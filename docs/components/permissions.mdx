@@ -128,6 +128,34 @@ assert (await continued.wait()).text == "공유했습니다."
 - **승인 재사용.** 다음 호출의 Agent·키·계정·요청자와 실행 범위가 일치해야 한다. 기억을 제안하지 않은 질문에 `remember`를 보내면 `REMEMBER_NOT_OFFERED`다. 현재 호출 정책이 거절하면 저장된 Grant도 사용할 수 없다. [Permission 설계](../design/permissions.md)
 - Rust에서 여러 독립 Task가 같은 대화의 특정 자원에 대한 승인만 재사용하려면 `TaskOptions::reuse_resource_grants(true)`와 `RememberOffer::for_resource`를 함께 사용한다. [자원 승인 예제](../design/permissions.md#resource-grants)
 
+### 웹 요청을 재전송할 때
+
+응답을 받기 전에 연결이 끊기면 같은 사용자, 질문, 결정과 요청 ID로 다시 제출한다.
+[좌석 예약 예제](../../examples/handbook/src/bin/keyed-input.rs)는 첫 예약의 승인을 재전송한 뒤
+같은 ID가 다른 예약의 승인이나 추가 지시에 쓰이지 않는지 확인한다.
+
+```rust
+let answer = Answer::approve(&question.id);
+runtime.answer_once(&room, &request_id, [answer], &by).await?;
+```
+
+- `answer_once`는 대화의 질문과 위임한 업무의 질문에 답한다. 특정 실행이나 대화 없는 독립 실행은 `answer_run_once(&run, &request_id, answers, &by)`를 쓴다.
+- `task.steer_once(&by, &request_id, &text)`는 지정한 Task에 추가 지시를 보낸다. 같은 사용자의 같은 대화에서는 모든 Root Task와 Child Task, 승인·입력·추가 지시가 요청 ID를 공유한다. 독립 실행은 같은 루트의 후속 실행끼리 공유한다.
+- 성공한 요청의 정확한 재제출은 `Ok(())`로 확인한다. 질문과 순서, 동의 범위, 답변, 지시 대상이나 내용을 바꾸면 거절한다. 새 ID로 이미 닫힌 질문에 답하면 `QUESTION_NOT_PENDING`이다. 응답 권한 부족과 잘못된 입력처럼 접수 전에 실패한 시도는 ID를 사용하지 않는다.
+- 호스트가 현재 사용자의 신원과 접근 범위를 검사하고 실제로 선택한 질문의 ID를 사용한다. 새로 열린 질문으로 자동 교체하지 않는다. 재접수 확인은 실행 권한을 부여하거나 철회된 권한을 복원할 수 없다.
+- 기본 Memory와 MySQL 저장소가 이 기능을 지원한다. 사용자 정의 저장소는 입력과 영수증을 원자적으로 저장하는 메서드를 구현해야 한다. 미지원 저장소는 실행 전에 거절한다. 기존 `answer`, `answer_run`, `steer`나 업무 접수 ID는 이 요청 ID를 예약하지 않는다.
+
+Python도 `answer_once`로 응답한다. 첫 인자로 대화 ID나 `RunHandle`, `RunRef`를 받는다. 대화 없는 Run은 핸들 또는 참조로 지정한다.
+
+```python
+await runtime.answer_once(room, [Answer.approve(question.id)], by=owner, request_id=decision_id)
+await task.steer_once("Check the second seat.", by=owner, request_id=edit_id)
+```
+
+```sh
+cargo run --locked --manifest-path examples/handbook/Cargo.toml --bin keyed-input
+```
+
 ## 독립 Task의 승인과 거절 확인하기 {#task-approval}
 
 메일 Agent가 같은 차례에 `send_mail`을 두 번 호출한다. 예제에서는 사용자가 팀 주소만 허용하고 손님 주소를 거절한다. 실제 메일은 보내지 않는다. Task는 `completed`로 끝나지만 `tool_outcomes`에는 서로 다른 호출 ID로 성공과 거절이 각각 한 건 남는다.

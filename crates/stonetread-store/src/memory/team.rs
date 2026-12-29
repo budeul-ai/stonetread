@@ -50,7 +50,20 @@ impl TeamStore for MemoryStore {
         plan: EventPlan<'a>,
         origin: Option<(&'a stonetread_core::RunRef, u32)>,
     ) -> StoreFuture<'a, bool> {
-        Box::pin(async move { self.save_team_revision(record, news, plan, origin, None) })
+        Box::pin(async move { self.save_team_revision(record, news, plan, origin, None, None) })
+    }
+
+    fn save_team_with_steer<'a>(
+        &'a self,
+        record: TeamRecord,
+        news: Vec<ThreadNews>,
+        plan: EventPlan<'a>,
+        steer: stonetread_core::TeamSteer<'a>,
+    ) -> StoreFuture<'a, bool> {
+        Box::pin(async move {
+            let key = crate::receipt::Control::steer(steer)?;
+            self.save_team_revision(record, news, plan, None, None, Some(&key))
+        })
     }
 
     fn save_team_with_message<'a>(
@@ -60,7 +73,7 @@ impl TeamStore for MemoryStore {
         plan: EventPlan<'a>,
         result: Option<TeamMessage<'a>>,
     ) -> StoreFuture<'a, bool> {
-        Box::pin(async move { self.save_team_revision(record, news, plan, None, result) })
+        Box::pin(async move { self.save_team_revision(record, news, plan, None, result, None) })
     }
 
     fn admit_team_run<'a>(
@@ -104,6 +117,7 @@ impl MemoryStore {
         plan: EventPlan<'_>,
         origin: Option<(&stonetread_core::RunRef, u32)>,
         result: Option<TeamMessage<'_>>,
+        control: Option<&crate::receipt::Control>,
     ) -> stonetread_core::Result<bool> {
         crate::checks::team_record(&record)?;
         if let Some(change) = result {
@@ -115,9 +129,20 @@ impl MemoryStore {
             if let Err(error) = request::refuse_closed(world, &scope)
                 && (record.version == 0
                     || result.is_some()
+                    || control.is_some()
                     || error.code() != stonetread_core::ErrorCode::ThreadArchived)
             {
                 return Err(error);
+            }
+            if let Some(key) = control
+                && key.replayed(
+                    world
+                        .scopes
+                        .get(&scope)
+                        .and_then(|s| s.rows.receipts.get(&key.key)),
+                )?
+            {
+                return Ok(true);
             }
             // Only a live writer may retry a revision conflict.
             if let Some((run, attempt)) = origin {
@@ -158,6 +183,10 @@ impl MemoryStore {
                     news.push(ThreadNews::Messages {
                         messages: vec![stored],
                     });
+                }
+                if let Some(key) = control {
+                    std::sync::Arc::make_mut(&mut tx.rows.receipts)
+                        .insert(key.key.clone(), key.entry());
                 }
                 if !news.is_empty() {
                     tx.tell(plan, news)?;

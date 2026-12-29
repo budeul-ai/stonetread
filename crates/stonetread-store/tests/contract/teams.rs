@@ -665,3 +665,50 @@ pub async fn parity_a_late_finish_cannot_restore_a_purged_childs_state(h: &Harne
         .unwrap();
     assert!(heads[0].deleted_at.is_some());
 }
+
+pub async fn keyed_steering_lost_revision_does_not_claim_the_id(h: &Harness) {
+    use stonetread_core::{Author, TeamSteer};
+    let a = h.store.team_store().unwrap();
+    let b = h.second.team_store().unwrap();
+    let seed = team("room", "first");
+    assert!(a.save_team(seed, vec![], &quiet).await.unwrap());
+    let stale = b.team("first").await.unwrap().unwrap();
+    assert!(a.save_team(stale.clone(), vec![], &quiet).await.unwrap());
+    let by = Author::new(KIM);
+    let old = TeamSteer {
+        by: &by,
+        request_id: "edit",
+        target: "first",
+        text: "old",
+    };
+    assert!(
+        !b.save_team_with_steer(stale, vec![], &quiet, old)
+            .await
+            .unwrap()
+    );
+    let mut current = a.team("first").await.unwrap().unwrap();
+    current.state["mailbox"] = json!(["new"]);
+    let new = TeamSteer { text: "new", ..old };
+    assert!(
+        a.save_team_with_steer(current.clone(), vec![], &quiet, new)
+            .await
+            .unwrap()
+    );
+    let saved = b.team("first").await.unwrap().unwrap();
+    assert!(
+        b.save_team_with_steer(current, vec![], &quiet, new)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        b.save_team_with_steer(saved.clone(), vec![], &quiet, old)
+            .await
+            .unwrap_err()
+            .code(),
+        ErrorCode::InvalidArgument
+    );
+    assert_eq!(
+        a.team("first").await.unwrap().unwrap().version,
+        saved.version
+    );
+}

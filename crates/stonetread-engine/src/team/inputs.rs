@@ -251,13 +251,32 @@ impl TaskHandle {
     /// Retry the same event on an uncertain response. A different reference
     /// for the same (task, source, event ID) is rejected, even after completion.
     pub async fn deliver_event(&self, by: &Author, event: TaskEvent) -> Result<TaskInputReceipt> {
-        self.deliver(by, event.key, &event.reference, None).await
+        self.deliver(by, event.key, &event.reference, None, None)
+            .await
     }
 
     /// Idempotent instruction targeted at this task. No other request can
     /// absorb it, including another request by this author in this thread.
     pub async fn steer(&self, by: &Author, message_id: &str, message: &str) -> Result<()> {
         self.steer_from(by, message_id, message, None).await
+    }
+
+    /// Like [`Self::steer`] with a request ID scoped to the sender in the
+    /// whole conversation. Other roots, follow-ups and keyed answers cannot
+    /// reuse it. Only a matching instruction at this same task may replay.
+    /// Stores without atomic input receipts refuse the call.
+    pub async fn steer_once(&self, by: &Author, request_id: &str, message: &str) -> Result<()> {
+        let text = text(message)?;
+        let key = TaskInputKey::steer(request_id);
+        key.validate()?;
+        let command = stonetread_core::TeamSteer {
+            by,
+            request_id,
+            target: &self.id,
+            text,
+        };
+        self.deliver(by, key, text, None, Some(command)).await?;
+        Ok(())
     }
 
     pub(super) async fn steer_from(
@@ -269,7 +288,7 @@ impl TaskHandle {
     ) -> Result<()> {
         let key = TaskInputKey::steer(message_id);
         key.validate()?;
-        self.deliver(by, key, text(message)?, origin).await?;
+        self.deliver(by, key, text(message)?, origin, None).await?;
         Ok(())
     }
 
@@ -279,19 +298,24 @@ impl TaskHandle {
         key: TaskInputKey,
         content: &str,
         origin: Origin<'_>,
+        steer: Option<stonetread_core::TeamSteer<'_>>,
     ) -> Result<TaskInputReceipt> {
         self.inner.open()?;
         by.validate()?;
         self.inner.ensure_not_closed(&self.thread).await?;
         let root = root_of(&self.id);
-        let receipt = mutate(&self.inner, root, origin, |thread, team, now| {
+        let receipt = mutate(&self.inner, root, origin, steer, |thread, team, now| {
             if thread != &self.thread || team.by != *by {
                 return Err(invalid("unknown task"));
             }
             // Expiry was already committed. Drain stopped runs even when the
             // new input is too late, and keep acknowledging earlier receipts.
             if team.job(&self.id)?.view.status == TaskStatus::Expired {
-                return team.receipt(&self.id, &key, Some(content));
+                let previous = team.receipt(&self.id, &key, Some(content))?;
+                if steer.is_some() && previous.is_none() {
+                    return Err(invalid("task deadline elapsed"));
+                }
+                return Ok(previous);
             }
             team.accept_input(&self.id, &key, content, now).map(Some)
         })

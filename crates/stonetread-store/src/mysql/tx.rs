@@ -224,18 +224,33 @@ impl Tx {
         store: &MysqlStore,
         key: &ExecutionScope,
     ) -> Res<Option<Self>> {
+        Self::linked_scope_for_input(store, key, false).await
+    }
+
+    /// A keyed answer writes a receipt on the owner, so serialize other
+    /// keyed submissions there before taking the journal lock.
+    pub(super) async fn linked_scope_for_input(
+        store: &MysqlStore,
+        key: &ExecutionScope,
+        write_owner: bool,
+    ) -> Res<Option<Self>> {
+        const OWNER: &str = "SELECT p.id, p.archived_at IS NOT NULL, p.deleted_at IS NOT NULL \
+             FROM st_execution_scopes t JOIN st_execution_scopes p ON p.id = t.parent_scope_id \
+             WHERE t.scope_key = ?";
         if key.standalone_root().is_none() {
             return Self::scope(store, key).await;
         }
         let mut conn = store.pool.begin().await?;
-        let owner: Option<(u64, bool, bool)> = sqlx::query_as(
-            "SELECT p.id, p.archived_at IS NOT NULL, p.deleted_at IS NOT NULL \
-             FROM st_execution_scopes t JOIN st_execution_scopes p ON p.id = t.parent_scope_id \
-             WHERE t.scope_key = ? FOR SHARE OF p",
-        )
-        .bind(key.storage_key())
-        .fetch_optional(&mut *conn)
-        .await?;
+        let mode = if write_owner {
+            "FOR UPDATE OF p"
+        } else {
+            "FOR SHARE OF p"
+        };
+        let owner: Option<(u64, bool, bool)> =
+            sqlx::query_as(sqlx::AssertSqlSafe(format!("{OWNER} {mode}")))
+                .bind(key.storage_key())
+                .fetch_optional(&mut *conn)
+                .await?;
         let Some(mut tx) = Self::scope_in(store, conn, key).await? else {
             return Ok(None);
         };

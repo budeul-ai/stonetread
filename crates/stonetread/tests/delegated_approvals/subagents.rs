@@ -400,3 +400,53 @@ both!(
     refusal_and_short_deadline_skip_the_card,
     threadless_parent_can_answer_by_child_run,
 );
+
+async fn keyed_subagent_answer_keeps_the_parent_waiting_for_the_next_question(app: App) {
+    use stonetread::RunRef;
+    app.script("lead", [delegate("mail"), Reply::text("parent done")]);
+    app.script(
+        "mail",
+        [send("one"), send("two"), Reply::text("child done")],
+    );
+    let rt = host(&app, worker()).await;
+    let parent = start(&app, &rt).await;
+    let first = interrupt(&parent).await;
+    rt.answer_once(
+        &app.thread,
+        "first",
+        [Answer::approve(&first.id)],
+        &app.user,
+    )
+    .await
+    .unwrap();
+    let second = interrupt(&parent).await;
+    let initial = RunRef::threadless(first.run_id.clone());
+    rt.answer_run_once(&initial, "first", [Answer::approve(&first.id)], &app.user)
+        .await
+        .unwrap();
+    let continuation = RunRef::standalone_child(first.run_id, second.run_id.clone());
+    let blocked = rt
+        .answer_run_once(
+            &continuation,
+            "first",
+            [Answer::approve(&second.id)],
+            &app.user,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(blocked.code(), ErrorCode::InvalidArgument);
+    assert_eq!(app.questions(&rt).await, std::slice::from_ref(&second));
+    rt.answer_once(
+        &app.thread,
+        "second",
+        [Answer::reject(second.id)],
+        &app.user,
+    )
+    .await
+    .unwrap();
+    assert_eq!(parent.wait().await.unwrap().text(), "parent done");
+    assert_eq!(app.sent().len(), 1);
+    app.finish(rt).await;
+}
+
+both!("st_keyed"; keyed_subagent_answer_keeps_the_parent_waiting_for_the_next_question);

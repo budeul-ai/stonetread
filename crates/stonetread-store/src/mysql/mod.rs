@@ -514,6 +514,28 @@ impl Store for MysqlStore {
         })
     }
 
+    fn record_answer_once<'a>(
+        &'a self,
+        input: ThreadInput,
+        request_id: &'a str,
+        submitted: &'a [stonetread_core::Answer],
+        plan: EventPlan<'a>,
+    ) -> StoreFuture<'a, Option<InputOutcome>> {
+        Box::pin(async move {
+            let key = crate::receipt::Control::answers(&input, request_id, submitted)?;
+            self.retry(|| {
+                Box::pin(input::answer_once(
+                    self,
+                    input.clone(),
+                    &key,
+                    &submitted[0].question_id,
+                    plan,
+                ))
+            })
+            .await
+        })
+    }
+
     fn supports_delegated_approvals(&self) -> bool {
         true
     }

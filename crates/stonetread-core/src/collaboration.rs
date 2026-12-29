@@ -169,6 +169,20 @@ pub enum TeamMessage<'a> {
     Answer(&'a crate::Message),
 }
 
+/// The host instruction in a checked team revision. The conversation owns the
+/// idempotency key even when the addressed task is a child.
+#[derive(Clone, Copy)]
+pub struct TeamSteer<'a> {
+    /// Authenticated sender.
+    pub by: &'a crate::Author,
+    /// Shared with keyed answers from this sender.
+    pub request_id: &'a str,
+    /// Exact task, including the suffix of a child or follow-up.
+    pub target: &'a str,
+    /// Accepted instruction before delivery.
+    pub text: &'a str,
+}
+
 /// Persistence operations needed by the collaboration scheduler. Implementations
 /// commit the parent binding and the revision check in the same transaction.
 pub trait TeamStore: Send + Sync {
@@ -222,6 +236,23 @@ pub trait TeamStore: Send + Sync {
                 ))
             }),
         }
+    }
+
+    /// Bind a steering ID and write its team revision in one transaction.
+    /// Return false on a revision conflict, true for an exact replay, and an
+    /// error for a reused key with a different target, command or content.
+    fn save_team_with_steer<'a>(
+        &'a self,
+        _record: TeamRecord,
+        _news: Vec<ThreadNews>,
+        _plan: EventPlan<'a>,
+        _steer: TeamSteer<'a>,
+    ) -> StoreFuture<'a, bool> {
+        Box::pin(async {
+            Err(Error::invalid_argument(
+                "store does not support keyed steering",
+            ))
+        })
     }
 
     /// Reserve automatic publication (no message), atomically accept a public

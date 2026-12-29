@@ -12,7 +12,7 @@ import pytest
 
 from stonetread import (
     Agent, Answer, AnswerNotAllowedError, Approval, Author, CallOrigin, Collaboration,
-    InvalidArgumentError, MemoryStore, Message, MysqlStore, PendingQuestion,
+    FinishedRun, InvalidArgumentError, MemoryStore, Message, MysqlStore, PendingQuestion,
     QuestionNotPendingError, RememberNotOfferedError, RememberOffer, Runtime, Subagent,
     TaskToolOutcome, ToolContext, agui_interrupt, tool,
 )
@@ -52,6 +52,83 @@ def test_origin_and_the_standard_interrupt_encoder() -> None:
         Runtime(delegated_approvals=1)  # type: ignore[arg-type]
 
 
+@pytest.mark.asyncio
+async def test_steering_and_answers_share_the_key() -> None:
+    deliveries: list[str] = []
+
+    @tool(approval=True)
+    def send(to: str) -> str:
+        """Deliver a letter."""
+        deliveries.append(to)
+        return "delivered"
+
+    model = ScriptedProvider([Call("send", {"to": "one"}), Call("send", {"to": "two"}), Text("done")])
+    agent = Agent("mail", model="scripted", tools=[send], collaboration=Collaboration())
+    async with asyncio.timeout(20), Runtime(
+        store=MemoryStore(), agents=[agent], model_providers=[model], delegated_approvals=True, flush_interval=0.002,
+    ) as rt:
+        first = await rt.start_task("t", "mail", "Send one", by=OWNER, request_id="one")
+        q1 = await first.wait_for_questions(by=OWNER)
+        second = await rt.start_task("t", "mail", "Send two", by=OWNER, request_id="two")
+        q2 = await second.wait_for_questions(by=OWNER)
+        assert q1 and q2
+        answer = [Answer.approve(q1[0].id)]
+        await rt.answer_once("t", answer, by=OWNER, request_id="allow")
+        await rt.answer_once("t", answer, by=Author(OWNER, "Sam"), request_id="allow")
+        assert (await first.wait()).status == "completed"
+        with pytest.raises(InvalidArgumentError):
+            await rt.answer_once("t", [Answer.approve(q2[0].id)], by=OWNER, request_id="allow")
+        with pytest.raises(InvalidArgumentError):
+            await second.steer_once("Revise", by=OWNER, request_id="allow")
+        await second.steer_once("Revise", by=OWNER, request_id="edit")
+        receipt = await second.input_receipt(by=OWNER, message_id="edit")
+        await second.steer_once("Revise", by=OWNER, request_id="edit")
+        assert receipt and receipt == await second.input_receipt(by=OWNER, message_id="edit")
+        with pytest.raises(InvalidArgumentError):
+            await second.steer_once("Cancel", by=OWNER, request_id="edit")
+        with pytest.raises(InvalidArgumentError):
+            await rt.answer_once("t", [Answer.approve(q2[0].id)], by=OWNER, request_id="edit")
+        assert await second.wait_for_questions(by=OWNER) == q2
+        await second.cancel()
+    assert deliveries == ["one"]
+    model.assert_done()
+
+
+@pytest.mark.asyncio
+async def test_keyed_conversation_and_standalone_runs_have_distinct_namespaces() -> None:
+    published: list[str | None] = []
+    done = asyncio.Event()
+
+    @tool(approval=True)
+    async def publish(ctx: ToolContext) -> str:
+        """Publish one revision."""
+        published.append(ctx.thread_id)
+        return "published"
+
+    async def observe(rt: Runtime, finished: FinishedRun) -> None:
+        if finished.outcome == "succeeded":
+            done.set()
+
+    model = ScriptedProvider([Call("publish"), Text("published")] * 2)
+    agent = Agent("desk", model="scripted", tools=[publish])
+    async with asyncio.timeout(20), Runtime(
+        store=MemoryStore(), agents=[agent], model_providers=[model],
+        observers={"completion": observe}, flush_interval=0.002,
+    ) as rt:
+        for thread in ("desk", None):
+            done.clear()
+            run = await rt.run(thread, "desk", threadless=thread is None, requested_by=OWNER)
+            [question] = (await run.wait()).interrupts
+            answers = [Answer.approve(question.id)]
+            await rt.answer_once(thread or run, answers, by=OWNER, request_id="publish")
+            await rt.answer_once(run.run_ref, answers, by=OWNER, request_id="publish")
+            with pytest.raises(InvalidArgumentError):
+                await rt.answer_once(run, [Answer.reject(question.id)], by=OWNER, request_id="publish")
+            await done.wait()
+    assert published == ["desk", None]
+    model.assert_done()
+
+
 async def mixed_decisions(store: MemoryStore | MysqlStore) -> None:
     sent: list[tuple[str, CallOrigin, str | None]] = []
 
@@ -75,6 +152,9 @@ async def mixed_decisions(store: MemoryStore | MysqlStore) -> None:
         state = await task.snapshot()
         assert state.status == "waiting_input" and not state.is_terminal()
         assert (await rt.task_usage("t", task.id, by=OWNER)).status == "waiting_input"
+        assert await task.context_agents(by=OWNER) == ["mail"]
+        with pytest.raises(InvalidArgumentError):
+            await task.context_agents(by="user:other")
         assert not await rt.questions_for("t", by="user:other")
         assert await rt.questions_for("t", by=OWNER) == questions
         assert not (await rt.snapshot("t"))["pendingQuestions"]

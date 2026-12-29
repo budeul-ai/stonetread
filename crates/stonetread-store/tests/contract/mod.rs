@@ -308,6 +308,8 @@ macro_rules! contract_tests {
                 previous_step_reply_stays_separate_when_the_agent_repeats,
             ],
             input: [
+                keyed_batch_rollback_and_replay,
+                keyed_nonblocking_replies_keep_the_submitted_type,
                 a1_a_call_that_fails_stores_nothing,
                 a3_an_input_question_takes_no_approval,
                 a3_an_approval_or_a_retry_takes_no_reply,
@@ -423,6 +425,7 @@ macro_rules! contract_tests {
             ],
             teams: [
                 parity_a_late_finish_cannot_restore_a_purged_childs_state,
+                keyed_steering_lost_revision_does_not_claim_the_id,
                 revision_guards_state_and_news,
                 publication_commits_once_with_its_revision,
                 publication_matches_the_task_and_root,

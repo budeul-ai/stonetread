@@ -3,6 +3,14 @@
 # `python -m support.parity --write` (from tests/) brings it up to date.
 
 [[pair]]
+python = "crates/stonetread-py/tests/test_delegated_approvals.py::test_steering_and_answers_share_the_key"
+rust = "crates/stonetread/tests/delegated_approvals/keyed.rs::steering_and_answers_share_the_key"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_delegated_approvals.py::test_keyed_conversation_and_standalone_runs_have_distinct_namespaces"
+rust = "crates/stonetread/tests/delegated_approvals/keyed.rs::keyed_conversation_and_standalone_runs_have_distinct_namespaces"
+
+[[pair]]
 python = "crates/stonetread-py/tests/test_tool_destinations.py::test_connection_and_destination_survive_approval"
 rust = "crates/stonetread/tests/tool_invocation/destinations.rs::connection_and_destination_survive_restart"
 
@@ -1485,3 +1493,7 @@ rust = "crates/stonetread/tests/teams/lookup.rs::lookup_by_request"
 [[pair]]
 python = "crates/stonetread-py/tests/test_definitions.py::test_a_task_selects_skill_members_without_an_ordinary_toolset"
 rust = "crates/stonetread/tests/task_skills.rs::a_message_keeps_the_same_skill_through_approval"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_task_conversation.py::test_subtree_limits_apply_to_both_entry_points"
+rust = "crates/stonetread/tests/teams/subtree_limits.rs::subtree_options_are_scoped_and_validated_before_admission"

@@ -1,11 +1,12 @@
 //! The explicit, one-way transfers between a public conversation and a private task.
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use stonetread_core::{
-    ExecutionScope, Message, MessageId, MessageQuery, Result, Role, RunId, StoredMessage, ThreadId,
+    AgentKey, Collaboration, ExecutionScope, Message, MessageId, MessageQuery, Result, Role, RunId,
+    StoredMessage, ThreadId,
 };
 
 use super::{Inner, TaskSnapshot, Team, invalid};
@@ -18,6 +19,9 @@ use super::{Inner, TaskSnapshot, Team, invalid};
     reason = "independent, opt-in settings"
 )]
 pub struct TaskOptions {
+    /// Additional limits for each delegated task with the specified agent key.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub subtree_limits: BTreeMap<AgentKey, Collaboration>,
     /// Skills selected by the host for the root task, in first-selection order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skills: Vec<String>,
@@ -45,6 +49,36 @@ impl TaskOptions {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Limit each subtree led by a delegated task of `agent`. The task itself
+    /// counts as one task at relative depth zero. Its descendants and their
+    /// follow-ups share the task and model-step budgets, even across restarts.
+    /// All enclosing limits still apply. A sibling starts its own subtree.
+    ///
+    /// Only `max_tasks`, `max_depth` and `max_steps` can be set here. Leave
+    /// messaging and shared work at their defaults. The root controls both.
+    /// Repeating a key replaces its earlier entry.
+    #[must_use]
+    pub fn subtree_limits(mut self, agent: impl Into<AgentKey>, limits: Collaboration) -> Self {
+        self.subtree_limits.insert(agent.into(), limits);
+        self
+    }
+
+    pub(super) fn validate_subtrees(&self) -> Result<()> {
+        for (agent, limits) in &self.subtree_limits {
+            agent.validate()?;
+            limits.validate()?;
+            if limits.peer_messaging
+                || limits.shared_tasks
+                || limits.max_messages != Collaboration::new().max_messages
+            {
+                return Err(invalid(
+                    "subtree limits only support task count, depth and model steps",
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Select a skill for the root's first model input and subsequent turns.
@@ -371,6 +405,13 @@ mod approval_tests {
         let original: Team = serde_json::from_value(raw).unwrap();
         assert!(!original.delegated_approvals && !original.options.reuse_thread_grants);
         assert!(!original.options.reuse_resource_grants);
+        assert!(original.options.subtree_limits.is_empty());
+        assert!(
+            serde_json::to_value(&original.options)
+                .unwrap()
+                .get("subtree_limits")
+                .is_none()
+        );
         verify_replay(&original, &team, "r").unwrap();
         for options in [
             TaskOptions::new().task_timeout(Duration::from_hours(1)),

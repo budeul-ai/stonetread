@@ -60,6 +60,13 @@ macro_rules! forward_store_methods {
                 input: $crate::ThreadInput,
                 plan: $crate::EventPlan<'a>,
             ) -> $crate::StoreFuture<'a, $crate::InputOutcome>;
+            fn record_answer_once<'a>(
+                &'a self,
+                input: $crate::ThreadInput,
+                request_id: &'a str,
+                submitted: &'a [$crate::Answer],
+                plan: $crate::EventPlan<'a>,
+            ) -> $crate::StoreFuture<'a, Option<$crate::InputOutcome>>;
             fn finish_response<'a>(
                 &'a self,
                 scope: &'a $crate::ExecutionScope,

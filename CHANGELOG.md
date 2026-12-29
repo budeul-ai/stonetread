@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.1
+
+- Set per-role delegation limits at admission with `TaskOptions::subtree_limits`. Each delegated task and its descendants share that budget. Sibling assignments can continue after a branch reaches its limit.
+- Use `TaskHandle::context_agents` to recheck the delegating roles and sources of delivered child reports before continuing a task. Applications retain control over resource access and disclosure.
+- Optionally key an answer or steering command with `Runtime::answer_once`, `Runtime::answer_run_once` or `TaskHandle::steer_once`. Memory and MySQL use the conversation's existing receipts to reject a different target or decision under the same key.
+
 ## 0.4.0
 
 - Use `AgentCatalog`, `AgentCatalogBuilder`, `toolset_provider` and `ToolsetRequest` in Rust. In Python import `AgentCatalog` and `ToolsetRequest` and pass `toolset_providers=`. The previous names were removed.

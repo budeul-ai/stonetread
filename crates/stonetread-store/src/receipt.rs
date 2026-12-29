@@ -2,7 +2,9 @@
 //! its proof; per-effect keys point to that row, keeping large history submissions linear.
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+mod control;
 mod delegated;
+pub(crate) use control::Control;
 pub(crate) use delegated::{
     Viewer, bind_end, blocks, check_end, check_pending, mixed_input, not_waiting,
 };
@@ -19,6 +21,9 @@ use stonetread_core::{
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub(crate) enum Entry {
+    Control {
+        control: String,
+    },
     Invocation {
         invocation: Box<stonetread_core::ToolInvocation>,
     },
@@ -681,7 +686,7 @@ impl Writes {
 pub(crate) fn lookup(entries: &BTreeMap<String, Entry>, key: &str) -> Result<Option<Receipt>> {
     match entries.get(key) {
         None => Ok(None),
-        Some(Entry::External(_) | Entry::Invocation { .. }) => {
+        Some(Entry::External(_) | Entry::Control { .. } | Entry::Invocation { .. }) => {
             Err(Error::internal("unexpected external receipt"))
         }
         Some(Entry::Request(receipt)) => Ok(Some(receipt.as_ref().clone())),

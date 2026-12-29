@@ -67,6 +67,8 @@ Rust와 Python 모두 같은 요청자 ID에 속한 최초 Task의 핸들을 반
 
 ### 기다리는 동안 저장소가 응답하지 않으면
 
+부모가 자식의 보고를 받은 뒤 접근 범위가 바뀔 수 있다. Rust의 `task.context_agents(&by).await?`와 Python의 `await task.context_agents(by=by)`는 현재 Task와 위임한 상위 역할, 대기에서 전달된 자식 보고의 역할 키를 중복 없이 돌려준다. 후속 작업은 같은 인스턴스가 앞서 받은 보고 출처도 포함한다. 자식은 부모가 받은 다른 자식의 보고를 상속하지 않는다. 앱은 실행 주체와 대화 접근을 확인한 뒤 이 키로 현재 권한을 대조한다. 지시문에 복사한 정보, 별도 메시지와 공유 자료에는 각각의 접근 검사가 필요하다. [공유 시설 예약 예제](../../examples/handbook/src/bin/community-hall.rs)는 승인 대기 전후의 역할 변화를 확인한다.
+
 `TaskHandle.wait`, `wait_for_questions`, `wait_tasks`와 Run의 `wait_for`는 저장소 조회에 `store_write_timeout`을 적용한다. 조회가 시간 안에 끝나지 않거나 `STORE_FAILED`가 발생하면 변경 알림이나 다음 확인 시점에 다시 읽는다. 여러 Task를 기다리면 아직 끝나지 않은 루트만 다시 조회한다. 질문 열람 권한을 판단하는 앱 콜백에는 별도의 `hook_timeout`이 적용된다.
 
 이 제한은 개별 조회의 기한이다. 앱이 기다릴 전체 시간은 호출자가 정한다. 대기를 중단해도 이미 접수된 Task는 계속된다. 선행 Task의 성공을 확인하기 전에 대기를 중단하면 후속 Run과 입력은 저장되지 않는다.
@@ -142,6 +144,39 @@ runtime = Runtime(store=store, model_providers=[model], agent_source=source,
 - `start_task`, `start_task_with`, `start_task_for_message`로 제출한 미등록 키에만 호출한다. 고정 Agent와 `task_lead`의 설정은 그대로다. 모델이 호출하는 `start_task` 도구의 대상은 미리 등록해야 한다.
 - 기본값은 거부다. 허용할 때만 Rust는 `Ok(Some(Collaboration))`, Python은 `Collaboration`을 반환한다. 거부는 각각 `Ok(None)`, `None`이다. 거부, 조회 오류, 잘못된 한도, `hook_timeout` 초과 시 새 메시지와 Task를 저장하지 않는다.
 - 재전송도 권한을 확인한다. 같은 요청이면 기존 Task를 반환하며 최초 접수 때 저장한 한도를 유지한다. 복구 워커에도 정책을 등록한다. 이미 접수한 작업의 복구는 저장한 한도를 사용하므로 권한 회수 시 앱이 해당 작업을 취소하고 resolver와 도구에서 현재 권한을 확인한다.
+
+### 위임한 업무별로 한도 정하기 {#subtree-limits}
+
+루트의 `Collaboration`은 전체 요청에 적용된다. 앱은 요청을 접수할 때 특정 Agent가 맡는 각 하위 Task에 추가 한도를 지정할 수 있다. Agent 이름은 모델이 제출한 인자에서 가져오지 않고 앱이 허용한 등록 키를 쓴다.
+
+```rust
+let options = TaskOptions::new().subtree_limits(
+    "research",
+    Collaboration::new().max_tasks(2).max_depth(1).max_steps(4),
+);
+let root = rt.start_task_with(&room, "desk", &visitor, "tonight", "관측 계획을 세워 줘", options).await?;
+```
+
+```python
+limits = {"research": Collaboration(max_tasks=2, max_depth=1, max_steps=4)}
+root = await rt.start_task(
+    room, "desk", "관측 계획을 세워 줘", by=visitor, request_id="tonight", subtree_limits=limits
+)
+```
+
+[천문대 예제](https://github.com/budeul-ai/stonetread/blob/main/examples/handbook/src/bin/observatory-limits.rs)는 연구 담당자와 기상 담당자에게 각각 일을 맡긴다. 연구 담당자는 망원경 담당자에게 한 건을 더 맡길 수 있다.
+
+| 설정 | 계산 범위 |
+| --- | --- |
+| `max_tasks(2)` | 연구 Task 자신과 그 아래 Task를 합쳐 두 건이다. 완료·취소도 포함한다. 같은 망원경 담당자에게 `followup_task`를 보내도 새 Task가 필요하므로 한도가 찬 후에는 거절한다. |
+| `max_depth(1)` | 연구 Task에서 한 단계 아래까지만 맡길 수 있다. 모든 상위 Task의 깊이 제한도 지킨다. |
+| `max_steps(4)` | 연구 Task와 그 아래 Task가 합쳐 네 번의 모델 단계를 예약할 수 있다. 승인 후 재개와 워커 교체도 동일한 한도를 공유한다. 별도 문맥 압축과 전송 재시도 횟수는 이 값으로 제한하지 않는다. |
+
+기상 담당자는 연구 담당자의 예산을 쓰지 않는다. 같은 Agent에 맡겨도 부모가 별도로 접수한 새 Task라면 별도 예산을 갖는다. 상위 Task의 사용량은 계속 누적된다. 모델 단계가 소진된 Task가 추가 단계를 요청하면 해당 Task가 실패한다.
+
+크기나 깊이 한도에 도달하면 다음 모델 요청부터 `spawn_agent`와 `followup_task`를 뺀다. 기존 자식이 있을 때만 `interrupt_agent`와 `close_agent`를 유지한다. 대기·메시지·공유 작업은 그대로 제공한다. 동시에 여러 위임이 들어오면 실제 접수 시점에 다시 한도를 확인한다.
+
+`start_task_for_message`에서도 같은 옵션을 쓴다. 동일한 요청 키로 재접수할 때 한도도 같아야 한다. 메시지·공유 작업 설정은 루트에만 지정한다. 기존 기록에는 추가 한도가 없다. 한도 옵션을 사용하기 전에 해당 저장소의 모든 실행 워커를 이를 지원하는 버전으로 교체한다.
 
 ### 두 질문을 보내고 결과 모으기
 

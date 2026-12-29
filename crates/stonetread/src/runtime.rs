@@ -635,6 +635,30 @@ impl Runtime {
             .await
     }
 
+    /// Acknowledge an answer batch exactly once, including delegated questions.
+    ///
+    /// The request ID belongs to this caller in the owning conversation. It
+    /// is shared across root and child tasks with [`crate::TaskHandle::steer_once`].
+    /// Replaying the same ordered answers returns `Ok(())` without additional
+    /// work. Changing the questions, decision, reply or remember scope fails.
+    /// A fresh request to a closed question still fails. Authorization and
+    /// all other checks are the same as for [`Self::answer`].
+    ///
+    /// Requires a store implementing atomic keyed answers.
+    pub async fn answer_once(
+        &self,
+        thread_id: &ThreadId,
+        request_id: &str,
+        answers: impl IntoIterator<Item = Answer>,
+        by: &Author,
+    ) -> Result<()> {
+        let scope = crate::ExecutionScope::from(thread_id);
+        self.inner
+            .engine
+            .answer_once(&scope, request_id, answers.into_iter().collect(), by)
+            .await
+    }
+
     /// Close one unstarted tool approval because host policy has changed.
     /// This is a trusted host action. Authorize the policy change first and
     /// use the original run and server-held question, never client input.
@@ -666,6 +690,22 @@ impl Runtime {
         self.inner
             .engine
             .answer_run(run, answers.into_iter().collect(), by)
+            .await
+    }
+
+    /// [`Self::answer_once`] restricted to questions from this exact run.
+    /// A linked private run shares its conversation's keys. An independent
+    /// run shares keys only with continuations of its standalone root.
+    pub async fn answer_run_once(
+        &self,
+        run: &RunRef,
+        request_id: &str,
+        answers: impl IntoIterator<Item = Answer>,
+        by: &Author,
+    ) -> Result<()> {
+        self.inner
+            .engine
+            .answer_run_once(run, request_id, answers.into_iter().collect(), by)
             .await
     }
 

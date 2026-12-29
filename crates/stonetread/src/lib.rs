@@ -136,7 +136,7 @@ pub use stonetread_core::model;
 /// ```
 pub mod store {
     pub use stonetread_core::store::*;
-    pub use stonetread_core::{TeamMessage, TeamRecord, TeamStore};
+    pub use stonetread_core::{TeamMessage, TeamRecord, TeamSteer, TeamStore};
 }
 
 /// The events a store keeps and the output part translates: what [`Store`]'s methods take

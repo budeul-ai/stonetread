@@ -83,6 +83,34 @@ pub(super) async fn record_input(
     tx.finish(result).await
 }
 
+pub(super) async fn answer_once(
+    store: &MysqlStore,
+    input: ThreadInput,
+    control: &crate::receipt::Control,
+    first: &QuestionId,
+    plan: EventPlan<'_>,
+) -> Res<Option<InputOutcome>> {
+    let closed = || Error::question_not_pending(first);
+    let mut tx = Tx::linked_scope_for_input(store, &input.scope, true)
+        .await?
+        .ok_or_else(closed)?;
+    let result = async {
+        tx.refuse_closed()?;
+        let owner = tx.scope.parent_id.unwrap_or(tx.scope.id);
+        if control.replayed(read_at(&mut tx, owner, &control.key).await?.as_ref())? {
+            return Ok(None);
+        }
+        if input.answers.is_empty() && input.messages.is_empty() {
+            return Err(closed().into());
+        }
+        let outcome = record_in(&mut tx, input, plan).await?;
+        save_at(&mut tx, owner, &control.key, &control.entry()).await?;
+        Ok(Some(outcome))
+    }
+    .await;
+    tx.finish(result).await
+}
+
 pub(super) async fn record_in(
     tx: &mut Tx,
     input: ThreadInput,
@@ -776,10 +804,14 @@ pub(super) async fn response_boundary(
 }
 
 pub(super) async fn save_receipt(tx: &mut Tx, key: &str, entry: &crate::receipt::Entry) -> Res<()> {
+    save_at(tx, tx.scope.id, key, entry).await
+}
+
+async fn save_at(tx: &mut Tx, scope: u64, key: &str, entry: &crate::receipt::Entry) -> Res<()> {
     sqlx::query(
         "INSERT INTO st_response_receipts (scope_id, receipt_key, receipt) VALUES (?, ?, ?)",
     )
-    .bind(tx.scope.id)
+    .bind(scope)
     .bind(key)
     .bind(Json(entry))
     .execute(&mut *tx.conn)
@@ -788,10 +820,14 @@ pub(super) async fn save_receipt(tx: &mut Tx, key: &str, entry: &crate::receipt:
 }
 
 pub(super) async fn read_entry(tx: &mut Tx, key: &str) -> Res<Option<crate::receipt::Entry>> {
+    read_at(tx, tx.scope.id, key).await
+}
+
+async fn read_at(tx: &mut Tx, scope: u64, key: &str) -> Res<Option<crate::receipt::Entry>> {
     let item: Option<Json<crate::receipt::Entry>> = sqlx::query_scalar(
         "SELECT receipt FROM st_response_receipts WHERE scope_id=? AND receipt_key=?",
     )
-    .bind(tx.scope.id)
+    .bind(scope)
     .bind(key)
     .fetch_optional(&mut *tx.conn)
     .await?;
@@ -803,7 +839,7 @@ async fn receipt(tx: &mut Tx, key: &str) -> Res<Option<crate::receipt::Receipt>>
     let mut at = key.to_owned();
     for _ in 0..2 {
         match read_entry(tx, &at).await? {
-            Some(Entry::External(_) | Entry::Invocation { .. }) => {
+            Some(Entry::External(_) | Entry::Control { .. } | Entry::Invocation { .. }) => {
                 return Err(Error::internal("unexpected external receipt").into());
             }
             Some(Entry::Request(receipt)) => return Ok(Some(*receipt)),

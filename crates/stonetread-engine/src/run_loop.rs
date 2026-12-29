@@ -356,7 +356,7 @@ async fn drive(live: &mut Live) -> Result<RunStatus, Exit> {
                 ),
             )));
         }
-        if !signals.may_start_work() {
+        if !live.owned.signals.may_start_work() {
             return Err(Exit::Lost);
         }
         let calls = step::run(live, &mut history, &mut tool_history).await?;

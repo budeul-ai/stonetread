@@ -23,6 +23,37 @@ fn deleted<T>(result: stonetread_core::Result<T>) {
     );
 }
 
+#[tokio::test]
+async fn unsupported_keyed_steering_leaves_the_mailbox_untouched() {
+    use stonetread_engine::TaskInputKey;
+    use stonetread_model_provider::scripted::Pause;
+    let pause = Pause::new();
+    let model =
+        ScriptedProvider::new().script("lead", [Reply::text("Done").pause_after(0, pause.clone())]);
+    let h = Harness::agents(1, parts(&model)).await;
+    let by = person("sam");
+    let task = h
+        .a()
+        .engine
+        .start_task(&"room".into(), "lead".into(), &by, "one", "work")
+        .await
+        .unwrap();
+    tokio::time::timeout(PATIENCE, pause.entered())
+        .await
+        .unwrap();
+    // The test wrapper accepts ordinary revisions but cannot bind a key.
+    let rejected = task.steer_once(&by, "key", "new message").await;
+    pause.release();
+    assert_eq!(rejected.unwrap_err().code(), ErrorCode::InvalidArgument);
+    assert!(
+        task.input_receipt(&by, TaskInputKey::steer("key"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(task.wait().await.unwrap().status, TaskStatus::Completed);
+}
+
 async fn task_reads_stop_at_deletion_before_purge(backend: Backend) {
     let model = ScriptedProvider::new().script("lead", [Reply::text("private answer")]);
     let Some(h) = Harness::agents_on(backend, 2, parts(&model)).await else {
