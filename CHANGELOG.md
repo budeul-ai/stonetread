@@ -2,6 +2,7 @@
 
 ## 0.4.2
 
+- When the HTTP MCP transport refreshes its tool list, it checks that the selected member still matches the accepted definition before sending. An expired listing cannot authorize another call.
 - Rust model providers can read `ModelToolContext::run_start()` to recheck access before each request. The engine supplies the caller and execution scope for conversations, standalone runs and tasks. Built-in compaction keeps that scope and is marked by `is_compaction()`.
 - A pending retry for a call that has already started now reports `ToolOutcomeReason::ResultUnknown` until the approved retry begins. A host can distinguish a lost reply from the initial approval even if a task ends before the retry question closes.
 - No store schema changes are required.
