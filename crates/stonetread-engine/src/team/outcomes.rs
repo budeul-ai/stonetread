@@ -194,14 +194,16 @@ pub(crate) async fn reason_for(
     store: &dyn Store,
     call: &ToolCallRecord,
 ) -> Result<Option<ToolOutcomeReason>> {
-    use ToolCallStatus::{AwaitingApproval, Cancelled, Denied, Expired, Failed, Rejected, Unknown};
+    use ToolCallStatus::{
+        Approved, AwaitingApproval, Cancelled, Denied, Expired, Failed, Rejected, Unknown,
+    };
     use ToolOutcomeReason as Why;
     let started = call.started_at.is_some();
-    // Initial approval has no start. After a start, the same waiting status
-    // belongs to a retry, even if the first attempt used a remembered grant.
+    // An initial approval has no start. A retry decision cannot settle the
+    // first attempt, even while a worker is picking up an approved retry.
     let reason = match call.status {
         Unknown => Some(Why::ResultUnknown),
-        AwaitingApproval | Expired | Rejected if started => Some(Why::ResultUnknown),
+        AwaitingApproval | Approved | Expired | Rejected if started => Some(Why::ResultUnknown),
         Rejected => Some(Why::UserRejected),
         Expired => Some(Why::QuestionExpired),
         Cancelled if started && call.retries == 0 => {
@@ -289,8 +291,17 @@ mod tests {
             finished_at: Some(now),
         };
         assert_eq!(reason_for(&store, &call).await.expect("old record"), None);
+        for status in [ToolCallStatus::AwaitingApproval, ToolCallStatus::Approved] {
+            call.status = status;
+            assert_eq!(
+                reason_for(&store, &call).await.expect("first approval"),
+                None
+            );
+        }
         call.started_at = Some(now);
         for status in [
+            ToolCallStatus::AwaitingApproval,
+            ToolCallStatus::Approved,
             ToolCallStatus::Rejected,
             ToolCallStatus::Expired,
             ToolCallStatus::Unknown,
