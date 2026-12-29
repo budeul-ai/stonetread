@@ -86,7 +86,7 @@ impl McpToolset {
         }
         // A listing has an independent lifetime. It is closed before the model
         // sees the tools, even if a human never answers the approval question.
-        let catalog = Box::pin(self.discover(start.agent(), caller)).await?;
+        let catalog = Box::pin(self.owner_catalog(start.agent(), caller, true)).await?;
         Ok(ToolsetListing::new(catalog.tools).revision(catalog.revision))
     }
 
@@ -166,6 +166,41 @@ impl McpToolset {
             return PermissionDecision::deny(REFUSED);
         }
         decision
+    }
+
+    pub(super) fn member(&self, tools: &[rmcp::model::Tool], name: &str) -> Option<ToolsetTool> {
+        let mut matches = tools
+            .iter()
+            .enumerate()
+            .filter(|(_, tool)| tool.name == name);
+        let (index, tool) = matches.next()?;
+        if (self.chosen.is_none() && index >= super::MAX_TOOLS) || matches.next().is_some() {
+            return None;
+        }
+        Some(self.toolset_tool(tool))
+    }
+
+    pub(super) fn check_member(
+        &self,
+        tools: &[rmcp::model::Tool],
+        name: &str,
+        cx: &ToolContext,
+    ) -> std::result::Result<(), super::Failure> {
+        let changed = || super::Failure::ToolGone("MCP tool changed or is not unique".into());
+        let current = self.member(tools, name).ok_or_else(changed)?;
+        let preparation = cx.preparation();
+        // Direct checked calls have only the adapter's gate. Engine calls
+        // carry the selected member even when no adapter gate was needed.
+        if let Some(expected) = preparation.member.as_deref() {
+            if *expected != current.for_run() {
+                return Err(changed());
+            }
+        } else if let Some(checked) = preparation.get::<Checked>()
+            && checked.tool != current
+        {
+            return Err(changed());
+        }
+        Ok(())
     }
 
     pub(super) fn still_matches(

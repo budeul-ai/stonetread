@@ -941,7 +941,7 @@ fn fitting(
                 );
                 None
             }
-            None => Some(with_description_cut(tool)),
+            None => Some(tool.for_run()),
         })
         .collect()
 }
@@ -978,23 +978,6 @@ fn left_out(toolset: &str, tool: &stonetread_core::ToolsetTool) -> Option<String
         ));
     }
     None
-}
-
-/// The tool, its description cut to `MAX_TOOLSET_DESCRIPTION_BYTES` at a character boundary,
-/// ending with a marker that says so, when it is longer.
-fn with_description_cut(tool: stonetread_core::ToolsetTool) -> stonetread_core::ToolsetTool {
-    use stonetread_core::limits::MAX_TOOLSET_DESCRIPTION_BYTES;
-    let description = tool.description();
-    if description.len() <= MAX_TOOLSET_DESCRIPTION_BYTES {
-        return tool;
-    }
-    let marker = format!(" [Cut: the description was {} bytes.]", description.len());
-    let mut end = MAX_TOOLSET_DESCRIPTION_BYTES - marker.len();
-    while !description.is_char_boundary(end) {
-        end -= 1;
-    }
-    let cut = format!("{}{marker}", &description[..end]);
-    tool.with_description(cut)
 }
 
 /// `AGENT_SETUP_FAILED` with this message.

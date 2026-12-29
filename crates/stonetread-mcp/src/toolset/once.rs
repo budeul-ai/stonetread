@@ -167,7 +167,7 @@ impl McpToolsetBuilder {
             .retry_calls(false)
             .build_inner(true)
             .map_err(|_| ToolsetCallError::NotSent("invalid MCP discovery configuration".into()))?;
-        Box::pin(set.fresh_catalog(token)).await
+        Box::pin(set.fresh_catalog(token, false)).await
     }
 
     /// Send a single, already authorized owner operation outside a runtime.

@@ -814,12 +814,17 @@ impl McpToolset {
         // An awaited connection, list refresh or queue slot may have outlived
         // the user's permission. Check each dispatch, including a second 401
         // or header negotiation attempt, before handing the request to rmcp.
-        if let (Some(call), Some(cx)) = (call, cx)
-            && !self.current(McpCheckPhase::BeforeSend, call, cx).await
-        {
-            return Err(Failure::NotSent(
-                "MCP operation no longer authorized".into(),
-            ));
+        if let (Some(call), Some(cx)) = (call, cx) {
+            if !self.current(McpCheckPhase::BeforeSend, call, cx).await {
+                return Err(Failure::NotSent(
+                    "MCP operation no longer authorized".into(),
+                ));
+            }
+            // A sibling sharing this connection could refresh the listing
+            // during the slot or permission check.
+            if let Some(latest) = conn.listing() {
+                self.check_member(&latest.tools, &call.tool, cx)?;
+            }
         }
         Ok(slot)
     }
@@ -950,7 +955,7 @@ fn rejected_reply(
 
 /// A list read in pages, with the server's cache hints.
 struct Pages {
-    /// Selected tools in server order. A run without a selection keeps the first 64.
+    /// Complete bounded response. Apply the model selection after checking all pages.
     tools: Vec<Tool>,
     /// How many tools the server listed.
     server_tools: usize,
@@ -976,17 +981,37 @@ impl McpToolset {
         look_for: Option<&str>,
     ) -> std::result::Result<(ListEntry, bool), Failure> {
         let pages = self.read_pages(key, conn, look_for).await?;
-        if conn.needs_listing() {
-            conn.replace_listing(&self.chosen, &pages.tools, pages.valid_until);
-        }
-        let entry = ListEntry::new(
+        let mut entry = ListEntry::new(
             pages.tools,
             pages.server_tools,
             conn.revision.version().to_string(),
             pages.server_limit,
         );
+        // Remember what this connection actually saw, independently of the
+        // model's selection and of whether the transport needs a preflight.
+        // A later listing can remove a member or duplicate it past the cutoff.
+        conn.replace_listing(&self.chosen, Arc::clone(&entry.tools), pages.valid_until);
+        let offered = self.run_members(&entry.tools);
+        if offered.len() != entry.tools.len() {
+            entry.tools = Arc::new(offered.into_iter().cloned().collect());
+        }
         registry().keep_list(key, &self.chosen, &entry, pages.public);
         Ok((entry, pages.saw))
+    }
+
+    // Count over every page, including names after the cutoff. Remove
+    // ambiguous entries from the original selection without filling gaps.
+    fn run_members<'a>(&self, tools: &'a [Tool]) -> Vec<&'a Tool> {
+        let mut counts = HashMap::<&str, usize>::new();
+        for tool in tools {
+            *counts.entry(&tool.name).or_default() += 1;
+        }
+        let limit = self.chosen.as_ref().map_or(MAX_TOOLS, |_| MAX_LISTED_TOOLS);
+        tools
+            .iter()
+            .take(limit)
+            .filter(|tool| self.selected(&tool.name) && counts.get(tool.name.as_ref()) == Some(&1))
+            .collect()
     }
 
     async fn read_pages(
@@ -996,23 +1021,21 @@ impl McpToolset {
         look_for: Option<&str>,
     ) -> std::result::Result<Pages, Failure> {
         let began = Instant::now();
-        self.read_selected_pages(Channel::Stateless(conn), look_for, MAX_TOOLS)
+        self.read_all_pages(Channel::Stateless(conn), look_for)
             .await
             .inspect_err(|failure| {
                 if matches!(failure, Failure::RejectedResponse(_)) {
                     registry().reject_list(key, &self.chosen, began);
-                    conn.replace_listing(&self.chosen, &[], None);
+                    conn.replace_listing(&self.chosen, Arc::default(), None);
                 }
             })
     }
 
     // Catalog inspection and runs enforce the same bounds on the entire listing.
-    // Only the default selection differs when no explicit .tools() was supplied.
-    async fn read_selected_pages(
+    async fn read_all_pages(
         &self,
         conn: Channel<'_>,
         look_for: Option<&str>,
-        default_limit: usize,
     ) -> std::result::Result<Pages, Failure> {
         let mut pages = Pages {
             tools: Vec::new(),
@@ -1067,7 +1090,7 @@ impl McpToolset {
                 }
                 pages.public &= cache_scope == CacheScope::Public;
             }
-            // Bounded in all, and only what can be offered is kept.
+            // Validate the complete list before narrowing it for a model.
             for tool in page.tools {
                 pages.server_tools += 1;
                 pages.bytes += json_size(&tool);
@@ -1083,11 +1106,7 @@ impl McpToolset {
                     )));
                 }
                 pages.saw |= look_for.is_some_and(|name| tool.name == name);
-                if (self.chosen.is_some() || pages.tools.len() < default_limit)
-                    && self.selected(&tool.name)
-                {
-                    pages.tools.push(tool);
-                }
+                pages.tools.push(tool);
             }
             if let Some(next) = page.next_cursor {
                 cursor = Some(next);
@@ -1327,20 +1346,21 @@ impl McpToolset {
         tool: &str,
         cx: &ToolContext,
     ) -> std::result::Result<(), Failure> {
-        if !conn.needs_listing() || conn.lists(&self.chosen, tool) {
+        if !conn.needs_listing() {
             return Ok(());
+        }
+        if let Some(listing) = conn.listing()
+            && listing.reusable(&self.chosen, tool)
+        {
+            return self.check_member(&listing.tools, tool, cx);
         }
         let pages = until_stopped(cx, self.read_pages(key, conn, None))
             .await
             .map_err(before_dispatch)?;
-        conn.replace_listing(&self.chosen, &pages.tools, pages.valid_until);
-        // Check this read, even when another selection refreshes the connection concurrently.
-        if !pages.tools.iter().any(|listed| listed.name == tool) {
-            return Err(Failure::ToolGone(
-                "the server does not list this tool".into(),
-            ));
-        }
-        Ok(())
+        let tools = Arc::new(pages.tools);
+        conn.replace_listing(&self.chosen, Arc::clone(&tools), pages.valid_until);
+        // Compare this very read even when it expires immediately.
+        self.check_member(&tools, tool, cx)
     }
 
     async fn call_tool(
@@ -1428,7 +1448,7 @@ impl McpToolset {
                     listed_again = true;
                     // Only the list request can be in flight here. The server refused
                     // the original call and the retry has not been sent yet.
-                    until_stopped(cx, self.read_list(&key, &conn, None))
+                    let (entry, _) = until_stopped(cx, self.read_list(&key, &conn, None))
                         .await
                         .map_err(|failure| match failure {
                             Failure::Unknown(message) => Failure::NotSent(format!(
@@ -1436,6 +1456,7 @@ impl McpToolset {
                             )),
                             other => other,
                         })?;
+                    self.check_member(&entry.tools, &call.tool, cx)?;
                 }
                 Answer::Rpc(error)
                     if retry_calls

@@ -5,7 +5,7 @@ use std::fmt;
 
 use stonetread_core::{AgentKey, Author, ToolsetCallError, ToolsetTool};
 
-use super::{Channel, MAX_LISTED_TOOLS, McpToolset, session::Session};
+use super::{Channel, McpToolset, session::Session};
 use crate::connect;
 use crate::credentials::{CredentialPurpose, CredentialRequest};
 use crate::outcome::Failure;
@@ -62,6 +62,15 @@ impl McpToolset {
         agent: &AgentKey,
         requested_by: &Author,
     ) -> Result<McpToolCatalog, ToolsetCallError> {
+        self.owner_catalog(agent, requested_by, false).await
+    }
+
+    pub(super) async fn owner_catalog(
+        &self,
+        agent: &AgentKey,
+        requested_by: &Author,
+        for_run: bool,
+    ) -> Result<McpToolCatalog, ToolsetCallError> {
         if agent.validate().is_err()
             || requested_by.validate().is_err()
             || ((self.account_key.account.is_some() || self.account_owner.is_some())
@@ -80,12 +89,13 @@ impl McpToolset {
             .token(&request)
             .await
             .map_err(|error| discovery_error(&error))?;
-        self.fresh_catalog(token.as_deref()).await
+        self.fresh_catalog(token.as_deref(), for_run).await
     }
 
     pub(super) async fn fresh_catalog(
         &self,
         token: Option<&str>,
+        for_run: bool,
     ) -> Result<McpToolCatalog, ToolsetCallError> {
         if token.is_some_and(|t| t.is_empty() || !t.bytes().all(|b| b.is_ascii_graphic())) {
             return Err(ToolsetCallError::NotSent("invalid MCP credential".into()));
@@ -94,7 +104,7 @@ impl McpToolset {
             let session = Box::pin(Session::open(self, token))
                 .await
                 .map_err(|error| discovery_error(&error))?;
-            let result = self.catalog_on(Channel::Isolated(&session)).await;
+            let result = self.catalog_on(Channel::Isolated(&session), for_run).await;
             session.close().await;
             return result;
         }
@@ -107,17 +117,29 @@ impl McpToolset {
             .start_client(&http, token, self.timeout, false)
             .await
             .map_err(|error| discovery_error(&error))?;
-        self.catalog_on(Channel::Stateless(&conn)).await
+        self.catalog_on(Channel::Stateless(&conn), for_run).await
     }
 
-    async fn catalog_on(&self, conn: Channel<'_>) -> Result<McpToolCatalog, ToolsetCallError> {
+    async fn catalog_on(
+        &self,
+        conn: Channel<'_>,
+        for_run: bool,
+    ) -> Result<McpToolCatalog, ToolsetCallError> {
         let pages = self
-            .read_selected_pages(conn, None, MAX_LISTED_TOOLS)
+            .read_all_pages(conn, None)
             .await
             .map_err(|error| discovery_error(&error))?;
+        let tools = if for_run {
+            self.run_members(&pages.tools)
+        } else {
+            pages
+                .tools
+                .iter()
+                .filter(|tool| self.selected(&tool.name))
+                .collect()
+        };
         let mut names = HashSet::new();
-        if pages
-            .tools
+        if tools
             .iter()
             .any(|tool| tool.name.trim().is_empty() || !names.insert(tool.name.as_ref()))
         {
@@ -126,9 +148,8 @@ impl McpToolset {
         Ok(McpToolCatalog {
             revision: conn.revision().version().to_string(),
             server_tools: pages.server_tools,
-            tools: pages
-                .tools
-                .iter()
+            tools: tools
+                .into_iter()
                 .map(|tool| self.toolset_tool(tool))
                 .collect(),
         })
