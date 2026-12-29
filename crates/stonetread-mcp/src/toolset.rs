@@ -348,6 +348,11 @@ impl McpToolsetBuilder {
     /// the host to verify the original effect. The engine refuses resend
     /// approvals. Other unknown outcomes are final.
     ///
+    /// A server error can follow a successful write. For these members
+    /// only, a JSON-RPC error requires observation unless it explicitly
+    /// refuses the method, arguments or parameter headers. A complete
+    /// tool result with `isError: true` is still a reported failure.
+    ///
     /// Use bare names from [`Self::tools`]. These members cannot also be
     /// idempotent. Their HTTP transport disables redirects and retries,
     /// independently of other members and [`Self::retry_calls`]. A new
@@ -596,6 +601,17 @@ enum Answer {
     Rpc(ErrorData),
     /// The answer was over rmcp's 16 MiB limit: the request ran and its answer was not read.
     TooLarge,
+}
+
+impl Answer {
+    // A JSON-RPC response alone is not proof that a write did not happen.
+    fn inconclusive(&self) -> bool {
+        match self {
+            Self::Result(result) => !matches!(**result, ServerResult::CallToolResult(_)),
+            Self::Rpc(error) => !rpc_refused(error.code),
+            Self::TooLarge => true,
+        }
+    }
 }
 
 /// Sends the cancellation of a request whose future is dropped before its answer (the
@@ -1342,8 +1358,8 @@ impl McpToolset {
         let mut token = until_stopped(cx, self.token(&request)).await?;
         let mut asked_again = false;
         let mut listed_again = false;
-        let retry_calls =
-            self.account_key.transport.retry_calls && !self.observe_only.contains(&call.tool);
+        let observe = self.observe_only.contains(&call.tool);
+        let retry_calls = self.account_key.transport.retry_calls && !observe;
         loop {
             if cx.is_cancelled() {
                 return Err(stopped_before_sending());
@@ -1390,6 +1406,9 @@ impl McpToolset {
                 }
                 Err(failure) => return Err(failure),
             };
+            if observe && answer.inconclusive() {
+                return Err(Failure::Unknown("no complete MCP tool result".into()));
+            }
             match answer {
                 Answer::Result(result) => return call_result(*result),
                 // The call ran, and its result cannot be read.
@@ -1534,6 +1553,13 @@ fn call_request(tool: &str, arguments: Option<Map<String, Value>>) -> ClientRequ
         params = params.with_arguments(arguments);
     }
     ClientRequest::CallToolRequest(CallToolRequest::new(params))
+}
+
+fn rpc_refused(code: ErrorCode) -> bool {
+    matches!(
+        code,
+        ErrorCode::METHOD_NOT_FOUND | ErrorCode::INVALID_PARAMS | ErrorCode::HEADER_MISMATCH
+    )
 }
 
 fn rpc_error_output(error: &ErrorData) -> ToolsetOutput {

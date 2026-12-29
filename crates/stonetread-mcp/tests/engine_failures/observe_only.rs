@@ -28,7 +28,7 @@ fn observation_requires_a_selected_non_idempotent_member() {
     );
 }
 
-async fn mixed_endpoint() -> support::raw::RawServer {
+async fn mixed_endpoint(rpc_error: bool) -> support::raw::RawServer {
     let reads = AtomicUsize::new(0);
     raw_server(move |r| match r.rpc_method.as_str() {
         "server/discover" => Raw::discover(&r.id),
@@ -44,6 +44,9 @@ async fn mixed_endpoint() -> support::raw::RawServer {
         {
             Raw::tool_text(&r.id, "available")
         }
+        "tools/call" if rpc_error && r.body["params"]["name"] == "create" => {
+            Raw::rpc_error(200, &r.id, -32603, "could not read confirmation")
+        }
         "tools/call" => status(502),
         _ => Raw::accepted(),
     })
@@ -52,13 +55,23 @@ async fn mixed_endpoint() -> support::raw::RawServer {
 
 #[tokio::test]
 async fn one_member_is_observed_after_restart_and_another_still_retries() {
-    let server = mixed_endpoint().await;
-    let url = server.url.clone();
-    let model = ScriptedProvider::new()
+    for rpc_error in [false, true] {
+        Box::pin(recovery_after_restart(rpc_error)).await;
+    }
+}
+
+fn reservation_script() -> ScriptedProvider {
+    ScriptedProvider::new()
         .then(Reply::call("ext__create", json!({})))
         .then_text("reserved")
         .then(Reply::call("ext__lookup", json!({})))
-        .then_text("checked");
+        .then_text("checked")
+}
+
+async fn recovery_after_restart(rpc_error: bool) {
+    let server = mixed_endpoint(rpc_error).await;
+    let url = server.url.clone();
+    let model = reservation_script();
     let owner = Author::user("sam");
     let pods = Pods::start_workers(
         2,
@@ -201,7 +214,7 @@ async fn a_delegated_observation_cannot_follow_a_rebound_mcp_tool() -> stonetrea
     use stonetread_engine::RetryAccess;
     use stonetread_mcp::McpCheckPhase::{BeforeResult, BeforeSend};
 
-    let server = mixed_endpoint().await;
+    let server = mixed_endpoint(false).await;
     let url = server.url.clone();
     let model = ScriptedProvider::new()
         .then(Reply::call("ext__create", json!({})))
@@ -294,4 +307,46 @@ async fn a_delegated_observation_cannot_follow_a_rebound_mcp_tool() -> stonetrea
     assert_eq!(server.count("tools/call"), 1);
     pods.assert_script_used();
     Ok(())
+}
+
+#[tokio::test]
+async fn ambiguous_rpc_errors_are_unknown_only_for_observation_members() {
+    use stonetread_core::ToolsetCallError;
+
+    for (code, uncertain) in [
+        (-32603, true),
+        (-32000, true),
+        (-32602, false),
+        (-32601, false),
+        (-32020, false),
+        (0, false),
+    ] {
+        let server = answering(move |_, r| {
+            if code == 0 {
+                return Raw::result(&r.id, &json!({"content":[],"isError":true}));
+            }
+            Raw::rpc_error(200, &r.id, code, "private diagnostic")
+        })
+        .await;
+        let set = toolset(&server.url)
+            .tools(["echo"])
+            .observe_only_on_unknown(["echo"])
+            .for_account("booking", Author::user("sam"), |_| async {
+                Ok(Some("sample".into()))
+            })
+            .build()
+            .unwrap();
+        let result = set
+            .call(support::call("echo", json!({})), &support::cx("sam"))
+            .await;
+        if uncertain {
+            let Err(ToolsetCallError::Unknown(reason)) = result else {
+                panic!("expected an unknown outcome for {code}")
+            };
+            assert!(!reason.contains("private diagnostic"));
+        } else {
+            assert!(result.unwrap().is_error, "{code}");
+        }
+        assert_eq!(server.count("tools/call"), 1, "{code}");
+    }
 }

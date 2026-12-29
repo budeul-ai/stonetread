@@ -336,16 +336,9 @@ fn raw_result(answer: Answer) -> Result<Value, ToolsetCallError> {
             _ => Err(unknown()),
         },
         Answer::Rpc(error) if error.code == ErrorCode::METHOD_NOT_FOUND => Err(not_selected()),
-        Answer::Rpc(error)
-            if matches!(
-                error.code,
-                ErrorCode::INVALID_PARAMS | ErrorCode::HEADER_MISMATCH
-            ) =>
-        {
-            Err(ToolsetCallError::NotSent(
-                "MCP server refused the request".into(),
-            ))
-        }
+        Answer::Rpc(error) if super::rpc_refused(error.code) => Err(ToolsetCallError::NotSent(
+            "MCP server refused the request".into(),
+        )),
         Answer::Rpc(_) | Answer::TooLarge => Err(unknown()),
     }
 }
