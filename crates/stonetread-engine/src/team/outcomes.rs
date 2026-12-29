@@ -25,7 +25,8 @@ pub enum ToolOutcomeReason {
     RecheckFailed,
     Cancelled,
     ToolFailed,
-    /// The tool might already have taken effect. A declined retry does not resolve this.
+    /// The tool might already have taken effect. This also applies while a
+    /// retry or an observation is pending, and after a retry is declined.
     ResultUnknown,
 }
 
@@ -193,14 +194,14 @@ pub(crate) async fn reason_for(
     store: &dyn Store,
     call: &ToolCallRecord,
 ) -> Result<Option<ToolOutcomeReason>> {
-    use ToolCallStatus::{Cancelled, Denied, Expired, Failed, Rejected, Unknown};
+    use ToolCallStatus::{AwaitingApproval, Cancelled, Denied, Expired, Failed, Rejected, Unknown};
     use ToolOutcomeReason as Why;
     let started = call.started_at.is_some();
-    // A retry is offered only after a start. Its refusal or expiry says
-    // nothing about whether the first attempt took effect.
+    // Initial approval has no start. After a start, the same waiting status
+    // belongs to a retry, even if the first attempt used a remembered grant.
     let reason = match call.status {
         Unknown => Some(Why::ResultUnknown),
-        Expired | Rejected if started => Some(Why::ResultUnknown),
+        AwaitingApproval | Expired | Rejected if started => Some(Why::ResultUnknown),
         Rejected => Some(Why::UserRejected),
         Expired => Some(Why::QuestionExpired),
         Cancelled if started && call.retries == 0 => {

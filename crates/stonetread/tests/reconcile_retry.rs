@@ -316,6 +316,7 @@ async fn a_pending_retry_survives_restart_and_yields_one_private_observation() -
     let (task, target) = app.pending(&first, "loan", "check_in").await?;
     let pending = task.tool_outcomes(owner).await?.remove(0);
     assert_eq!(pending.status, ToolCallStatus::AwaitingApproval);
+    assert_eq!(pending.reason, Some(ToolOutcomeReason::ResultUnknown));
     assert!(task.tool_observation(owner, &pending).await?.is_none());
     let id = task.id().to_owned();
     first.shutdown().await;
@@ -658,6 +659,9 @@ async fn a_remembered_grant_is_not_a_one_time_owner_decision() -> Result<()> {
         }
         let retry = app.question(&task, QuestionKind::Retry).await?;
         assert!(task.retry_target(&app.owner, &retry).await?.is_none());
+        let call = task.tool_outcomes(&app.owner).await?.remove(0);
+        assert_eq!(call.status, ToolCallStatus::AwaitingApproval);
+        assert_eq!(call.reason, Some(ToolOutcomeReason::ResultUnknown));
         task.cancel().await?;
     }
     assert_eq!(app.calls.load(Ordering::SeqCst), 2);

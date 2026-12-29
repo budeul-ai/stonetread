@@ -13,7 +13,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 use stonetread::{
-    ToolObservation,
+    ToolCallStatus, ToolObservation,
     mcp::{McpBinding, McpServer},
     prelude::*,
     testing::{Reply, ScriptedProvider},
@@ -73,6 +73,23 @@ fn binding(req: ToolsetRequest, active: Arc<AtomicBool>) -> Option<McpBinding> {
     })
 }
 
+async fn pending_reservation(
+    child: &TaskHandle,
+    account: &Author,
+    question: &PendingQuestion,
+    reason: Option<ToolOutcomeReason>,
+) -> anyhow::Result<()> {
+    let call = child
+        .tool_outcomes(account)
+        .await?
+        .into_iter()
+        .find(|call| Some(&call.tool_call_id) == question.tool_call_id.as_ref())
+        .context("reservation call")?;
+    ensure!(call.effect == ToolEffect::ExternalChange);
+    ensure!(call.status == ToolCallStatus::AwaitingApproval && call.reason == reason);
+    Ok(())
+}
+
 async fn exercise(
     runtime: &Runtime,
     model: &ScriptedProvider,
@@ -114,6 +131,7 @@ async fn exercise(
             .task_handle(&thread, question.origin.task.as_deref().context("origin")?)
             .await?;
         ensure!(child.id() != root.id());
+        pending_reservation(&child, account, &question, None).await?;
         // No report yet. Only the desk's own path includes both roles.
         ensure!(root.context_agents(account).await? == [AgentKey::from("lead")]);
         ensure!(
@@ -136,6 +154,14 @@ async fn exercise(
                 .context("expected observation")?
                 .remove(0);
             ensure!(retry.is_observation_only());
+            // The same waiting status now follows a lost reply.
+            pending_reservation(
+                &child,
+                account,
+                &retry,
+                Some(ToolOutcomeReason::ResultUnknown),
+            )
+            .await?;
             ensure!(
                 runtime
                     .answer(&thread, [Answer::approve(&retry.id)], account)
@@ -159,11 +185,11 @@ async fn exercise(
             root.context_agents(account).await? == [AgentKey::from("desk"), AgentKey::from("lead")]
         );
         let calls = child.tool_outcomes(account).await?;
-        ensure!(calls.len() == 2 && calls[0].status == stonetread::ToolCallStatus::Succeeded);
+        ensure!(calls.len() == 2 && calls[0].status == ToolCallStatus::Succeeded);
         let expected = match action {
-            "accept" => stonetread::ToolCallStatus::Unknown,
-            "reject" => stonetread::ToolCallStatus::Rejected,
-            _ => stonetread::ToolCallStatus::Failed,
+            "accept" => ToolCallStatus::Unknown,
+            "reject" => ToolCallStatus::Rejected,
+            _ => ToolCallStatus::Failed,
         };
         ensure!(calls[1].status == expected);
         ensure!(entries.lock().expect("desk").len() == 1);

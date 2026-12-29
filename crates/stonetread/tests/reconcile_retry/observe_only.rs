@@ -77,6 +77,47 @@ impl Toolset for Register {
 }
 
 #[tokio::test]
+async fn cancelling_a_pending_check_does_not_resolve_the_first_attempt() -> Result<()> {
+    let app = Fixture::new();
+    Box::pin(check_cancellation(&app, app.builder()?.build().await?)).await
+}
+
+#[tokio::test]
+#[cfg_attr(not(stonetread_test_mysql), ignore = "requires test MySQL")]
+async fn cancelling_a_pending_check_preserves_the_unknown_result_on_mysql() -> Result<()> {
+    let Some(db) = stonetread_store::testing::TestDatabase::create("st_retry_cancel").await else {
+        return Ok(());
+    };
+    let app = Fixture::new();
+    let rt = app.builder()?.store(db.store()).build().await?;
+    Box::pin(check_cancellation(&app, rt)).await
+}
+
+async fn check_cancellation(app: &Fixture, rt: Runtime) -> Result<()> {
+    let (task, target) = app.pending(&rt, "stop", RETURN).await?;
+    assert!(target.retry.is_observation_only());
+    let pending = task.tool_outcomes(&app.owner).await?.remove(0);
+    assert_eq!(pending.effect, ToolEffect::ExternalChange);
+    assert_eq!(
+        Some(&pending.tool_call_id),
+        target.retry.tool_call_id.as_ref()
+    );
+    assert_eq!(pending.status, ToolCallStatus::AwaitingApproval);
+    assert_eq!(pending.reason, Some(ToolOutcomeReason::ResultUnknown));
+    task.cancel().await?;
+    assert_eq!(task.snapshot().await?.status, TaskStatus::Cancelled);
+    // The call may still be awaiting cleanup when task cancellation commits.
+    let stopped = task.tool_outcomes(&app.owner).await?.remove(0);
+    assert_eq!(stopped.tool_call_id, pending.tool_call_id);
+    assert_eq!(stopped.reason, pending.reason);
+    assert!(task.tool_observation(&app.owner, &stopped).await?.is_none());
+    assert_eq!(app.calls.load(Ordering::SeqCst), 1);
+    rt.shutdown().await;
+    app.model.assert_done();
+    Ok(())
+}
+
+#[tokio::test]
 async fn restart_rejects_every_resend_and_accepts_one_host_read() -> Result<()> {
     let app = Fixture::new();
     let owner = &app.owner;
