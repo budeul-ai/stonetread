@@ -6,6 +6,7 @@
 - Rust model providers can read `ModelToolContext::run_start()` to recheck access before each request. The engine supplies the caller and execution scope for conversations, standalone runs and tasks. Built-in compaction keeps that scope and is marked by `is_compaction()`.
 - A pending retry for a call that has already started now reports `ToolOutcomeReason::ResultUnknown` until the approved retry begins. A host can distinguish a lost reply from the initial approval even if a task ends before the retry question closes.
 - Resuming an approved Toolset call now rechecks the displayed description and tool hints as well as the input schema and host effect. Long descriptions use the same UTF-8 cutoff as the original approval.
+- MCP listings for runs now omit every occurrence of a repeated name across all pages, including duplicates beyond the default first 64. The default selection does not fill empty slots. Direct catalog inspection still reports ambiguous names as an error.
 - No store schema changes are required.
 
 ## 0.4.1

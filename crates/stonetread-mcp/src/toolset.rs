@@ -991,20 +991,27 @@ impl McpToolset {
         // model's selection and of whether the transport needs a preflight.
         // A later listing can remove a member or duplicate it past the cutoff.
         conn.replace_listing(&self.chosen, Arc::clone(&entry.tools), pages.valid_until);
-        let limit = self.chosen.as_ref().map_or(MAX_TOOLS, |_| MAX_LISTED_TOOLS);
-        if entry.tools.len() > limit || entry.tools.iter().any(|tool| !self.selected(&tool.name)) {
-            entry.tools = Arc::new(
-                entry
-                    .tools
-                    .iter()
-                    .filter(|tool| self.selected(&tool.name))
-                    .take(limit)
-                    .cloned()
-                    .collect(),
-            );
+        let offered = self.run_members(&entry.tools);
+        if offered.len() != entry.tools.len() {
+            entry.tools = Arc::new(offered.into_iter().cloned().collect());
         }
         registry().keep_list(key, &self.chosen, &entry, pages.public);
         Ok((entry, pages.saw))
+    }
+
+    // Count over every page, including names after the cutoff. Remove
+    // ambiguous entries from the original selection without filling gaps.
+    fn run_members<'a>(&self, tools: &'a [Tool]) -> Vec<&'a Tool> {
+        let mut counts = HashMap::<&str, usize>::new();
+        for tool in tools {
+            *counts.entry(&tool.name).or_default() += 1;
+        }
+        let limit = self.chosen.as_ref().map_or(MAX_TOOLS, |_| MAX_LISTED_TOOLS);
+        tools
+            .iter()
+            .take(limit)
+            .filter(|tool| self.selected(&tool.name) && counts.get(tool.name.as_ref()) == Some(&1))
+            .collect()
     }
 
     async fn read_pages(

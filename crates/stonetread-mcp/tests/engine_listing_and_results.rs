@@ -1,5 +1,5 @@
 //! What reaches the model from an `McpToolset` through whole runs of the engine: the tools it
-//! is offered (the toolset's 64-tool cut, the engine dropping a duplicate and a full name over
+//! is offered (the toolset's 64-tool cut, MCP omitting duplicates and the engine dropping a full name over
 //! 64 characters, every page of the list, a list that changes between runs within or beyond its
 //! `ttlMs`; skills-and-toolsets.md "규칙", "도구 목록은 run이 시작할 때 정해진다", "고른 도구만"),
 //! and what it reads of a result (the toolset's 64 KiB cut before the engine's 1 MiB one, and a
@@ -12,7 +12,10 @@ mod support;
 
 use rmcp::model::CacheScope;
 use serde_json::{Value, json};
-use stonetread_core::{ExecutionScope, PermissionDecision, RunRef, ToolCallStatus};
+use stonetread_core::{
+    Author, ExecutionScope, PermissionDecision, RunRef, ToolCallStatus, Toolset,
+};
+use stonetread_mcp::CredentialPurpose;
 use stonetread_model_provider::scripted::{Reply, ScriptedProvider, ScriptedRequest};
 use support::engine::{Pods, agent_with, offered, result_in};
 use support::raw::{Raw, RawRequest, raw_server};
@@ -65,25 +68,147 @@ async fn a_server_with_more_than_64_tools_offers_the_first_64() {
     assert_eq!(names.last().map(String::as_str), Some("ext__tool63"));
 }
 
-/// The toolset passes the server's list on; the engine keeps the first of two tools with one
-/// name.
 #[tokio::test]
-async fn a_tool_the_server_lists_twice_is_offered_once_as_first_listed() {
-    let (request, _pods, _run) = offered_by(json!([
+async fn repeated_mcp_names_are_excluded_without_hiding_other_tools() {
+    let (request, pods, run) = offered_by(json!([
         tool("dup", "the first"),
         tool("other", ""),
         tool("dup", "the second"),
     ]))
     .await;
+    assert_eq!(offered(&request, "ext"), ["ext__other"]);
+    let tools = pods
+        .run_record(&run)
+        .await
+        .agent_snapshot
+        .unwrap()
+        .toolsets
+        .remove(0)
+        .tools;
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0].name(), "other");
+}
 
-    assert_eq!(offered(&request, "ext"), ["ext__dup", "ext__other"]);
-    let dup = request
-        .request
-        .tools
-        .iter()
-        .find(|spec| spec.name == "ext__dup")
+// A repeated member on a later page must never enter a shared public cache.
+// The second connection has not listed anything when it dispatches the call.
+#[tokio::test]
+async fn public_cache_omits_duplicates_across_pages_without_extending_the_cutoff() {
+    let server = raw_server(|r| match r.rpc_method.as_str() {
+        "server/discover" => Raw::discover(&r.id),
+        "tools/list" if r.body["params"]["cursor"] == "next" => Raw::result(
+            &r.id,
+            &json!({
+                "tools": [tool("dup", "second"), tool("outside", "")],
+                "ttlMs": 60_000, "cacheScope": "public"
+            }),
+        ),
+        "tools/list" => {
+            let mut tools = vec![tool("dup", "first"), tool("status", "")];
+            tools.extend((2..64).map(|n| tool(&format!("entry-{n}"), "")));
+            Raw::result(
+                &r.id,
+                &json!({
+                    "tools": tools, "nextCursor": "next",
+                    "ttlMs": 60_000, "cacheScope": "public"
+                }),
+            )
+        }
+        "tools/call" => Raw::tool_text(&r.id, "done"),
+        _ => Raw::accepted(),
+    })
+    .await;
+    let initial = toolset(&server.url)
+        .account("desk")
+        .credentials(support::always("first"))
+        .gate(open)
+        .build()
+        .unwrap()
+        .list_tools(&support::run_start("reader"))
+        .await
         .unwrap();
-    assert_eq!(dup.description, "the first");
+    assert_eq!(initial.tools.len(), 63);
+    assert!(
+        initial
+            .tools
+            .iter()
+            .all(|t| !matches!(t.name(), "dup" | "outside"))
+    );
+
+    let url = server.url.clone();
+    let model = ScriptedProvider::new()
+        .then_call("ext__dup", json!({}))
+        .then_call("ext__status", json!({}))
+        .then_text("done");
+    let pods = Pods::start(1, &model, move || {
+        agent_with(
+            toolset(&url)
+                .account("desk")
+                .credentials(|r| {
+                    let token = match r.purpose() {
+                        CredentialPurpose::Call { .. } => "caller",
+                        _ => "second",
+                    };
+                    std::future::ready(Ok(Some(token.into())))
+                })
+                .gate(open)
+                .build()
+                .unwrap(),
+        )
+    })
+    .await;
+    pods.run_to_end(&ExecutionScope::from("reading"), "reader")
+        .await;
+    let names = offered(&pods.request(0), "ext");
+    assert_eq!(names.len(), 63);
+    assert_eq!(names[0], "ext__status");
+    assert!(
+        !names
+            .iter()
+            .any(|name| matches!(name.as_str(), "ext__dup" | "ext__outside"))
+    );
+    assert_eq!(server.count("tools/list"), 2);
+    assert_eq!(server.count("tools/call"), 1);
+    let requests = server.requests();
+    let sent = requests
+        .iter()
+        .find(|r| r.rpc_method == "tools/call")
+        .unwrap();
+    assert_eq!(sent.body["params"]["name"], "status");
+    assert_eq!(sent.header("authorization"), Some("Bearer caller"));
+    pods.assert_script_used();
+}
+
+#[tokio::test]
+async fn explicit_and_private_selections_keep_only_unique_requested_names() {
+    let server = raw_server(|r| match r.rpc_method.as_str() {
+        "server/discover" => Raw::discover(&r.id),
+        "tools/list" => Raw::result(
+            &r.id,
+            &json!({
+                "tools": [
+                    tool("dup", "first"), tool("other", ""),
+                    tool("status", ""), tool("dup", "second")
+                ],
+                "ttlMs": 0, "cacheScope": "private"
+            }),
+        ),
+        _ => Raw::accepted(),
+    })
+    .await;
+    let owner = Author::user("reader");
+    for private in [false, true] {
+        let mut set = toolset(&server.url).tools(["dup", "status"]).gate(open);
+        if private {
+            set = set.for_account_without_bearer("desk", owner.clone());
+        }
+        let set = set.build().unwrap();
+        let listing = set.list_tools(&support::run_start("reader")).await.unwrap();
+        assert_eq!(listing.tools.len(), 1);
+        assert_eq!(listing.tools[0].name(), "status");
+        // Owner inspection still reports a broken catalog rather than pretending it is complete.
+        assert!(set.discover(&"reader".into(), &owner).await.is_err());
+    }
+    assert_eq!(server.count("tools/call"), 0);
 }
 
 /// `ext__` and 59 characters is 64, the longest name a model takes (core's

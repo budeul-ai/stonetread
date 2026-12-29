@@ -86,7 +86,7 @@ impl McpToolset {
         }
         // A listing has an independent lifetime. It is closed before the model
         // sees the tools, even if a human never answers the approval question.
-        let catalog = Box::pin(self.discover(start.agent(), caller)).await?;
+        let catalog = Box::pin(self.owner_catalog(start.agent(), caller, true)).await?;
         Ok(ToolsetListing::new(catalog.tools).revision(catalog.revision))
     }
 
