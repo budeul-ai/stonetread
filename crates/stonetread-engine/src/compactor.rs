@@ -346,7 +346,7 @@ async fn summarize(
     let mut reported = None;
     let mut dispatched = false;
     let error = 'response: {
-        let started = tokio::select! {
+        let mut events = tokio::select! {
             biased;
             () = signals.lost() => break 'response Some("stopped".into()),
             () = signals.cancelled() => break 'response Some("stopped".into()),
@@ -355,11 +355,10 @@ async fn summarize(
                 crate::gen_ai::dispatched(model);
                 let context = ModelToolContext::for_compaction(live.model_start());
                 model.provider.stream_with_tools(request.clone(), context).await
-            } => started,
-        };
-        let mut events = match started {
-            Ok(events) => events,
-            Err(error) => break 'response Some(error.to_string()),
+            } => match started {
+                Ok(events) => events,
+                Err(error) => break 'response Some(error.to_string()),
+            }
         };
         let mut finish = None;
         loop {
