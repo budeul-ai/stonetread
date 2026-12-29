@@ -55,6 +55,10 @@ async fn request(
     assert_eq!(approval.account_owner.as_ref(), Some(owner));
     let id = approval.origin.task.as_deref().context("actual task")?;
     assert_eq!(id != root.id(), child);
+    let task = rt.task_handle(&app.thread, id).await?;
+    let initial = task.tool_outcomes(reader).await?.remove(0);
+    assert_eq!(initial.status, ToolCallStatus::AwaitingApproval);
+    assert_eq!(initial.reason, None);
     assert!(
         rt.answer(&app.thread, [Answer::approve(&approval.id)], reader)
             .await
@@ -62,11 +66,14 @@ async fn request(
     );
     rt.answer(&app.thread, [Answer::approve(&approval.id)], owner)
         .await?;
-    let task = rt.task_handle(&app.thread, id).await?;
     let q = app.question(&task, QuestionKind::Retry).await?;
     assert!(q.is_observation_only());
     assert_eq!(q.origin, approval.origin);
     assert_eq!(q.tool_call_id, approval.tool_call_id);
+    let pending = task.tool_outcomes(reader).await?.remove(0);
+    assert_eq!(pending.tool_call_id, initial.tool_call_id);
+    assert_eq!(pending.status, ToolCallStatus::AwaitingApproval);
+    assert_eq!(pending.reason, Some(ToolOutcomeReason::ResultUnknown));
     assert_eq!(app.calls.load(Ordering::SeqCst), 1);
     Ok((root, task, q))
 }

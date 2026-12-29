@@ -207,7 +207,7 @@ pub(crate) struct ApprovalContext {
 
 /// A host invocation never resolves a model or enters the model loop.
 pub(crate) enum Driver {
-    Model(ResolvedModel),
+    Model(ResolvedModel, Arc<stonetread_core::RunStart>),
     Tool(Arc<stonetread_core::ToolInvocation>),
 }
 
@@ -258,14 +258,21 @@ pub(crate) struct DelegationState {
 impl Live {
     pub(crate) fn model(&self) -> &ResolvedModel {
         match &self.driver {
-            Driver::Model(model) => model,
+            Driver::Model(model, _) => model,
+            Driver::Tool(_) => unreachable!("private tool invocations do not run model steps"),
+        }
+    }
+
+    pub(crate) fn model_start(&self) -> Arc<stonetread_core::RunStart> {
+        match &self.driver {
+            Driver::Model(_, start) => Arc::clone(start),
             Driver::Tool(_) => unreachable!("private tool invocations do not run model steps"),
         }
     }
 
     pub(crate) fn invocation(&self) -> Option<&stonetread_core::ToolInvocation> {
         match &self.driver {
-            Driver::Model(_) => None,
+            Driver::Model(..) => None,
             Driver::Tool(request) => Some(request),
         }
     }

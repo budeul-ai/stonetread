@@ -144,6 +144,23 @@ api.stream_with_content(request, context, parts).await
 cargo test --locked --manifest-path examples/handbook/Cargo.toml --bin app-gallery-guide
 ```
 
+### 모델에 보내기 직전 권한 다시 확인하기
+
+Rust 제공자의 `stream_with_tools`에서 `context.run_start()`를 읽으면 엔진이 이번 시도에 사용한 `RunStart`를 얻는다.
+`requested_by()`, `agent()`와 `scope()`로 요청을 구분한다. 승인 뒤에는 후속 실행의 `run_id()`가 달라질 수 있다.
+실행 정보는 호스트에서만 사용한다. 식별자를 프롬프트나 모델 옵션에 복사하지 않는다.
+
+[대출 조회 예제](../../examples/handbook/src/bin/model-access.rs)는 도구가 결과를 돌려주기 직전에 독자가 열람 권한을 회수하는 상황을 재현한다.
+제공자가 전송할 때마다 현재 권한을 검사하므로 두 번째 요청은 모델에 도달하지 않는다.
+
+```sh
+cargo run --locked --manifest-path examples/handbook/Cargo.toml --bin model-access
+```
+
+- 엔진의 내장 자동 압축도 `stream_with_tools`를 호출한다. 이때 `context.is_compaction()`은 `true`다. 원 실행의 권한을 같은 방식으로 검사하고 일반 입력이나 첨부는 추가하지 않는다.
+- `context.team()`은 압축 중에 `None`이다. 압축할 Task를 식별할 때는 `context.run_start().and_then(RunStart::team)`을 쓴다.
+- 제공자를 직접 호출할 때 만든 기본 문맥에는 실행 정보가 없다. 접근 검사가 필요한 경로라면 정보가 없을 때 거부한다. 앱이 요약·압축 콜백에서 따로 호출하는 모델에도 앱의 검사를 적용한다.
+
 ### 모델을 호출한 Task 알아내기
 
 `ModelProvider::stream_with_tools`에서 `context.team()`을 읽으면 현재 Task의 `TeamLink`를 얻는다.

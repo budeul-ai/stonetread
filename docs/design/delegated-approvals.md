@@ -229,6 +229,8 @@ Rust에서는 `Tool`과 `ToolsetTool` 또는 각각의 빌더에 `.effect(ToolEf
 
 | 도구 상태 | `reason`의 예 | 화면에 표시할 의미 |
 | --- | --- | --- |
+| `AwaitingApproval` / `Approved` | 없음 | 실행 전 최초 동의 대기 또는 승인 후 실행 대기 |
+| `AwaitingApproval` / `Approved` | `ResultUnknown` | 이전 응답을 잃어 원본 확인 또는 재시도 결정을 기다리거나 재시도가 승인된 뒤 다음 실행을 기다림 |
 | `Succeeded` | 없음 | 실행 성공 |
 | `Rejected` | `UserRejected` | 사용자가 거절함 |
 | `Expired` | `QuestionExpired` | 답변 기한이 지남 |

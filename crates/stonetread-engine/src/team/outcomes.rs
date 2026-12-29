@@ -25,7 +25,8 @@ pub enum ToolOutcomeReason {
     RecheckFailed,
     Cancelled,
     ToolFailed,
-    /// The tool might already have taken effect. A declined retry does not resolve this.
+    /// The tool might already have taken effect. This also applies while a
+    /// retry or an observation is pending, and after a retry is declined.
     ResultUnknown,
 }
 
@@ -193,14 +194,16 @@ pub(crate) async fn reason_for(
     store: &dyn Store,
     call: &ToolCallRecord,
 ) -> Result<Option<ToolOutcomeReason>> {
-    use ToolCallStatus::{Cancelled, Denied, Expired, Failed, Rejected, Unknown};
+    use ToolCallStatus::{
+        Approved, AwaitingApproval, Cancelled, Denied, Expired, Failed, Rejected, Unknown,
+    };
     use ToolOutcomeReason as Why;
     let started = call.started_at.is_some();
-    // A retry is offered only after a start. Its refusal or expiry says
-    // nothing about whether the first attempt took effect.
+    // An initial approval has no start. A retry decision cannot settle the
+    // first attempt, even while a worker is picking up an approved retry.
     let reason = match call.status {
         Unknown => Some(Why::ResultUnknown),
-        Expired | Rejected if started => Some(Why::ResultUnknown),
+        AwaitingApproval | Approved | Expired | Rejected if started => Some(Why::ResultUnknown),
         Rejected => Some(Why::UserRejected),
         Expired => Some(Why::QuestionExpired),
         Cancelled if started && call.retries == 0 => {
@@ -288,8 +291,17 @@ mod tests {
             finished_at: Some(now),
         };
         assert_eq!(reason_for(&store, &call).await.expect("old record"), None);
+        for status in [ToolCallStatus::AwaitingApproval, ToolCallStatus::Approved] {
+            call.status = status;
+            assert_eq!(
+                reason_for(&store, &call).await.expect("first approval"),
+                None
+            );
+        }
         call.started_at = Some(now);
         for status in [
+            ToolCallStatus::AwaitingApproval,
+            ToolCallStatus::Approved,
             ToolCallStatus::Rejected,
             ToolCallStatus::Expired,
             ToolCallStatus::Unknown,
