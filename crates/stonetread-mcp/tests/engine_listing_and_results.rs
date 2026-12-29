@@ -146,7 +146,7 @@ async fn public_cache_omits_duplicates_across_pages_without_extending_the_cutoff
                 .credentials(|r| {
                     let token = match r.purpose() {
                         CredentialPurpose::Call { .. } => "caller",
-                        _ => "second",
+                        CredentialPurpose::ListTools => "second",
                     };
                     std::future::ready(Ok(Some(token.into())))
                 })
