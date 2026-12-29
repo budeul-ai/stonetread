@@ -731,7 +731,7 @@ impl ToolBuilder {
                     .map_err(|error| crate::Error::invalid_argument(error.message()))?;
             }
             preparation
-                .0
+                .attempt
                 .arguments
                 .set(PreparedArguments::Input(Box::new(Mutex::new(Some(input)))))
                 .map_err(|_| crate::Error::invalid_argument("the tool input was already bound"))
@@ -1136,7 +1136,7 @@ impl Tool {
     fn ensure_arguments(&self, arguments: &Value, cx: &ToolContext) -> crate::Result<()> {
         if self.inner.binding.typed()
             && matches!(
-                cx.preparation().0.arguments.get(),
+                cx.preparation().attempt.arguments.get(),
                 Some(PreparedArguments::Input(_))
             )
         {
@@ -1571,7 +1571,12 @@ pub struct ToolContext {
 /// The typed arguments bound by a tool adapter for one authorization and execution.
 #[doc(hidden)]
 #[derive(Clone, Default)]
-pub struct ToolPreparation(Arc<Attempt>);
+pub struct ToolPreparation {
+    attempt: Arc<Attempt>,
+    /// The member selected by the engine for dispatch. Independent of the
+    /// adapter's argument slot and its authorization fingerprint.
+    pub member: Option<Arc<crate::ToolsetTool>>,
+}
 
 #[derive(Default)]
 struct Attempt {
@@ -1593,11 +1598,11 @@ impl ToolPreparation {
     #[doc(hidden)]
     #[must_use]
     pub fn forbids_unknown_retry(&self) -> bool {
-        self.0.no_retry.load(Ordering::Relaxed)
+        self.attempt.no_retry.load(Ordering::Relaxed)
     }
 
     fn input<T: Send + 'static>(&self) -> Option<MutexGuard<'_, Option<Input<T>>>> {
-        let PreparedArguments::Input(slot) = self.0.arguments.get()? else {
+        let PreparedArguments::Input(slot) = self.attempt.arguments.get()? else {
             return None;
         };
         slot.downcast_ref::<Mutex<Option<Input<T>>>>()?
@@ -1607,7 +1612,7 @@ impl ToolPreparation {
 
     /// Store the arguments and their fingerprint once.
     pub fn set<T: Any + Send + Sync>(&self, value: T, fingerprint: String) -> bool {
-        self.0
+        self.attempt
             .arguments
             .set(PreparedArguments::Adapter {
                 value: Box::new(value),
@@ -1619,7 +1624,7 @@ impl ToolPreparation {
     /// The particular arguments the gate checked.
     #[must_use]
     pub fn get<T: Any + Send + Sync>(&self) -> Option<&T> {
-        let PreparedArguments::Adapter { value, .. } = self.0.arguments.get()? else {
+        let PreparedArguments::Adapter { value, .. } = self.attempt.arguments.get()? else {
             return None;
         };
         value.downcast_ref()
@@ -1628,7 +1633,7 @@ impl ToolPreparation {
     /// The durable fingerprint of the checked arguments.
     #[must_use]
     pub fn fingerprint(&self) -> Option<&str> {
-        let PreparedArguments::Adapter { fingerprint, .. } = self.0.arguments.get()? else {
+        let PreparedArguments::Adapter { fingerprint, .. } = self.attempt.arguments.get()? else {
             return None;
         };
         Some(fingerprint)
@@ -1730,7 +1735,10 @@ impl ToolContext {
     /// Clones of this context share the decision. A worker lost before the
     /// result is stored and a separate new call still follow the usual rules.
     pub fn forbid_unknown_retry(&self) {
-        self.preparation().0.no_retry.store(true, Ordering::Relaxed);
+        self.preparation()
+            .attempt
+            .no_retry
+            .store(true, Ordering::Relaxed);
     }
 
     /// The verified source. A private journal may have an originating conversation.

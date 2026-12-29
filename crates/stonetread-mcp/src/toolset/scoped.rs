@@ -168,6 +168,33 @@ impl McpToolset {
         decision
     }
 
+    pub(super) fn member(&self, tools: &[rmcp::model::Tool], name: &str) -> Option<ToolsetTool> {
+        let mut matches = tools.iter().filter(|tool| tool.name == name);
+        let tool = matches.next()?;
+        matches.next().is_none().then(|| self.toolset_tool(tool))
+    }
+
+    pub(super) fn check_member(
+        &self,
+        tools: &[rmcp::model::Tool],
+        name: &str,
+        cx: &ToolContext,
+    ) -> std::result::Result<(), super::Failure> {
+        let changed = || super::Failure::ToolGone("MCP tool changed or is not unique".into());
+        let current = self.member(tools, name).ok_or_else(changed)?;
+        let preparation = cx.preparation();
+        // Direct checked calls have only the adapter's gate. Engine calls
+        // carry the selected member even when no adapter gate was needed.
+        let expected = preparation
+            .member
+            .as_deref()
+            .or_else(|| preparation.get::<Checked>().map(|checked| &checked.tool));
+        if expected.is_some_and(|tool| tool != &current) {
+            return Err(changed());
+        }
+        Ok(())
+    }
+
     pub(super) fn still_matches(
         &self,
         tool: &ToolsetTool,

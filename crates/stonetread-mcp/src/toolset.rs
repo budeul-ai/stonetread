@@ -814,12 +814,20 @@ impl McpToolset {
         // An awaited connection, list refresh or queue slot may have outlived
         // the user's permission. Check each dispatch, including a second 401
         // or header negotiation attempt, before handing the request to rmcp.
-        if let (Some(call), Some(cx)) = (call, cx)
-            && !self.current(McpCheckPhase::BeforeSend, call, cx).await
-        {
-            return Err(Failure::NotSent(
-                "MCP operation no longer authorized".into(),
-            ));
+        if let (Some(call), Some(cx)) = (call, cx) {
+            if !self.current(McpCheckPhase::BeforeSend, call, cx).await {
+                return Err(Failure::NotSent(
+                    "MCP operation no longer authorized".into(),
+                ));
+            }
+            // A sibling sharing this connection could refresh the listing
+            // during the slot or permission check.
+            if conn.needs_listing() {
+                let latest = conn.listing();
+                if latest.covers(&self.chosen, &call.tool) {
+                    self.check_member(&latest.tools, &call.tool, cx)?;
+                }
+            }
         }
         Ok(slot)
     }
@@ -976,15 +984,15 @@ impl McpToolset {
         look_for: Option<&str>,
     ) -> std::result::Result<(ListEntry, bool), Failure> {
         let pages = self.read_pages(key, conn, look_for).await?;
-        if conn.needs_listing() {
-            conn.replace_listing(&self.chosen, &pages.tools, pages.valid_until);
-        }
         let entry = ListEntry::new(
             pages.tools,
             pages.server_tools,
             conn.revision.version().to_string(),
             pages.server_limit,
         );
+        if conn.needs_listing() {
+            conn.replace_listing(&self.chosen, Arc::clone(&entry.tools), pages.valid_until);
+        }
         registry().keep_list(key, &self.chosen, &entry, pages.public);
         Ok((entry, pages.saw))
     }
@@ -1001,7 +1009,7 @@ impl McpToolset {
             .inspect_err(|failure| {
                 if matches!(failure, Failure::RejectedResponse(_)) {
                     registry().reject_list(key, &self.chosen, began);
-                    conn.replace_listing(&self.chosen, &[], None);
+                    conn.replace_listing(&self.chosen, Arc::default(), None);
                 }
             })
     }
@@ -1327,20 +1335,20 @@ impl McpToolset {
         tool: &str,
         cx: &ToolContext,
     ) -> std::result::Result<(), Failure> {
-        if !conn.needs_listing() || conn.lists(&self.chosen, tool) {
+        if !conn.needs_listing() {
             return Ok(());
+        }
+        let listing = conn.listing();
+        if listing.reusable(&self.chosen, tool) {
+            return self.check_member(&listing.tools, tool, cx);
         }
         let pages = until_stopped(cx, self.read_pages(key, conn, None))
             .await
             .map_err(before_dispatch)?;
-        conn.replace_listing(&self.chosen, &pages.tools, pages.valid_until);
-        // Check this read, even when another selection refreshes the connection concurrently.
-        if !pages.tools.iter().any(|listed| listed.name == tool) {
-            return Err(Failure::ToolGone(
-                "the server does not list this tool".into(),
-            ));
-        }
-        Ok(())
+        let tools = Arc::new(pages.tools);
+        conn.replace_listing(&self.chosen, Arc::clone(&tools), pages.valid_until);
+        // Compare this very read even when it expires immediately.
+        self.check_member(&tools, tool, cx)
     }
 
     async fn call_tool(
@@ -1428,7 +1436,7 @@ impl McpToolset {
                     listed_again = true;
                     // Only the list request can be in flight here. The server refused
                     // the original call and the retry has not been sent yet.
-                    until_stopped(cx, self.read_list(&key, &conn, None))
+                    let (entry, _) = until_stopped(cx, self.read_list(&key, &conn, None))
                         .await
                         .map_err(|failure| match failure {
                             Failure::Unknown(message) => Failure::NotSent(format!(
@@ -1436,6 +1444,7 @@ impl McpToolset {
                             )),
                             other => other,
                         })?;
+                    self.check_member(&entry.tools, &call.tool, cx)?;
                 }
                 Answer::Rpc(error)
                     if retry_calls

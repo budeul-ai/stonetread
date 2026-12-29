@@ -1,7 +1,7 @@
 //! Starting an rmcp client: the revision, the transport settings, and the HTTP backend
 //! (skills-and-toolsets.md "MCP에서 쓰는 것").
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -173,11 +173,27 @@ pub(crate) struct Conn {
 
 // Toolsets with different selections may share an rmcp connection. Only a positive
 // match from the latest complete listing for this selection can skip a preflight read.
-#[derive(Default)]
-struct ListedTools {
+#[derive(Clone, Default)]
+pub(crate) struct ListedTools {
     chosen: Chosen,
-    names: HashSet<String>,
+    pub(crate) tools: Arc<Vec<Tool>>,
     valid_until: Option<Instant>,
+}
+
+impl ListedTools {
+    pub(crate) fn reusable(&self, chosen: &Chosen, name: &str) -> bool {
+        &self.chosen == chosen
+            && self
+                .valid_until
+                .is_some_and(|deadline| Instant::now() < deadline)
+            && self.tools.iter().any(|tool| tool.name == name)
+    }
+
+    // A different selection cannot authorize a call, but an overlapping
+    // member can change the connection's parameter headers.
+    pub(crate) fn covers(&self, chosen: &Chosen, name: &str) -> bool {
+        &self.chosen == chosen || self.tools.iter().any(|tool| tool.name == name)
+    }
 }
 
 impl Conn {
@@ -185,30 +201,25 @@ impl Conn {
         !self.retry_calls || self.revision == ProtocolRevision::V2025_11_25
     }
 
-    pub(crate) fn lists(&self, chosen: &Chosen, name: &str) -> bool {
-        let listed = self.listed.lock().unwrap_or_else(PoisonError::into_inner);
-        listed
-            .valid_until
-            .is_some_and(|deadline| Instant::now() < deadline)
-            && &listed.chosen == chosen
-            && listed.names.contains(name)
+    // An expired listing can veto an in-flight dispatch if another client
+    // changed its definition. It can never skip a preflight read.
+    pub(crate) fn listing(&self) -> ListedTools {
+        self.listed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     pub(crate) fn replace_listing(
         &self,
         chosen: &Chosen,
-        tools: &[Tool],
+        tools: Arc<Vec<Tool>>,
         valid_until: Option<Instant>,
     ) {
-        let listing = if valid_until.is_some_and(|until| Instant::now() < until) {
-            ListedTools {
-                chosen: chosen.clone(),
-                names: tools.iter().map(|tool| tool.name.to_string()).collect(),
-                valid_until,
-            }
-        } else {
-            // A zero-TTL or legacy listing serves only the operation reading it.
-            ListedTools::default()
+        let listing = ListedTools {
+            chosen: chosen.clone(),
+            tools,
+            valid_until,
         };
         *self.listed.lock().unwrap_or_else(PoisonError::into_inner) = listing;
     }

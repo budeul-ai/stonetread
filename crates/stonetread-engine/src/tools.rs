@@ -310,6 +310,12 @@ fn tool_context(
     parts.cancel = live.owned.signals.cancel_token();
     parts.host = host;
     parts.preparation = exec.preparation.clone();
+    if parts.host.is_some()
+        && let CallKind::Toolset { tool, .. } = &exec.kind
+    {
+        // Includes open calls, grants and declarative policies that skip the adapter gate.
+        parts.preparation.member = Some(Arc::new(tool.clone()));
+    }
     parts
         .subagent_parent
         .clone_from(&record.request.subagent_parent);

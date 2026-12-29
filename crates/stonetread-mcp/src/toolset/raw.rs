@@ -225,11 +225,9 @@ impl McpToolset {
             .await
             .map_err(before_dispatch)
             .map_err(|error| redacted(&error))?;
-        let mut matching = pages.tools.iter().filter(|tool| tool.name == call.tool);
-        let tool = self.toolset_tool(matching.next().ok_or_else(not_selected)?);
-        if matching.next().is_some() {
-            return Err(not_selected());
-        }
+        let tool = self
+            .member(&pages.tools, &call.tool)
+            .ok_or_else(not_selected)?;
         let schema = tool.input_schema();
         if schema["type"] != "object"
             || json_depth(schema) > MAX_TOOLSET_SCHEMA_DEPTH
