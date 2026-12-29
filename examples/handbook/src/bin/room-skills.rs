@@ -123,6 +123,11 @@ async fn main() -> Result<()> {
         .await?;
     ensure!(task.wait().await?.status == TaskStatus::Completed);
     ensure!(east.calls().len() == 1 && west.calls().len() == 1);
+    for request in model.requests() {
+        let names = request.tool_names();
+        ensure!(names.contains(&"read_skill"));
+        ensure!(!names.contains(&"read_skill_file"));
+    }
     model.assert_done();
     rt.shutdown().await;
     println!("East lookup: 1. West reservation: 1 after approval.");

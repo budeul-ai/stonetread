@@ -50,9 +50,9 @@ async def main() -> None:
         assert (await resumed.wait()).text == "예약 완료"
         assert [call.tool for call in calendar.calls] == ["next_slot", "book_slot"]
 
-    helpers = {"read_skill", "read_skill_file"}
+    assert all("read_skill_file" not in request.tool_names for request in model.requests)
     for label, request in (("선택 전", model.requests[0]), ("조회", model.requests[1]), ("예약", model.requests[4])):
-        print(f"{label}: {sorted(set(request.tool_names) - helpers)}")
+        print(f"{label}: {sorted(set(request.tool_names) - {'read_skill'})}")
     model.assert_done()
 
 

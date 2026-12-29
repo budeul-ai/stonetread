@@ -39,7 +39,7 @@ The coding assistant's installed `stonetread` skill does not register skills wit
 
 For content-specific approval of a static package, use `Skill::from_dir(&path)?.approval(Approval::new().remember_by_name()).pin_content()` or `Skill.from_dir(path, approval=Approval(remember=True), pin_content=True)`. Attach it to the agent with `.skill(skill)` or `skills=[skill]`.
 
-With a skill approval or Runtime gate, first call `read_skill` with `name`. After successful activation, a subsequent model request can use `read_skill_file` with that same `name` and the relative `path`. Reading one skill cannot unlock a different skill's files. Check each attached tool's own policy.
+The SDK offers `read_skill_file` only when at least one attached skill includes a readable text file besides `SKILL.md`. With a skill approval or Runtime gate, first call `read_skill` with `name`. After successful activation, a subsequent model request can use `read_skill_file` with that same `name` and the relative `path`. Reading one skill cannot unlock a different skill's files. Check each attached tool's own policy.
 
 Do not combine preload with approval. For an approved lazy loader, declare an immutable revision of the body. App-selected skills are activated immediately, so authorize that selection before submitting it.
 

@@ -251,11 +251,9 @@ fn assert_requests(mode: Mode, first: &Value, second: &Value) {
         );
         if mode == Mode::Flat {
             assert!(tools.iter().any(|t| t["name"] == "issues__close"));
-            for name in ["read_skill", "read_skill_file"] {
-                let tool = tools.iter().find(|t| t["name"] == name).unwrap();
-                assert_eq!(tool["strict"], true);
-                assert_eq!(tool["parameters"]["additionalProperties"], false);
-            }
+            let read = tools.iter().find(|t| t["name"] == "read_skill").unwrap();
+            assert_eq!(read["strict"], true);
+            assert_eq!(read["parameters"]["additionalProperties"], false);
         } else {
             let group = tools.iter().find(|t| t["type"] == "namespace").unwrap();
             assert_eq!(group["name"], "issues");
@@ -267,6 +265,7 @@ fn assert_requests(mode: Mode, first: &Value, second: &Value) {
                 mode == Mode::Deferred
             );
         }
+        assert!(!tools.iter().any(|t| t["name"] == "read_skill_file"));
     }
     let input = second["input"].as_array().unwrap();
     let idx = input

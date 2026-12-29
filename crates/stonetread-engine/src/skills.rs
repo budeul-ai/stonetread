@@ -16,15 +16,15 @@ pub(crate) const FINGERPRINT_METADATA: &str = "stonetread.skill_fingerprint";
 
 pub(crate) const READ_SKILL_FILE: &str = "read_skill_file";
 
-/// Only these two runtime reads get a read-only effect in a new run.
-pub(crate) fn read_specs() -> [ToolSpec; 2] {
-    [
-        ToolSpec::builder(READ_SKILL).description("Activate a skill for this run. This loads its instructions and file paths and enables its tools on the next step, even if they are absent now.").parameters(json!({
+/// Decide only for a fresh snapshot. A takeover uses the stored tool declarations.
+pub(crate) fn read_specs(skills: &[Skill]) -> impl Iterator<Item = ToolSpec> {
+    let read = ToolSpec::builder(READ_SKILL).description("Activate a skill for this run. This loads its instructions and file paths and enables its tools on the next step, even if they are absent now.").parameters(json!({
                 "type": "object",
                 "properties": { "name": { "type": "string", "description": "The skill's name." } },
                 "required": ["name"],
                 "additionalProperties": false,
-            })).build(),
+            })).build();
+    let file = skills.iter().any(Skill::has_files).then(|| {
         ToolSpec::builder(READ_SKILL_FILE).description("Read one file of a skill, by a path read_skill listed.").parameters(json!({
                 "type": "object",
                 "properties": {
@@ -33,8 +33,9 @@ pub(crate) fn read_specs() -> [ToolSpec; 2] {
                 },
                 "required": ["name", "path"],
                 "additionalProperties": false,
-            })).build(),
-    ]
+            })).build()
+    });
+    std::iter::once(read).chain(file)
 }
 
 const CHANGED: &str = "The skill changed since it was selected. Request a new read.";

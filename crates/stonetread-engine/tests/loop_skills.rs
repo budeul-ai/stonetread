@@ -66,6 +66,9 @@ async fn the_instructions_list_skills_and_the_body_comes_from_read_skill() {
     )
     .await;
     let requests = model.requests();
+    for request in &requests {
+        assert_eq!(request.tool_names(), ["read_skill"]);
+    }
     assert!(
         requests[0]
             .instructions()
@@ -145,6 +148,10 @@ async fn read_skill_file_returns_a_listed_file() {
     .await;
     let t = thread("t");
     one_run(&h, &t, ask(&t, "a")).await;
+    assert_eq!(
+        model.requests()[0].tool_names(),
+        ["read_skill", "read_skill_file"]
+    );
     assert_eq!(tool_result(&model, 1), "# Format\n");
     assert_eq!(
         calls_named(&h, &t, "read_skill_file").await[0].status,
@@ -261,7 +268,41 @@ async fn a_skill_changed_since_the_start_says_so() {
 }
 
 #[tokio::test]
+async fn takeover_keeps_a_body_only_snapshot_even_if_the_new_worker_has_files() {
+    let pause = Pause::new();
+    let model = ScriptedProvider::new()
+        .then(Reply::text("lost").pause_after(0, pause.clone()))
+        .then(read_format().allow_unoffered())
+        .then_text("done");
+    let resolver = TestResolver::with(vec![agent("a").skill(notes()).build().unwrap()]);
+    let h = Harness::agents(2, Parts::new(&model).resolver(resolver.clone())).await;
+    let t = thread("t");
+    let run = h.a().engine.run(ask(&t, "a")).await.unwrap();
+    pause.entered().await;
+    let dir = skill_dir();
+    let package = Skill::from_dir(&dir).unwrap();
+    std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+    resolver.set(vec![agent("a").skill(package).build().unwrap()]);
+    h.a().kill();
+    h.advance(PAST_THE_LEASE);
+    h.b().tick_sweep().await;
+    run.wait().await.unwrap();
+    for request in model.requests() {
+        assert_eq!(request.tool_names(), ["read_skill"]);
+        assert!(!mentions(&request, "# Format"));
+    }
+    assert_ne!(
+        calls_named(&h, &t, "read_skill_file").await[0].status,
+        ToolCallStatus::Succeeded
+    );
+    model.assert_done();
+}
+
+#[tokio::test]
 async fn the_second_miss_tells_the_model_to_stop() {
+    let dir = skill_dir();
+    let package = Skill::from_dir(&dir).unwrap();
+    std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
     let model = ScriptedProvider::new()
         .then_call("read_skill", json!({"name": "budget"}))
         .then_call(
@@ -271,7 +312,7 @@ async fn the_second_miss_tells_the_model_to_stop() {
         .then_text("찾지 못했습니다");
     let h = Harness::agents(
         1,
-        Parts::new(&model).agent(agent("a").skill(notes()).build().unwrap()),
+        Parts::new(&model).agent(agent("a").skill(package).build().unwrap()),
     )
     .await;
     let t = thread("t");
@@ -310,6 +351,7 @@ async fn a_lazy_skill_whose_loader_fails_reads_as_not_found() {
     .await;
     let t = thread("t");
     one_run(&h, &t, ask(&t, "a")).await;
+    assert_eq!(model.requests()[0].tool_names(), ["read_skill"]);
     assert_eq!(
         tool_result(&model, 1),
         "There is no skill named `remote`. The skills you can read are: remote."

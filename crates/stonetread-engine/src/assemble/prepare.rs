@@ -264,7 +264,7 @@ fn snapshot_tools(agent: &Agent, snapshot: &mut AgentSnapshot) {
     if !agent.skills().is_empty() {
         // Reading the selected instructions or a packaged file does not
         // execute any tool the skill makes available for a later step.
-        for read in skills::read_specs() {
+        for read in skills::read_specs(agent.skills()) {
             snapshot.push_builtin_read(read);
         }
     }

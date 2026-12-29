@@ -72,8 +72,7 @@ async def test_packaged_and_python_skills_select_from_the_same_pool(tmp_path: Pa
         for selected in selections:
             run = await runtime.run("t", "office", skills=selected, messages=[Message.user("Help.")])
             assert (await run.wait()).outcome == "succeeded"
-    helpers = {"read_skill", "read_skill_file"}
-    assert [set(r.tool_names) - helpers for r in model.requests] == [
+    assert [set(r.tool_names) - {"read_skill"} for r in model.requests] == [
         set(), set(lookup.tools), set(booking.tools), set(booking.tools),
     ]
     assert model.requests[-1].tool_names.count("room_code") == 1
