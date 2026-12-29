@@ -194,3 +194,104 @@ async fn an_unknown_observation_member_is_rejected_at_the_listing() {
     assert!(set.list_tools(&support::run_start("sam")).await.is_err());
     assert_eq!(server.count("tools/call"), 0);
 }
+
+#[tokio::test]
+async fn a_delegated_observation_cannot_follow_a_rebound_mcp_tool() -> stonetread_core::Result<()> {
+    use stonetread_core::{ToolConnection, ToolTarget};
+    use stonetread_engine::RetryAccess;
+    use stonetread_mcp::McpCheckPhase::{BeforeResult, BeforeSend};
+
+    let server = mixed_endpoint().await;
+    let url = server.url.clone();
+    let model = ScriptedProvider::new()
+        .then(Reply::call("ext__create", json!({})))
+        .then_text("Ask the calendar owner.");
+    let north = ToolTarget::new("venue", "north")?;
+    let venue = north.clone();
+    let checks = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = checks.clone();
+    let pods = Pods::start_workers(
+        2,
+        &model,
+        move || {
+            let log = log.clone();
+            let expected = ToolConnection::new("calendar", Author::user("sam")).unwrap();
+            let actual = venue.clone();
+            agent_with(
+                toolset(&url)
+                    .for_account("calendar", Author::user("sam"), |_| async {
+                        Ok(Some("sample".into()))
+                    })
+                    .target(venue.clone())
+                    .tools(["create"])
+                    .effect("create", ToolEffect::ExternalChange)
+                    .observe_only_on_unknown(["create"])
+                    .recheck(move |phase, _, cx| {
+                        log.lock().unwrap().push(phase);
+                        std::future::ready(
+                            cx.requested_by() == Some(&Author::user("visitor"))
+                                && cx.approved_by() == Some(&Author::user("sam"))
+                                && cx.connection() == Some(&expected)
+                                && cx.target() == Some(&actual),
+                        )
+                    })
+                    .build()
+                    .unwrap(),
+            )
+        },
+        None,
+        true,
+    )
+    .await;
+    let thread = stonetread_core::ThreadId::generate();
+    let scope = ExecutionScope::from(&thread);
+    let reader = Author::user("visitor");
+    let owner = Author::user("sam");
+    let other = Author::user("kim");
+    let south = ToolTarget::new("venue", "south")?;
+    let task = pods
+        .a()
+        .start_task(&thread, "a".into(), &reader, "one", "reserve")
+        .await?;
+    let approval = task.wait_for_questions(&owner).await?.unwrap().remove(0);
+    assert_eq!(approval.target.as_ref(), Some(&north));
+    pods.a()
+        .answer(&scope, vec![Answer::approve(&approval.id)], &owner)
+        .await?;
+    let retry = task.wait_for_questions(&owner).await?.unwrap().remove(0);
+    assert!(retry.is_observation_only());
+    assert_eq!(*checks.lock().unwrap(), [BeforeSend, BeforeResult]);
+    pods.a().shutdown().await;
+    let task = pods.b().task_handle(&thread, task.id()).await?;
+
+    let access = RetryAccess::delegated(&reader, &owner, "calendar");
+    let original = access.target(&north);
+    let wrong = [
+        access,
+        access.target(&south),
+        RetryAccess::delegated(&reader, &other, "calendar").target(&north),
+        RetryAccess::delegated(&reader, &owner, "second").target(&north),
+    ];
+    let target = task.retry_target(original, &retry).await?.unwrap();
+    let fact = ToolObservation::new("r-1", "booking found")?;
+    for denied in wrong {
+        assert!(task.retry_target(denied, &retry).await?.is_none());
+        assert!(!task.reconcile_retry(denied, &target, &fact).await?);
+    }
+    assert!(
+        pods.b()
+            .answer(&scope, vec![Answer::approve(&retry.id)], &owner)
+            .await
+            .is_err()
+    );
+    assert!(task.reconcile_retry(original, &target, &fact).await?);
+    assert_eq!(task.wait().await?.status, TaskStatus::Completed);
+    let outcome = task.tool_outcomes(&reader).await?.remove(0);
+    for denied in wrong {
+        assert!(task.tool_observation(denied, &outcome).await?.is_none());
+    }
+    assert!(task.tool_observation(original, &outcome).await?.is_some());
+    assert_eq!(server.count("tools/call"), 1);
+    pods.assert_script_used();
+    Ok(())
+}

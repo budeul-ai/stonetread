@@ -611,23 +611,23 @@ async fn tool_destinations_preserve_proven_scope_and_invalidate_ambiguous_grants
         vec![
             (
                 "local".into(),
-                "".into(),
-                "".into(),
+                String::new(),
+                String::new(),
                 "local:v1:room:east".into(),
                 true
             ),
             (
                 "missing".into(),
                 "door-pass-2".into(),
-                "".into(),
-                "".into(),
+                String::new(),
+                String::new(),
                 false
             ),
             (
                 "remote".into(),
                 "door-pass-1".into(),
                 "user:lee".into(),
-                "".into(),
+                String::new(),
                 true
             ),
         ]

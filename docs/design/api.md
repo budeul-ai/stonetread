@@ -61,7 +61,7 @@
 | 요청자가 [도구 호출별 효과·상태·사유](delegated-approvals.md#outcomes) 조회 | `task.tool_outcomes(&user)` | `task.tool_outcomes(by=user)` |
 | 승인한 호출의 응답이 유실되면 [원본을 조회하고 같은 Task 재개](delegated-approvals.md#retry-observation) | `task.retry_target(&user, &question)`, `task.reconcile_retry(&user, &target, &observation)` | Rust 전용 |
 | 원 호출과 연결된 별도 관찰 조회 | `task.tool_observation(&user, &outcome)` | Rust 전용 |
-| 다른 Toolset 소유자가 승인한 Task 원본 확인 | 앞의 세 메서드에서 `&user` 대신 [`RetryAccess::delegated(&requester, &owner, connection_id)`](delegated-approvals.md#retry-observation)를 사용한다 | Rust 전용 |
+| 다른 Toolset 소유자가 승인한 Task 원본 확인 | 앞의 세 메서드에서 `&user` 대신 [`RetryAccess::delegated(&requester, &owner, connection_id)`](delegated-approvals.md#retry-observation)를 사용한다. 고정 대상이 있는 호출에는 본인 승인과 위임 승인 모두 `.target(&target)`을 붙인다 | Rust 전용 |
 | [실행 관계](delegated-approvals.md#result-references) 조회 | `run.relations()` | `run.relations()` |
 | 원래 실행의 호출 상태 조회 | `run.tool_call(&id)` | `run.tool_call(id)` |
 | 승인된 범위에서 저장된 원문 대조 | `task.tool_result(&user, &entry)`, `run.tool_result(&id, Some(&user))` | `task.tool_result(entry, by=user)`, `run.tool_result(id, by=user)` |

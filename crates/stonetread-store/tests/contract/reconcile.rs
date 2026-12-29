@@ -30,7 +30,16 @@ fn observation() -> ToolObservation {
     .unwrap()
 }
 
-async fn task(h: &Harness, id: &str) -> RunRef {
+async fn first_run(h: &Harness, id: &str, private: bool) -> RunRef {
+    if !private {
+        return h
+            .store
+            .request_run(new_run(id, "original", AGENT, Some(KIM)), &quiet)
+            .await
+            .unwrap()
+            .run
+            .run_ref();
+    }
     let mut request = new_run(id, id, AGENT, Some(KIM));
     request.scope = ExecutionScope::standalone(&request.run_id);
     request.messages.push(said("request", "Reserve a volume"));
@@ -132,16 +141,7 @@ async fn prepare_register(h: &Harness, w: &mut Writer, owner: &str) {
 
 async fn waiting(h: &Harness, id: &str, mode: Mode, siblings: bool) -> RetryTarget {
     let private = !matches!(mode, Mode::Direct);
-    let first = if private {
-        task(h, id).await
-    } else {
-        h.store
-            .request_run(new_run(id, "original", AGENT, Some(KIM)), &quiet)
-            .await
-            .unwrap()
-            .run
-            .run_ref()
-    };
+    let first = first_run(h, id, private).await;
     let scope = &first.scope;
     let mut w = writer(h, &first, mode).await;
     let mut request = approval(CALL);

@@ -346,9 +346,9 @@ async fn multiple_inputs(store: Arc<dyn Store>) {
 #[tokio::test]
 async fn partial_client_results_keep_the_original_waiter() {
     tokio::time::timeout(Duration::from_secs(30), async {
-        multiple_inputs(Arc::new(MemoryStore::new())).await;
+        Box::pin(multiple_inputs(Arc::new(MemoryStore::new()))).await;
         if let Some(db) = TestDatabase::create("st_dispatch_input").await {
-            multiple_inputs(Arc::new(db.store())).await;
+            Box::pin(multiple_inputs(Arc::new(db.store()))).await;
         }
     })
     .await

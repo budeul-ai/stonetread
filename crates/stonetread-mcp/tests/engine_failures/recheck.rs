@@ -1,7 +1,7 @@
 //! Exercise the application gate and the original grant through a real HTTP POST.
 use std::sync::{Mutex, atomic::AtomicBool};
 
-use stonetread_core::{NewGrant, ToolsetPolicy};
+use stonetread_core::{NewGrant, ToolConnection, ToolTarget, ToolsetPolicy};
 use stonetread_mcp::McpCheckPhase::{BeforeResult, BeforeSend};
 use tokio::sync::Notify;
 
@@ -141,6 +141,8 @@ async fn the_async_host_check_can_refuse_an_open_gate_or_withhold_an_rpc_error()
 #[tokio::test]
 async fn remember_checks_the_original_row_after_preparation_and_after_the_post() {
     for after in [false, true] {
+        let location = ToolTarget::new("room", "north").unwrap();
+        let fixed = location.clone();
         let release = Arc::new(Notify::new());
         let hold = release.clone();
         let server = answering(move |_, r| {
@@ -156,6 +158,7 @@ async fn remember_checks_the_original_row_after_preparation_and_after_the_post()
             let notify = notify.clone();
             agent_with(
                 toolset(&url)
+                    .target(fixed.clone())
                     .for_account("room", owner(), move |r| {
                         let start = start.clone();
                         let notify = notify.clone();
@@ -177,7 +180,8 @@ async fn remember_checks_the_original_row_after_preparation_and_after_the_post()
             .a()
             .grant(
                 NewGrant::new("a", "room.read")
-                    .account("room")
+                    .with_connection(&ToolConnection::new("room", owner()).unwrap())
+                    .target(&location)
                     .every_thread()
                     .requested_by(owner())
                     .granted_by(owner()),

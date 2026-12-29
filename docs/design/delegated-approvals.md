@@ -305,6 +305,7 @@ let member = ToolsetTool::builder("return_folio")
 cargo run --locked --manifest-path examples/handbook/Cargo.toml --bin reservation-receipt
 ```
 
+- 고정 실행 대상이 있으면 매번 앱이 현재 설정에서 `ToolTarget`을 다시 확인한다. 소유자가 직접 승인했다면 `RetryAccess::from(&owner).target(&venue)`, 다른 소유자가 승인했다면 `RetryAccess::delegated(&visitor, &owner, connection_id).target(&venue)`를 전달한다. 대상이 바뀌거나 누락되면 원 호출 조회·관찰 기록·재조회가 모두 거절된다.
 - `delegated_approvals(true)`와 해당 기능을 지원하는 저장소를 사용한다. SDK는 최초 요청자, 단회 승인자, 계정 소유자, 연결 ID, 정확한 Task·호출과 두 실행의 저장 목록을 대조한다. 앱은 조회·기록·재조회마다 현재 권한을 확인한다. 연결이 폐기되거나 주체가 달라졌다면 확인을 중단한다.
 - 승인자인 소유자가 두 질문을 모두 볼 수 있는지 검사한다. 요청자 한 명으로 승인 자료를 얻거나, 승인자 한 명으로 타인의 업무 이력을 읽을 수 없다. 일반 `Retry`와 원본 확인 전용 대기를 모두 지원한다.
 - 기본 설정에서는 다른 소유자가 승인한 도구의 인자와 관찰을 재개한 모델에 넣지 않는다. `may_view_question`이 요청자에게도 원 승인과 재시도 질문을 모두 허용할 때만 같은 Task의 모델이 그 인자와 관찰을 받는다. 앱은 그 범위에서 공개 가능한 자료만 관찰로 제출한다.

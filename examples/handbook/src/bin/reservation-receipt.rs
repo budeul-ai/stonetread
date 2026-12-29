@@ -18,6 +18,7 @@ const ROOM: &str = "Maple";
 struct Calendar {
     visitor: Author,
     owner: Author,
+    venue: ToolTarget,
     // A stand-in for the independent service's one available time slot.
     receipt: OnceLock<(CallOrigin, ToolCallId)>,
 }
@@ -31,6 +32,9 @@ impl Toolset for Calendar {
     }
     fn account_owner(&self) -> Option<&Author> {
         Some(&self.owner)
+    }
+    fn target(&self) -> Option<&ToolTarget> {
+        Some(&self.venue)
     }
     fn allows_unknown_retry(&self) -> bool {
         false
@@ -59,6 +63,7 @@ impl Toolset for Calendar {
                 || call.arguments != json!({"room":ROOM})
                 || cx.requested_by() != Some(&self.visitor)
                 || cx.approved_by() != Some(&self.owner)
+                || cx.target() != Some(&self.venue)
                 || cx.is_cancelled()
                 || self
                     .receipt
@@ -75,7 +80,7 @@ impl Toolset for Calendar {
 impl Calendar {
     fn access(&self) -> RetryAccess<'_> {
         // In production, reauthenticate and resolve the current binding here.
-        RetryAccess::delegated(&self.visitor, &self.owner, CALENDAR)
+        RetryAccess::delegated(&self.visitor, &self.owner, CALENDAR).target(&self.venue)
     }
 
     fn check(&self, target: &RetryTarget) -> Result<ToolObservation> {
@@ -105,6 +110,7 @@ async fn main() -> Result<()> {
     let calendar = Arc::new(Calendar {
         visitor: Author::user("visitor"),
         owner: Author::user("curator"),
+        venue: ToolTarget::new("gallery", "north")?,
         receipt: OnceLock::new(),
     });
     let thread = ThreadId::generate();

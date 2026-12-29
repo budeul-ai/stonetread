@@ -197,7 +197,7 @@ async fn restart(store: Arc<dyn Store>, peer: Arc<dyn Store>) -> anyhow::Result<
 #[tokio::test]
 async fn one_withdrawal_preserves_the_other_approval_across_restart() -> anyhow::Result<()> {
     let store = Arc::new(MemoryStore::new());
-    restart(store.clone(), store).await
+    Box::pin(restart(store.clone(), store)).await
 }
 
 #[tokio::test]
@@ -208,7 +208,7 @@ async fn mysql_reconnect_preserves_the_original_owner_and_call() -> anyhow::Resu
     };
     let left: Arc<dyn Store> = Arc::new(db.store());
     let right: Arc<dyn Store> = Arc::new(db.second_store().await);
-    restart(left.clone(), right.clone()).await?;
+    Box::pin(restart(left.clone(), right.clone())).await?;
     Box::pin(race(left.clone(), right.clone())).await?;
     delegated(left.clone(), right.clone()).await?;
     tokio::time::timeout(

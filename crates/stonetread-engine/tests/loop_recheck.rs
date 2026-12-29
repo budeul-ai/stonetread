@@ -203,7 +203,7 @@ async fn changing_the_connection_during_the_start_write_prevents_dispatch(backen
     set.set_account(Some("changed"));
     hold.release();
     run.wait().await.unwrap();
-    assert!(set.calls().is_empty());
+    assert_empty(&set.calls());
     let row = calls_named(&h, &t, "notion__create_page").await.remove(0);
     assert_eq!(row.status, ToolCallStatus::Failed);
     assert_eq!(row.target, Some(target));

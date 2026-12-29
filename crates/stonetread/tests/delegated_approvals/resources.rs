@@ -196,6 +196,8 @@ async fn lifecycle(app: App) {
 }
 
 async fn check_manual_grants(app: &App, rt: &Runtime, grant: &Grant) {
+    assert_eq!(grant.account, None);
+    let target = grant.target.as_ref().unwrap();
     for other in [
         NewGrant::new("records", &grant.key)
             .thread(&app.thread)
@@ -205,14 +207,10 @@ async fn check_manual_grants(app: &App, rt: &Runtime, grant: &Grant) {
             .any_requester(),
     ] {
         assert_eq!(
-            rt.grant(
-                other
-                    .account(grant.account.as_ref().unwrap())
-                    .granted_by(&app.user)
-            )
-            .await
-            .unwrap_err()
-            .code(),
+            rt.grant(other.target(target).granted_by(&app.user))
+                .await
+                .unwrap_err()
+                .code(),
             ErrorCode::InvalidArgument
         );
     }
@@ -221,7 +219,7 @@ async fn check_manual_grants(app: &App, rt: &Runtime, grant: &Grant) {
             NewGrant::new("records", "read")
                 .every_thread()
                 .any_requester()
-                .account(grant.account.as_ref().unwrap())
+                .target(target)
                 .granted_by(&app.user),
         )
         .await

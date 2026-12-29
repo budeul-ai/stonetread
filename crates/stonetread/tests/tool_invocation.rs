@@ -452,7 +452,7 @@ async fn an_answer_committed_during_visibility_check_reloads_the_view_without_re
     let q = pending(&rt, &run, &owner()).await;
     once.store(true, Ordering::SeqCst);
     let by = owner();
-    let (view, committed) = tokio::time::timeout(Duration::from_secs(12), async {
+    let (view, committed) = Box::pin(tokio::time::timeout(Duration::from_secs(12), async {
         tokio::join!(rt.tool_invocation(request.root_id(), &by), async {
             entered.notified().await;
             let next = rt
@@ -463,7 +463,7 @@ async fn an_answer_committed_during_visibility_check_reloads_the_view_without_re
             release.notify_one();
             next.run_ref()
         })
-    })
+    }))
     .await
     .unwrap();
     let view = view.unwrap();
@@ -700,7 +700,7 @@ async fn a_remembered_grant_is_explicit_revocable_and_cannot_bypass_the_gate() {
 
 #[tokio::test]
 async fn no_retry_after_unknown_even_if_the_tool_usually_allows_retries() {
-    unknown_effect(false).await;
+    Box::pin(unknown_effect(false)).await;
 }
 
 #[tokio::test]
@@ -754,7 +754,7 @@ async fn a_running_invocation_must_recheck_its_exact_grant_before_sending() {
 
 #[tokio::test]
 async fn panic_after_dispatch_is_unknown_and_never_retried() {
-    unknown_effect(true).await;
+    Box::pin(unknown_effect(true)).await;
 }
 
 async fn unknown_effect(crash: bool) {
@@ -1207,7 +1207,7 @@ async fn a_grant_from_someone_else_cannot_authorize_the_account() {
         .unwrap();
     rt.grant(
         stonetread::NewGrant::new("archive", "edition-7")
-            .account("catalogue")
+            .with_connection(&stonetread::ToolConnection::new("catalogue", owner()).unwrap())
             .requested_by(requester())
             .granted_by(requester())
             .every_thread(),

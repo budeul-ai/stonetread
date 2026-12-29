@@ -264,6 +264,6 @@ async fn a_local_group_and_an_mcp_provider_cannot_substitute_for_one_another() {
         stonetread::Outcome::Failed(_)
     ));
     assert_eq!(seen.load(Ordering::Relaxed), 1);
-    assert!(remote.calls().is_empty());
+    assert_eq!(remote.calls(), Vec::<stonetread::ToolsetCall>::new());
     rt.shutdown().await;
 }

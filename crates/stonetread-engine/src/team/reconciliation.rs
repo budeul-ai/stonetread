@@ -5,7 +5,7 @@ use crate::body::StoreReads;
 use stonetread_core::{
     Author, ErrorCode, ExecutionScope, MessageQuery, PendingQuestion, QuestionId, QuestionKind,
     QuestionQuery, QuestionRecord, QuestionStatus, Result, Role, RunId, RunRecord, RunRef,
-    StoredMessage, TeamLink, ToolCallId, ToolCallQuery, ToolCallRecord, ToolCallStatus,
+    StoredMessage, TeamLink, ToolCallId, ToolCallQuery, ToolCallRecord, ToolCallStatus, ToolTarget,
     store::{RetryTarget, ToolObservation, VerifiedToolObservation},
 };
 
@@ -13,11 +13,13 @@ use stonetread_core::{
 ///
 /// Pass `&Author` directly for the requester's own approval. Use
 /// [`Self::delegated`] only after checking both actors and the current
-/// connection. This does not grant access to the conversation or tool.
+/// connection. For either form, use [`Self::target`] when the host configured
+/// a fixed destination. This does not grant access to the conversation or tool.
 #[derive(Clone, Copy)]
 pub struct RetryAccess<'a> {
     requester: &'a Author,
     connection: Option<(&'a Author, &'a str)>,
+    target: Option<&'a ToolTarget>,
 }
 
 impl<'a> From<&'a Author> for RetryAccess<'a> {
@@ -25,6 +27,7 @@ impl<'a> From<&'a Author> for RetryAccess<'a> {
         Self {
             requester,
             connection: None,
+            target: None,
         }
     }
 }
@@ -38,11 +41,23 @@ impl<'a> RetryAccess<'a> {
         Self {
             requester,
             connection: Some((owner, connection_id)),
+            target: None,
         }
     }
 
+    /// Pin the current fixed destination for a host read. Supply this on each
+    /// read and commit of a targeted call, including a self-approved one.
+    /// Omitting it permits only calls without a fixed destination.
+    #[must_use]
+    pub fn target(mut self, target: &'a ToolTarget) -> Self {
+        self.target = Some(target);
+        self
+    }
+
     fn matches(self, target: &RetryTarget) -> bool {
-        if target.approval.requested_by.as_ref() != Some(self.requester) {
+        if target.approval.requested_by.as_ref() != Some(self.requester)
+            || target.approval.target.as_ref() != self.target
+        {
             return false;
         }
         match self.connection {
