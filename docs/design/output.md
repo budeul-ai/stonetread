@@ -377,7 +377,7 @@ CUSTOM                name: stonetread.message
 | 인자 | `st_tool_calls`에 저장된 인자 그대로. 승인되면 이것이 실행된다 |
 | agent | 물은 agent |
 | 시킨 사람 | 물은 run을 시킨 사람 |
-| 실행 대상 | `account`에 로컬 도구의 `ToolTarget` 키 또는 외부 Toolset의 계정 이름표가 들어간다. 대상이 없는 호출에서는 생략한다. |
+| 실행 대상 | `account`는 연결 ID이고 `target`은 고정 대상 키다. 둘을 함께 표시할 수 있고 각각 없는 경우에는 생략한다. |
 | 외부 도구 | `toolset`은 외부 Toolset의 이름이다. 로컬 그룹 이름은 이 필드에 싣지 않는다. |
 | 계정의 주인 | toolset에 `.account_owner`가 적혀 있으면 그 사람. 기본으로 이 사람이 답한다 |
 | 기억할 수 있는지 | 승인이 제안한 키, 요청자 범위, 기억 상한(`upto`), 지정한 경우 동의의 수명(`expiresIn`, 밀리초) |
@@ -388,7 +388,8 @@ CUSTOM                name: stonetread.message
 {
   "tool": "issues__close",
   "arguments": "{\"id\":7}",
-  "account": "local:v1:issues:org-7/repo-42/user-3"
+  "account": "issues-7",
+  "target": "local:v1:issues:org-7/repo-42"
 }
 ```
 
@@ -396,7 +397,7 @@ CUSTOM                name: stonetread.message
 
 interrupt의 `reason`은 질문의 종류(`approval`, `input`, `retry`)다. `"tool_call"`은 쓰지 않는다.
 CopilotKit이 그 이유의 interrupt를 Client Tool로 실행하기 때문이다. 위의 것은 interrupt의 `metadata.stonetread`에
-`agent`, `runId`, `requestedBy`, `tool`, `arguments`, `toolset`, `account`, `accountOwner`,
+`agent`, `runId`, `requestedBy`, `tool`, `arguments`, `toolset`, `account`, `accountOwner`, `target`,
 `remember`(`{"key", "anyRequester", "upto", "expiresIn"?}`), `choices`로 실린다. 해당하는 것만 싣는다. 사람(`requestedBy`, `accountOwner`, 카드의 `answeredBy`)은
 `{"id", "name"?}`이라서 화면이 "지영님의 승인을 기다린다"를 그릴 수 있다. 메시지의 `metadata.stonetread.author`는
 글쓴이의 id이고, 표시 이름은 AG-UI 메시지의 `name`에 실린다. 질문 카드의 내용은 `questionId`, `message`,

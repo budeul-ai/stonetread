@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Any, Literal, NotRequired, TypedDict
 
 if TYPE_CHECKING:
     from ._errors import StoneTreadError
-    from ._native import OutputSpeed, Pause, RunHandle, VerifiedToolResult
+    from ._native import OutputSpeed, Pause, RunHandle, VerifiedToolResult, ToolTarget, ToolConnection
 
 __all__ = [
     "AcceptedMessage",
@@ -180,6 +180,14 @@ class ToolCall:
     toolset: str | None = None
     account: str | None = None
     account_owner: Author | None = None
+    target: ToolTarget | None = field(default=None, kw_only=True)
+
+    @property
+    def connection(self) -> ToolConnection | None:
+        """The authenticated connection. Fixed destinations are available separately."""
+        from ._native import ToolConnection
+
+        return ToolConnection(self.account, self.account_owner) if self.account else None
 
     def arguments_json(self) -> Any:
         """The arguments read as JSON. `ValueError` when the model wrote JSON that does not parse."""
@@ -590,6 +598,14 @@ class PendingQuestion:
     remember: RememberOffer | None = None
     expires_at: datetime.datetime | None = None
     origin: CallOrigin = field(default_factory=CallOrigin)
+    target: ToolTarget | None = field(default=None, kw_only=True)
+
+    @property
+    def connection(self) -> ToolConnection | None:
+        """The authenticated connection. Fixed destinations are available separately."""
+        from ._native import ToolConnection
+
+        return ToolConnection(self.account, self.account_owner) if self.account else None
 
     def default_may_answer(self, by: str) -> bool:
         """Apply the SDK's default answer policy, without invoking application hooks."""
@@ -838,6 +854,15 @@ class Grant:
     revoked_at: datetime.datetime | None
     revoked_by: Author | None
     root_run_id: str | None = field(default=None, kw_only=True)
+    account_owner: Author | None = field(default=None, kw_only=True)
+    target: ToolTarget | None = field(default=None, kw_only=True)
+
+    @property
+    def connection(self) -> ToolConnection | None:
+        """The authenticated connection. Fixed destinations are available separately."""
+        from ._native import ToolConnection
+
+        return ToolConnection(self.account, self.account_owner) if self.account else None
 
     @property
     def scope(self) -> Literal["global", "thread", "standalone"]:

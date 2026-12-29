@@ -85,7 +85,9 @@ its history when available, and the scoped catalog. A protected key cannot be de
 ## API contracts
 
 - `GET /api/context` returns the runtime's registered model aliases, tool groups, skills
-  and toolset or connector names. Register entries in `Catalog` to make them selectable.
+  and toolset names, including those supplied at run time. Register entries in
+  `AgentCatalog` to make them selectable. The `connector` field remains `true` for
+  a toolset registered through a provider.
   Tools attached only to unrelated static agents remain private.
 - `POST /api/parse` decodes YAML or JSON using the SDK. `POST /api/check` also resolves
   references and runs host policy. Neither endpoint writes the definition, calls the
@@ -219,7 +221,7 @@ Memory-only data disappears on process exit.
 ## Publishing and running
 
 - Keep authentication, session expiry, origin checks, CSRF protection, audit visibility
-  and tenant isolation in the host. Keep secrets in the application's connector code.
+  and tenant isolation in the host. Supply credentials through a host-side callback.
 - Use `.policy(...)` in Rust or `policy=...` in Python to restrict the resolved catalog
   entries. Check runtime access independently for the actual requester using `agent_policy`.
 - The editor checks YAML and JSON with the SDK. Web drafts cannot read server files. A save

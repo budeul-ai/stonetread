@@ -475,5 +475,7 @@ fn tool_call(record: &ToolCallRecord) -> ToolCall {
     .runs_on(record.runs_on);
     call.toolset = toolset;
     call.account.clone_from(&record.account);
+    call.account_owner.clone_from(&record.account_owner);
+    call.target.clone_from(&record.target);
     call
 }

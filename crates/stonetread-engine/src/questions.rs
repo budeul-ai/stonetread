@@ -608,6 +608,7 @@ pub(crate) struct CallShown<'a> {
     pub(crate) toolset: Option<&'a str>,
     pub(crate) account: Option<&'a str>,
     pub(crate) account_owner: Option<&'a Author>,
+    pub(crate) target: Option<&'a stonetread_core::ToolTarget>,
     pub(crate) authorization: Option<&'a str>,
 }
 
@@ -657,6 +658,7 @@ pub(crate) fn gate_question(
             toolset: call.toolset.map(str::to_owned),
             account: call.account.map(str::to_owned),
             account_owner: call.account_owner.cloned(),
+            target: call.target.cloned(),
             remember,
             authorization_fingerprint: call.authorization.map(str::to_owned),
             subagent: None,
@@ -792,6 +794,7 @@ pub(crate) fn retry(
             toolset: call.toolset.map(str::to_owned),
             account: call.account.map(str::to_owned),
             account_owner: call.account_owner.cloned(),
+            target: call.target.cloned(),
             authorization_fingerprint: call.authorization.map(str::to_owned),
             ..stonetread_core::QuestionBody::default()
         },
@@ -835,6 +838,7 @@ pub(crate) fn as_pending(
     pending.toolset.clone_from(&body.toolset);
     pending.account.clone_from(&body.account);
     pending.account_owner.clone_from(&body.account_owner);
+    pending.target.clone_from(&body.target);
     pending.remember.clone_from(&body.remember);
     pending.subagent.clone_from(&body.subagent);
     pending

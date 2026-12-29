@@ -390,8 +390,12 @@ pub struct ToolCallRecord {
     pub arguments: String,
     /// Where it runs.
     pub runs_on: RunsOn,
-    /// The remote account or [`crate::ToolTarget`] key, recorded at gating or start.
+    /// The connection ID, recorded at gating or start.
     pub account: Option<String>,
+    /// Connection owner at the first gate, independent of the approver.
+    pub account_owner: Option<Author>,
+    /// Fixed execution destination at the same gate.
+    pub target: Option<crate::ToolTarget>,
     /// Where it stands.
     pub status: ToolCallStatus,
     /// How many times it was run again after its result was unknown: 0 or 1.
@@ -410,6 +414,33 @@ pub struct ToolCallRecord {
     pub started_at: Option<UtcDateTime>,
     /// When it finished.
     pub finished_at: Option<UtcDateTime>,
+}
+
+impl ToolCallRecord {
+    /// Whether at least one destination dimension is bound.
+    #[must_use]
+    pub fn has_destination(&self) -> bool {
+        self.account.is_some() || self.account_owner.is_some() || self.target.is_some()
+    }
+
+    /// Match the host's original connection, owner and target with a run snapshot.
+    /// This does not check access or tool schema.
+    #[must_use]
+    pub fn matches_destination(&self, snapshot: &crate::AgentSnapshot) -> bool {
+        snapshot.matches_destination(
+            &self.name,
+            self.runs_on,
+            self.account.as_deref(),
+            self.account_owner.as_ref(),
+            self.target.as_ref(),
+        )
+    }
+
+    /// The selected connection, excluding any fixed execution destination.
+    #[must_use]
+    pub fn connection(&self) -> Option<crate::ToolConnection> {
+        crate::ToolConnection::from_binding(self.account.as_deref(), self.account_owner.as_ref())
+    }
 }
 
 /// A question (`st_questions`).
@@ -518,6 +549,7 @@ impl QuestionRecord {
             toolset: self.body.toolset.clone(),
             account: self.body.account.clone(),
             account_owner: self.body.account_owner.clone(),
+            target: self.body.target.clone(),
             remember: self.body.remember.clone(),
             expires_at: self.expires_at,
             subagent: self.body.subagent.clone(),
@@ -1244,6 +1276,10 @@ pub struct ToolCallStart {
     pub grant_id: Option<GrantId>,
     /// Written when not yet set (S6).
     pub account: Option<String>,
+    /// Connection owner at the first gate, independent of the approver.
+    pub account_owner: Option<Author>,
+    /// Fixed execution destination at the same gate.
+    pub target: Option<crate::ToolTarget>,
     /// Running again a call whose result was unknown.
     pub retry: bool,
 }
@@ -1272,6 +1308,10 @@ pub struct ToolCallUpdate {
     pub status: ToolCallStatus,
     /// Written when not yet set (S6).
     pub account: Option<String>,
+    /// Connection owner at the first gate, independent of the approver.
+    pub account_owner: Option<Author>,
+    /// Fixed execution destination at the same gate.
+    pub target: Option<crate::ToolTarget>,
     /// Why it did not succeed.
     pub error: Option<String>,
     /// The result, a tool message; stored and pointed at by `result_seq`.
@@ -2100,8 +2140,8 @@ pub trait Store: Send + Sync + 'static {
     ///   does not keep an earlier attempt's reason. A retry start that is refused (`RetryUsed`
     ///   when `retries` is already 1, `GrantGone`, a status it cannot start from) changes
     ///   nothing, the call's `error` included.
-    /// - **S6.** `account` is written by the first write that carries it and never changed
-    ///   after.
+    /// - **S6.** The connection ID, its owner and the fixed target are bound together by
+    ///   the first write that carries a destination and never changed afterwards.
     ///
     /// After `AlreadyApplied` (W2): `tool_calls()` gives each call's status as it is now. A
     /// call that is `running` was started by this batch; a call that is not can only be
@@ -2125,8 +2165,8 @@ pub trait Store: Send + Sync + 'static {
     ///   result: `INVALID_ARGUMENT`, nothing written (unlike K4). A call never becomes final
     ///   with a `result` given and `result_seq` empty. A call may belong to an earlier run of
     ///   the thread.
-    /// - **S6.** `account` is written by the first write that carries it and never changed
-    ///   after.
+    /// - **S6.** The connection ID, its owner and the fixed target are bound together by
+    ///   the first write that carries a destination and never changed afterwards.
     /// - **S7.** `allowed_by` of a `ToolCallUpdate` (here, in `post_question` and in
     ///   `finish_run`) is written when the call has none yet and never changed after.
     ///
@@ -2404,8 +2444,8 @@ pub trait Store: Send + Sync + 'static {
 
     /// The remembered approval that matches, the narrowest first.
     ///
-    /// - **G1.** `find_grant` returns a live, unexpired row that matches agent, key, account
-    ///   (byte for byte; none = ''), requester (the lookup's, or a row for anyone) and thread
+    /// - **G1.** `find_grant` returns a live, unexpired row that matches agent, key, connection ID,
+    ///   connection owner, target (all byte for byte, none = ''), requester (the lookup's, or a row for anyone) and thread
     ///   (the lookup's, or a row for every thread). A run nobody asked for matches only rows
     ///   for anyone.
     /// - **G2.** The narrower row wins: this thread before every thread, this requester before
@@ -2448,14 +2488,14 @@ pub trait Store: Send + Sync + 'static {
 
     /// Puts in a remembered approval without a question.
     ///
-    /// - **G3.** One live row per (agent, key, account, requester-or-anyone, thread-or-every).
+    /// - **G3.** One live row per (agent, key, connection ID, owner, target, requester-or-anyone, thread-or-every).
     ///   `put_grant` and A5 renew it (new `granted_by`, `expires_at`, `question_id`). A revoked
     ///   row does not stand in the way of a new one. `put_grant` stores `expires_at = now +
     ///   NewGrant::expires_in` when it is given (T2).
     /// - **G4.** `put_grant` refuses a `NewGrant` that `NewGrant::validate` refuses: one that
     ///   does not say whose requests (a requester or anyone) and where (a thread or every
     ///   thread), or says both of a pair, or has no granter, or whose key (`check_grant_key`),
-    ///   account (`limits::check_account`: at most 255 characters) or lifetime
+    ///   account (`limits::check_toolset_account`: at most 255 characters) or lifetime
     ///   (`limits::check_duration`) breaks its rule: `INVALID_ARGUMENT`; a bad id:
     ///   `INVALID_ID`. A `NewGrant` naming an unknown thread: `THREAD_NOT_FOUND`; a deleted
     ///   thread: `THREAD_DELETED`. An archived thread is allowed.
@@ -2743,7 +2783,7 @@ pub trait Store: Send + Sync + 'static {
     /// - **RD1.** `messages` returns rows in `seq` order. An assistant message read back has
     ///   its `tool_calls` filled from the call rows in ordinal order, with `toolset` from
     ///   [`split_toolset_tool`](crate::split_toolset_tool) for `runs_on = toolset` and
-    ///   `account_owner` none.
+    ///   the recorded connection ID, owner ID and destination when present.
     /// - **RD7.** With `roles` given, `messages` returns only messages of those roles, still in
     ///   `seq` order.
     fn messages<'a>(&'a self, query: &'a MessageQuery) -> StoreFuture<'a, Vec<StoredMessage>>;
@@ -3201,6 +3241,7 @@ mod tests {
                 toolset: Some("mail".into()),
                 account: Some("team@example.com".into()),
                 account_owner: Some(Author::user("2")),
+                target: None,
                 remember: None,
                 authorization_fingerprint: None,
                 subagent: None,

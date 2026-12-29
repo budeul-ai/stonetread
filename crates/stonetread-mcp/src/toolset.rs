@@ -1,7 +1,7 @@
 //! `McpToolset`: the builder, the listing and the call (api.md "toolset";
 //! skills-and-toolsets.md "toolset", "규칙", "MCP에서 쓰는 것").
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -45,7 +45,26 @@ pub(crate) const MAX_LIST_BYTES: usize = 8 * 1024 * 1024;
 
 const UNREADABLE_LIST: &str = "the tool server's tool list could not be read";
 
+fn default_client_info() -> (String, String) {
+    (
+        connect::DEFAULT_CLIENT_NAME.to_owned(),
+        connect::DEFAULT_CLIENT_VERSION.to_owned(),
+    )
+}
+
 type GateFn = Arc<dyn Fn(&ToolsetTool, &Value, &ToolContext) -> PermissionDecision + Send + Sync>;
+
+/// Points where the host can withdraw a run's access to a tool or its answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum McpCheckPhase {
+    /// The request is ready to send, including after credential refresh.
+    BeforeSend,
+    /// The service received the request. A refusal here withholds the result.
+    BeforeResult,
+}
+
+type Recheck =
+    Arc<dyn Fn(McpCheckPhase, ToolsetCall, ToolContext) -> BoxFuture<'static, bool> + Send + Sync>;
 
 /// The tools of an MCP server, reached over Streamable HTTP, as an agent's toolset.
 ///
@@ -64,7 +83,9 @@ pub struct McpToolset {
     chosen: Chosen,
     idempotent: HashSet<String>,
     effects: BTreeMap<String, ToolEffect>,
+    observe_only: BTreeSet<String>,
     gate: Option<GateFn>,
+    recheck: Option<Recheck>,
     policy: ToolsetPolicy,
     warned_missing_rules: std::sync::Once,
     timeout: Duration,
@@ -74,6 +95,7 @@ pub struct McpToolset {
 pub struct McpToolsetBuilder {
     config: McpToolsetConfig,
     effects: BTreeMap<String, ToolEffect>,
+    observe_only: BTreeSet<String>,
     revision: ProtocolRevision,
     ca_pem: Option<Arc<str>>,
     retry_calls: bool,
@@ -82,6 +104,7 @@ pub struct McpToolsetBuilder {
     account_binding: Option<Result<(String, Author, CredentialFn)>>,
     credentials: Option<CredentialFn>,
     gate: Option<GateFn>,
+    recheck: Option<Recheck>,
 }
 
 impl McpToolset {
@@ -96,6 +119,7 @@ impl McpToolset {
         McpToolsetBuilder {
             config,
             effects: BTreeMap::new(),
+            observe_only: BTreeSet::new(),
             revision: ProtocolRevision::default(),
             ca_pem: None,
             retry_calls: true,
@@ -104,6 +128,7 @@ impl McpToolset {
             account_binding: None,
             credentials: None,
             gate: None,
+            recheck: None,
         }
     }
 }
@@ -264,6 +289,13 @@ impl McpToolsetBuilder {
         self
     }
 
+    /// Pin an immutable service destination in addition to the connection.
+    #[must_use]
+    pub fn target(mut self, target: stonetread_core::ToolTarget) -> Self {
+        self.config.target = Some(target);
+        self
+    }
+
     /// The label of the account this toolset acts on. Not a secret; shown in questions.
     #[must_use]
     pub fn account(mut self, label: impl Into<String>) -> Self {
@@ -311,6 +343,24 @@ impl McpToolsetBuilder {
         self
     }
 
+    /// For these selected members, never send a second request to recover
+    /// from a lost response. A task with a single owner approval may wait for
+    /// the host to verify the original effect. The engine refuses resend
+    /// approvals. Other unknown outcomes are final.
+    ///
+    /// Use bare names from [`Self::tools`]. These members cannot also be
+    /// idempotent. Their HTTP transport disables redirects and retries,
+    /// independently of other members and [`Self::retry_calls`]. A new
+    /// model call has its own ID. The host still deduplicates new requests.
+    #[must_use]
+    pub fn observe_only_on_unknown(
+        mut self,
+        names: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        self.observe_only.extend(names.into_iter().map(Into::into));
+        self
+    }
+
     /// Declare named rules and the fallback. Mutually exclusive with a custom gate.
     #[must_use]
     pub fn policy(mut self, policy: ToolsetPolicy) -> Self {
@@ -318,6 +368,32 @@ impl McpToolsetBuilder {
         self
     }
 
+    /// Revalidate the host's current access before dispatch and disclosure.
+    ///
+    /// The callback receives the bare tool name and arguments with the running
+    /// context. Capture the verified connection and owner in the closure. A
+    /// check can only restrict access, never authorize a call. Keep it free
+    /// of side effects. False, timeout, cancellation and panic fail closed.
+    /// A refusal after dispatch yields a final unknown, with no resend.
+    ///
+    /// The engine's original approval and grant checks still apply. This
+    /// callback is for asynchronous application checks, including calls that
+    /// used no remembered grant. A direct owner operation outside a runtime
+    /// uses its own final check instead.
+    #[must_use]
+    pub fn recheck<F, Fut>(mut self, check: F) -> Self
+    where
+        F: Fn(McpCheckPhase, ToolsetCall, ToolContext) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = bool> + Send + 'static,
+    {
+        self.recheck = Some(Arc::new(move |phase, call, cx| {
+            Box::pin(check(phase, call, cx))
+        }));
+        self
+    }
+
+    /// An account-bound gate can run again before transmission and before
+    /// disclosing results. It must be repeatable and free of side effects.
     /// The toolset's gate. Without it every call asks for approval ("Run {toolset}__{tool}?").
     #[must_use]
     pub fn gate(
@@ -356,6 +432,24 @@ impl McpToolsetBuilder {
     }
 
     fn check_effects(&self) -> Result<()> {
+        for name in &self.observe_only {
+            if self
+                .config
+                .tools
+                .as_ref()
+                .is_none_or(|names| !names.contains(name))
+                || !stonetread_core::limits::is_model_tool_name(&format!(
+                    "{}__{name}",
+                    self.config.name
+                ))
+                || name.is_empty()
+                || self.config.idempotent.contains(name)
+            {
+                return Err(Error::invalid_argument(
+                    "observation requires an explicitly selected, non-idempotent member",
+                ));
+            }
+        }
         for name in self.effects.keys() {
             // Direct discovery also supports names that cannot be exposed
             // unchanged in a model schema. The engine validates those separately.
@@ -403,6 +497,7 @@ impl McpToolsetBuilder {
         let transport = Transport {
             revision,
             ca_pem: self.ca_pem,
+            guarded: self.recheck.is_some() || (self.gate.is_some() && config.account.is_some()),
             retry_calls: self.retry_calls
                 && revision != ProtocolRevision::Auto
                 && !self.isolated_http_session
@@ -430,17 +525,12 @@ impl McpToolsetBuilder {
                 config.name
             )));
         }
-        let mut header_key: Vec<(String, String)> = headers
-            .iter()
-            .map(|(name, value)| {
-                (
-                    name.as_str().to_owned(),
-                    String::from_utf8_lossy(value.as_bytes()).into_owned(),
-                )
-            })
-            .collect();
-        header_key.sort();
-        let direct_http = (!single_call && (transport.ca_pem.is_some() || !transport.retry_calls))
+        let header_key = header_key(&headers);
+        let direct_http = (!single_call
+            && (transport.ca_pem.is_some()
+                || !transport.retry_calls
+                || !self.observe_only.is_empty()
+                || transport.guarded))
             .then(|| connect::direct_http(&config.url, transport.ca_pem.as_deref()))
             .transpose()?;
         let idempotent = if transport.retry_calls {
@@ -457,12 +547,12 @@ impl McpToolsetBuilder {
                 url: config.url,
                 headers: header_key,
                 account: config.account,
-                client_info: config.client_info.unwrap_or_else(|| {
-                    (
-                        connect::DEFAULT_CLIENT_NAME.to_owned(),
-                        connect::DEFAULT_CLIENT_VERSION.to_owned(),
-                    )
-                }),
+                owner_id: config
+                    .account_owner
+                    .as_ref()
+                    .map(|owner| owner.id().to_owned()),
+                target: config.target,
+                client_info: config.client_info.unwrap_or_else(default_client_info),
             },
             name: config.name,
             headers,
@@ -475,12 +565,28 @@ impl McpToolsetBuilder {
             }),
             idempotent,
             effects: self.effects,
+            observe_only: self.observe_only,
             policy: config.policy.unwrap_or_default(),
             warned_missing_rules: std::sync::Once::new(),
             gate: self.gate,
+            recheck: self.recheck,
             timeout: config.timeout,
         })
     }
+}
+
+fn header_key(headers: &HashMap<HeaderName, HeaderValue>) -> Vec<(String, String)> {
+    let mut header_key: Vec<(String, String)> = headers
+        .iter()
+        .map(|(name, value)| {
+            (
+                name.as_str().to_owned(),
+                String::from_utf8_lossy(value.as_bytes()).into_owned(),
+            )
+        })
+        .collect();
+    header_key.sort();
+    header_key
 }
 
 /// What a request came back with.
@@ -557,8 +663,10 @@ impl McpToolset {
     async fn conn(
         &self,
         token: Option<&str>,
+        retry_calls: bool,
     ) -> std::result::Result<(ClientKey, Arc<Conn>), Failure> {
-        let key = registry().client_key(&self.account_key, token);
+        let mut key = registry().client_key(&self.account_key, token);
+        key.account.transport.retry_calls = retry_calls;
         let began = tokio::time::Instant::now();
         let timed_out = |_| {
             Failure::NoAnswer(
@@ -582,18 +690,17 @@ impl McpToolset {
         // Queueing for a shared client and discovery use one budget.
         let remaining = self.timeout.saturating_sub(began.elapsed());
         let http = match &self.direct_http {
-            Some(client) => client,
-            None => registry().http.for_url(&self.account_key.url)?,
+            Some(client)
+                if !retry_calls
+                    || key.account.transport.guarded
+                    || key.account.transport.ca_pem.is_some() =>
+            {
+                client
+            }
+            _ => registry().http.for_url(&self.account_key.url)?,
         };
         let start_time = Instant::now();
-        let started = self
-            .start_client(
-                http,
-                token,
-                remaining,
-                self.account_key.transport.retry_calls,
-            )
-            .await;
+        let started = self.start_client(http, token, remaining, retry_calls).await;
         match started {
             Ok(conn) => {
                 let conn = Arc::new(conn);
@@ -661,13 +768,12 @@ impl McpToolset {
         Ok(fresh)
     }
 
-    /// One request under the time limit; `cx`'s stop cancels it.
-    async fn send(
+    async fn post_slot<'a>(
         &self,
-        conn: &Conn,
-        request: ClientRequest,
+        conn: &'a Conn,
         cx: Option<&ToolContext>,
-    ) -> std::result::Result<Answer, Failure> {
+        call: Option<&ToolsetCall>,
+    ) -> std::result::Result<tokio::sync::SemaphorePermit<'a>, Failure> {
         // A stop that came while credentials were fetched or the client started
         // sends nothing.
         if cx.is_some_and(ToolContext::is_cancelled) {
@@ -675,7 +781,6 @@ impl McpToolset {
         }
         // Bound admission before enqueueing to rmcp, whose response timer cannot
         // distinguish waiting for a POST slot from an unanswered in-flight POST.
-        let began = tokio::time::Instant::now();
         let acquire = tokio::time::timeout(self.timeout, conn.posts.acquire());
         let acquired = match cx {
             Some(cx) => tokio::select! {
@@ -685,11 +790,34 @@ impl McpToolset {
             },
             None => acquire.await,
         };
-        let _post = acquired
+        let slot = acquired
             .map_err(|_| {
                 Failure::NotSent("the call timed out waiting for a tool server request slot".into())
             })?
             .map_err(|_| Failure::NotSent("the tool server connection is closed".into()))?;
+        // An awaited connection, list refresh or queue slot may have outlived
+        // the user's permission. Check each dispatch, including a second 401
+        // or header negotiation attempt, before handing the request to rmcp.
+        if let (Some(call), Some(cx)) = (call, cx)
+            && !self.current(McpCheckPhase::BeforeSend, call, cx).await
+        {
+            return Err(Failure::NotSent(
+                "MCP operation no longer authorized".into(),
+            ));
+        }
+        Ok(slot)
+    }
+
+    /// One request under the time limit; `cx`'s stop cancels it.
+    async fn send(
+        &self,
+        conn: &Conn,
+        request: ClientRequest,
+        cx: Option<&ToolContext>,
+        call: Option<&ToolsetCall>,
+    ) -> std::result::Result<Answer, Failure> {
+        let began = tokio::time::Instant::now();
+        let _post = self.post_slot(conn, cx, call).await?;
         let remaining = self.timeout.saturating_sub(began.elapsed());
         if remaining.is_zero() {
             return Err(Failure::NotSent(
@@ -832,7 +960,7 @@ impl McpToolset {
         look_for: Option<&str>,
     ) -> std::result::Result<(ListEntry, bool), Failure> {
         let pages = self.read_pages(key, conn, look_for).await?;
-        if self.needs_listing(conn) {
+        if conn.needs_listing() {
             conn.replace_listing(&self.chosen, &pages.tools, pages.valid_until);
         }
         let entry = ListEntry::new(
@@ -911,7 +1039,7 @@ impl McpToolset {
                 let lifetime = Duration::from_millis(ttl_ms);
                 pages.server_limit = pages.server_limit.min(lifetime);
                 if let Channel::Stateless(conn) = conn
-                    && self.needs_listing(conn)
+                    && conn.needs_listing()
                 {
                     let now = Instant::now();
                     let until = now.checked_add(lifetime).unwrap_or(now);
@@ -971,7 +1099,10 @@ impl McpToolset {
         if self.account_key.transport.revision == ProtocolRevision::Auto {
             // Negotiate under the current identity before looking up a list. An Auto list
             // is private, keyed by the effective revision, with no stale fallback.
-            let (key, conn) = match self.conn(token.as_deref()).await {
+            let (key, conn) = match self
+                .conn(token.as_deref(), self.account_key.transport.retry_calls)
+                .await
+            {
                 Ok(connection) => connection,
                 Err(error) => return (Err(error), None),
             };
@@ -988,7 +1119,9 @@ impl McpToolset {
         loop {
             let key = registry().client_key(&self.account_key, token.as_deref());
             let load = || async {
-                let (key, conn) = self.conn(token.as_deref()).await?;
+                let (key, conn) = self
+                    .conn(token.as_deref(), self.account_key.transport.retry_calls)
+                    .await?;
                 self.read_list(&key, &conn, None)
                     .await
                     .map(|(entry, _)| entry)
@@ -1083,7 +1216,13 @@ impl McpToolset {
             passed_on.open_world = hints.open_world_hint;
             passed_on
         });
-        ToolsetTool::builder(tool.name.to_string())
+        let member = ToolsetTool::builder(tool.name.to_string());
+        let member = if self.observe_only.contains(tool.name.as_ref()) {
+            member.observe_only_on_unknown()
+        } else {
+            member
+        };
+        member
             .effect(
                 self.effects
                     .get(tool.name.as_ref())
@@ -1132,6 +1271,7 @@ impl McpToolset {
 
 mod catalog;
 mod once;
+mod provider;
 mod raw;
 mod scoped;
 mod session;
@@ -1139,6 +1279,7 @@ use session::Channel;
 
 pub use catalog::McpToolCatalog;
 pub use once::{CallAccount, McpCallCheck};
+pub use provider::{McpBinding, McpServer};
 
 impl McpToolset {
     fn configured_gate(
@@ -1161,10 +1302,6 @@ impl McpToolset {
         })
     }
 
-    fn needs_listing(&self, conn: &Conn) -> bool {
-        !self.account_key.transport.retry_calls || conn.revision == ProtocolRevision::V2025_11_25
-    }
-
     // A public list may have come from another client. Ensure this client has the
     // selected tool's parameter headers before dispatch, without a header-mismatch retry.
     async fn ensure_listing(
@@ -1174,7 +1311,7 @@ impl McpToolset {
         tool: &str,
         cx: &ToolContext,
     ) -> std::result::Result<(), Failure> {
-        if !self.needs_listing(conn) || conn.lists(&self.chosen, tool) {
+        if !conn.needs_listing() || conn.lists(&self.chosen, tool) {
             return Ok(());
         }
         let pages = until_stopped(cx, self.read_pages(key, conn, None))
@@ -1192,7 +1329,7 @@ impl McpToolset {
 
     async fn call_tool(
         &self,
-        call: ToolsetCall,
+        call: &ToolsetCall,
         cx: &ToolContext,
     ) -> std::result::Result<ToolsetOutput, Failure> {
         if !self.selected(&call.tool) {
@@ -1200,28 +1337,27 @@ impl McpToolset {
                 "the tool is outside the selected toolset".into(),
             ));
         }
-        let arguments = match call.arguments {
-            Value::Object(map) => Some(map),
-            Value::Null => None,
-            _ => {
-                return Err(Failure::NotSent(
-                    "the arguments of a tool call must be a JSON object".into(),
-                ));
-            }
-        };
+        let arguments = call_arguments(&call.arguments)?;
         let request = call_credential(cx, &call.tool);
         let mut token = until_stopped(cx, self.token(&request)).await?;
         let mut asked_again = false;
         let mut listed_again = false;
+        let retry_calls =
+            self.account_key.transport.retry_calls && !self.observe_only.contains(&call.tool);
         loop {
             if cx.is_cancelled() {
                 return Err(stopped_before_sending());
             }
-            let sent = match until_stopped(cx, self.conn(token.as_deref())).await {
+            let sent = match until_stopped(cx, self.conn(token.as_deref(), retry_calls)).await {
                 Ok((key, conn)) => {
                     self.ensure_listing(&key, &conn, &call.tool, cx).await?;
                     let answer = self
-                        .send(&conn, call_request(&call.tool, arguments.clone()), Some(cx))
+                        .send(
+                            &conn,
+                            call_request(&call.tool, arguments.cloned()),
+                            Some(cx),
+                            Some(call),
+                        )
                         .await;
                     Ok((key, conn, answer))
                 }
@@ -1240,7 +1376,7 @@ impl McpToolset {
                 | Err(Failure::Unauthorized {
                     message,
                     ask_again: true,
-                }) if self.account_key.transport.retry_calls && !asked_again => {
+                }) if retry_calls && !asked_again => {
                     asked_again = true;
                     token = until_stopped(cx, self.ask_again(&request, token.as_deref(), message))
                         .await?;
@@ -1268,9 +1404,7 @@ impl McpToolset {
                 // more (MCP basic/transports/streamable-http, "Custom Headers from Tool
                 // Parameters").
                 Answer::Rpc(error)
-                    if self.account_key.transport.retry_calls
-                        && error.code == ErrorCode::HEADER_MISMATCH
-                        && !listed_again =>
+                    if retry_calls && error.code == ErrorCode::HEADER_MISMATCH && !listed_again =>
                 {
                     listed_again = true;
                     // Only the list request can be in flight here. The server refused
@@ -1285,7 +1419,7 @@ impl McpToolset {
                         })?;
                 }
                 Answer::Rpc(error)
-                    if self.account_key.transport.retry_calls
+                    if retry_calls
                         && (error.code == ErrorCode::INVALID_PARAMS
                             || error.code == ErrorCode::METHOD_NOT_FOUND) =>
                 {
@@ -1384,6 +1518,16 @@ async fn until_stopped<T>(
     }
 }
 
+fn call_arguments(arguments: &Value) -> std::result::Result<Option<&Map<String, Value>>, Failure> {
+    match arguments {
+        Value::Object(map) => Ok(Some(map)),
+        Value::Null => Ok(None),
+        _ => Err(Failure::NotSent(
+            "the arguments of a tool call must be a JSON object".into(),
+        )),
+    }
+}
+
 fn call_request(tool: &str, arguments: Option<Map<String, Value>>) -> ClientRequest {
     let mut params = CallToolRequestParams::new(tool.to_owned());
     if let Some(arguments) = arguments {
@@ -1421,6 +1565,10 @@ impl Toolset for McpToolset {
         self.account_key.account.as_deref()
     }
 
+    fn target(&self) -> Option<&stonetread_core::ToolTarget> {
+        self.account_key.target.as_ref()
+    }
+
     fn account_owner(&self) -> Option<&Author> {
         self.account_owner.as_ref()
     }
@@ -1429,7 +1577,22 @@ impl Toolset for McpToolset {
         &'a self,
         start: &'a RunStart,
     ) -> BoxFuture<'a, std::result::Result<ToolsetListing, ToolsetCallError>> {
-        Box::pin(self.list(start))
+        Box::pin(async move {
+            let listing = self.list(start).await?;
+            if self.observe_only.iter().any(|name| {
+                listing
+                    .tools
+                    .iter()
+                    .filter(|tool| tool.name() == name)
+                    .count()
+                    != 1
+            }) {
+                return Err(ToolsetCallError::ToolChanged(
+                    "an observation-only member is missing or ambiguous".into(),
+                ));
+            }
+            Ok(listing)
+        })
     }
 
     fn declared_policy(&self) -> Option<&ToolsetPolicy> {
@@ -1450,6 +1613,10 @@ impl Toolset for McpToolset {
         !self.private_transport()
     }
 
+    fn allows_unknown_retry_for(&self, member: &str) -> bool {
+        self.allows_unknown_retry() && !self.observe_only.contains(member)
+    }
+
     fn policy_fingerprint(&self) -> Result<String> {
         let policy = ToolsetPolicy::fingerprint_with_effects(
             self.declared_policy(),
@@ -1457,7 +1624,17 @@ impl Toolset for McpToolset {
             &self.idempotent,
             &self.effects,
         )?;
-        if self.private_transport() {
+        let policy = if self.observe_only.is_empty() {
+            policy
+        } else {
+            scoped::digest(&("mcp.observe.v1", policy, &self.observe_only))?
+        };
+        let policy = if self.recheck.is_some() {
+            scoped::digest(&("mcp.recheck.v1", policy))?
+        } else {
+            policy
+        };
+        if self.binds_gate() || self.recheck.is_some() || !self.observe_only.is_empty() {
             self.binding_fingerprint(&policy)
         } else {
             Ok(policy)
@@ -1465,8 +1642,8 @@ impl Toolset for McpToolset {
     }
 
     fn gate(&self, tool: &ToolsetTool, arguments: &Value, cx: &ToolContext) -> PermissionDecision {
-        if self.private_transport() {
-            self.private_gate(tool, arguments, cx)
+        if self.binds_gate() {
+            self.checked_gate(tool, arguments, cx)
         } else {
             self.configured_gate(tool, arguments, cx)
         }
@@ -1482,9 +1659,22 @@ impl Toolset for McpToolset {
                 return Box::pin(self.private_call(call, cx)).await;
             }
             // Boxed: the call's state machine is large (clippy `large_futures`).
-            Box::pin(self.call_tool(call, cx))
-                .await
-                .map_err(Failure::into_error)
+            let outcome = Box::pin(self.call_tool(&call, cx)).await;
+            // A protected response, even an RPC error, can carry private
+            // service data. Bare, anonymous calls keep the original refusal
+            // if cancellation only stopped a diagnostic listing refresh.
+            let guarded = self.account().is_some()
+                || self.recheck.is_some()
+                || self.gate.is_some()
+                || cx.approved_by().is_some();
+            if guarded
+                && matches!(&outcome, Ok(_) | Err(Failure::Unknown(_)))
+                && !self.current(McpCheckPhase::BeforeResult, &call, cx).await
+            {
+                cx.forbid_unknown_retry();
+                return Err(ToolsetCallError::Unknown("MCP result withheld".into()));
+            }
+            outcome.map_err(Failure::into_error)
         })
     }
 }

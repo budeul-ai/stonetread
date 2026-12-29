@@ -224,7 +224,7 @@ pub struct AgentUses {
     pub tools: BTreeSet<String>,
     pub toolsets: BTreeSet<String>,
     pub accounts: BTreeSet<String>,
-    /// Stable non-secret account IDs by connector, including runtime selections.
+    /// Stable non-secret account IDs by toolset, including runtime selections.
     pub connections: BTreeMap<String, String>,
     /// Names explicitly narrowed to require approval by this definition.
     pub approval_required: BTreeSet<String>,

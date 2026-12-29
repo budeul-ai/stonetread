@@ -16,18 +16,20 @@ use std::{
 };
 
 type Set = Arc<dyn Toolset>;
-type Connector = Arc<
-    dyn Fn(ConnectRequest) -> BoxFuture<'static, Result<Option<Set>, ResolveError>> + Send + Sync,
+type ToolsetProvider = Arc<
+    dyn Fn(ToolsetRequest) -> BoxFuture<'static, Result<Option<Set>, ResolveError>> + Send + Sync,
 >;
 
+/// Inputs to an [`AgentCatalogBuilder::toolset_provider`] callback.
+/// The host authorizes the requester before binding a connection.
 #[derive(Clone, Debug)]
-pub struct ConnectRequest {
+pub struct ToolsetRequest {
     pub start: RunStart,
     pub name: String,
     /// Untrusted selector. Verify access against the original requester.
     pub account: Option<String>,
 }
-impl ConnectRequest {
+impl ToolsetRequest {
     #[must_use]
     pub fn requested_by(&self) -> Option<&Author> {
         self.start.requested_by()
@@ -100,7 +102,7 @@ impl AgentLayer {
 
 enum Connection {
     Shared(Set),
-    Dynamic(Connector),
+    Dynamic(ToolsetProvider),
 }
 
 #[derive(Default)]
@@ -112,17 +114,20 @@ struct Entries {
     sources: BTreeMap<String, Set>,
     models: BTreeMap<String, ModelRef>,
 }
-/// Immutable application registry. Clones share the same configured implementations.
+/// Implementations that an agent definition can select by name.
+/// Store the definitions and their revisions in [`super::AgentStore`].
+/// Clones share the same immutable registry.
 #[derive(Clone, Default)]
-pub struct Catalog(Arc<Entries>);
+pub struct AgentCatalog(Arc<Entries>);
 
+/// Registers resources for an [`AgentCatalog`] and checks for duplicate names at build time.
 #[derive(Default)]
 #[must_use]
-pub struct CatalogBuilder {
+pub struct AgentCatalogBuilder {
     entries: Entries,
     errors: Vec<AgentIssue>,
 }
-impl CatalogBuilder {
+impl AgentCatalogBuilder {
     fn registered(&mut self, key: String, duplicate: bool) {
         if duplicate || key.trim().is_empty() {
             self.errors.push(AgentIssue {
@@ -184,9 +189,13 @@ impl CatalogBuilder {
     pub fn toolset(self, t: impl Toolset) -> Self {
         self.set(t.name().to_owned(), Connection::Shared(Arc::new(t)))
     }
-    pub fn connector<F, Fut, T>(self, name: impl Into<String>, f: F) -> Self
+    /// Resolve a toolset per execution, including when resuming on another worker.
+    /// Checking a definition does not call the provider. A skill can refer to individual
+    /// `name__member` tools directly, without adding `name` to the agent's
+    /// ordinary toolsets. A definition cannot use the same source both ways.
+    pub fn toolset_provider<F, Fut, T>(self, name: impl Into<String>, f: F) -> Self
     where
-        F: Fn(ConnectRequest) -> Fut + Send + Sync + 'static,
+        F: Fn(ToolsetRequest) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<Option<T>, ResolveError>> + Send + 'static,
         T: Toolset,
     {
@@ -219,7 +228,7 @@ impl CatalogBuilder {
         self.registered(key, duplicate);
         self
     }
-    pub fn build(mut self) -> SpecResult<Catalog> {
+    pub fn build(mut self) -> SpecResult<AgentCatalog> {
         for key in self.entries.sets.keys().chain(self.entries.sources.keys()) {
             if crate::check_toolset_name(key).is_err()
                 || self.entries.sets.contains_key(key) && self.entries.sources.contains_key(key)
@@ -257,7 +266,7 @@ impl CatalogBuilder {
             }
         }
         if self.errors.is_empty() {
-            Ok(Catalog(Arc::new(self.entries)))
+            Ok(AgentCatalog(Arc::new(self.entries)))
         } else {
             Err(AgentSpecError {
                 issues: self.errors,
@@ -266,11 +275,13 @@ impl CatalogBuilder {
     }
 }
 
-impl Catalog {
-    pub fn builder() -> CatalogBuilder {
-        CatalogBuilder::default()
+impl AgentCatalog {
+    pub fn builder() -> AgentCatalogBuilder {
+        AgentCatalogBuilder::default()
     }
-    /// No endpoints, secrets or network requests. The app filters this before publication.
+    /// List registered names without calling providers or revealing endpoints or secrets.
+    /// A `toolsets` entry has `connector: true` for a per-run provider and `false` for a
+    /// shared toolset. The app filters this list before publication.
     #[must_use]
     pub fn inventory(&self) -> Value {
         let entries = &self.0;
@@ -426,11 +437,13 @@ impl Catalog {
         b = self.bind_tools(s, b, &mut uses, runtime)?;
         b = self.bind_skills(s, b, &mut uses);
         for (i, r) in s.toolsets.iter().enumerate() {
-            if s.skills.iter().any(|skill| {
-                self.0.skills[skill.name()]
-                    .toolset_names()
-                    .any(|name| name == r.name())
-            }) {
+            if b.skill_sources().contains(r.name())
+                || s.skills.iter().any(|skill| {
+                    self.0.skills[skill.name()]
+                        .toolset_names()
+                        .any(|name| name == r.name())
+                })
+            {
                 return Err(AgentSpecError::one(
                     format!("toolsets[{i}]"),
                     "DUPLICATE_TOOLSET",
@@ -464,6 +477,15 @@ impl Catalog {
         }
         let agent = b.clone().build().map_err(AgentSpecError::invalid)?;
         for set in agent.toolsets() {
+            if b.skill_sources().contains(set.name()) && self.0.sets.contains_key(set.name()) {
+                // A whole toolset bound to a skill must not supply a second
+                // implementation for another skill's dynamic member.
+                return Err(AgentSpecError::one(
+                    "skills",
+                    "DUPLICATE_TOOLSET",
+                    set.name(),
+                ));
+            }
             if let Some(account) = set.account() {
                 uses.accounts.insert(account.into());
                 uses.connections.insert(set.name().into(), account.into());
@@ -513,7 +535,6 @@ impl Catalog {
         mut b: AgentBuilder,
         uses: &mut AgentUses,
     ) -> AgentBuilder {
-        let mut sources = BTreeSet::new();
         let mut candidates = BTreeSet::new();
         for r in &s.skills {
             let mut binding = self.0.skills[r.name()].clone();
@@ -534,8 +555,9 @@ impl Catalog {
                     if candidates.insert(name.clone()) {
                         b = b.skill_tool(t.clone());
                     }
-                } else if let Some((prefix, _)) = crate::split_toolset_tool(name)
-                    && let Some(src) = self.0.sources.get(prefix)
+                } else if let Some((prefix, member)) = crate::split_toolset_tool(name)
+                    && (self.0.sources.contains_key(prefix)
+                        || matches!(self.0.sets.get(prefix), Some(Connection::Dynamic(_))))
                 {
                     uses.toolsets.insert(prefix.into());
                     if let Some(members) = uses
@@ -543,10 +565,14 @@ impl Catalog {
                         .entry(prefix.into())
                         .or_insert_with(|| Some(BTreeSet::new()))
                     {
-                        members.insert(name[prefix.len() + 2..].into());
+                        members.insert(member.into());
                     }
-                    if sources.insert(prefix.to_owned()) {
-                        b = b.skill_toolset_source(src.clone());
+                    if !b.skill_sources().contains(prefix) {
+                        if let Some(src) = self.0.sources.get(prefix) {
+                            b = b.skill_toolset_source(src.clone());
+                        } else {
+                            b.reserve_skill_source(prefix);
+                        }
                     }
                 }
             }
@@ -574,39 +600,49 @@ impl Catalog {
         s: &AgentSpec,
         start: &RunStart,
     ) -> Result<AgentBuilder, ResolveError> {
-        let pending = s.toolsets.iter().filter_map(|r| {
-            let Connection::Dynamic(f) = self.0.sets.get(r.name())? else {
+        let ordinary = s.toolsets.iter().map(|r| (r.name(), Some(r)));
+        let scoped = b.skill_sources().iter().map(|name| (name.as_str(), None));
+        let pending = ordinary.chain(scoped).filter_map(|(name, reference)| {
+            let Connection::Dynamic(f) = self.0.sets.get(name)? else {
                 return None;
             };
-            let request = ConnectRequest {
+            // The host layer must not silently supply a different account
+            // if the requested connection is unavailable.
+            let occupied = b.has_toolset(name);
+            let request = ToolsetRequest {
                 start: start.clone(),
-                name: r.name().into(),
-                account: r.options().and_then(|o| o.account.clone()),
+                name: name.into(),
+                account: reference.and_then(|r| r.options()?.account.clone()),
             };
             Some(async move {
+                if occupied {
+                    return Err(ResolveError::new(format!("duplicate toolset {name}")));
+                }
                 let expected = request.account.clone();
                 let selected = f(request)
                     .await
-                    .map_err(|_| ResolveError::new(format!("connector {} failed", r.name())))?;
+                    .map_err(|_| ResolveError::new(format!("toolset provider {name} failed")))?;
                 match selected {
                     Some(set)
-                        if set.name() == r.name()
+                        if set.name() == name
                             && set.account().is_some_and(|id| {
                                 !id.trim().is_empty() && expected.as_ref().is_none_or(|e| e == id)
                             }) =>
                     {
-                        Ok(Some(narrow(set, r)))
+                        Ok(Some((set, reference)))
                     }
                     None if expected.is_none() => Ok(None),
                     _ => Err(ResolveError::new(format!(
-                        "unavailable or mismatched connection {}",
-                        r.name()
+                        "unavailable or mismatched connection {name}"
                     ))),
                 }
             })
         });
-        for set in try_join_all(pending).await?.into_iter().flatten() {
-            b = b.toolset(set);
+        for (set, reference) in try_join_all(pending).await?.into_iter().flatten() {
+            b = match reference {
+                Some(r) => b.toolset(narrow(set, r)),
+                None => b.toolset(set),
+            };
         }
         Ok(b)
     }

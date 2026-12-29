@@ -206,7 +206,7 @@ async fn main() -> anyhow::Result<()> {
         .model_provider(Local)
         .store(store.clone())
         .catalog(
-            Catalog::builder()
+            AgentCatalog::builder()
                 .model("local", "scripted", "demo")
                 .build()?,
         )

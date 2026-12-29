@@ -1,7 +1,7 @@
 import asyncio
 from pathlib import Path
 
-from stonetread import AgentDir, Catalog, MemoryStore, Message, Runtime, tool
+from stonetread import AgentDir, AgentCatalog, MemoryStore, Message, Runtime, tool
 from stonetread.testing import Call, ScriptedProvider, Text
 
 
@@ -13,7 +13,7 @@ def service_status() -> str:
 
 async def main() -> None:
     definitions = AgentDir(Path(__file__).resolve().parents[1] / "fixtures/agents")
-    catalog = Catalog(tools=[service_status], models={"local": ("scripted", "demo")})
+    catalog = AgentCatalog(tools=[service_status], models={"local": ("scripted", "demo")})
     model = ScriptedProvider([Call("service_status", {}), Text("서비스는 정상입니다.")])
     async with Runtime(
         store=MemoryStore(),

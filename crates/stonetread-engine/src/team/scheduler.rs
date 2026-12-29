@@ -153,6 +153,11 @@ fn reservation(record: &TeamRecord, team: &Team, job: &Job) -> NewRun {
         requested_by: Some(team.by.clone()),
         messages,
         request: StoredRunRequest {
+            skills: if view.id == record.root {
+                team.options.skills.clone()
+            } else {
+                Vec::new()
+            },
             team: Some(TeamLink {
                 thread: record.thread.clone(),
                 root: record.root.clone(),

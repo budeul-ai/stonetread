@@ -13,7 +13,7 @@ use crate::bridge::{Hook, type_name};
 use crate::convert::{self, Record};
 use crate::errors;
 use crate::hooks;
-use crate::tool::{declared_effect, sync_gate, toolset_gate};
+use crate::tool::{PyToolConnection, PyToolTarget, declared_effect, sync_gate, toolset_gate};
 
 /// `ToolsetTool`, with its hints (`ToolHints`).
 pub(crate) fn toolset_tool_to_py<'py>(
@@ -51,6 +51,20 @@ fn parse<T: serde::de::DeserializeOwned>(obj: &Bound<'_, PyAny>, name: &str) -> 
     let value = convert::to_json(obj, name)?;
     serde_json::from_value(value)
         .map_err(|_| errors::invalid_argument(obj.py(), format!("invalid {name}")))
+}
+
+fn binding(
+    account: Option<String>,
+    owner: Option<&Bound<'_, PyAny>>,
+    connection: Option<&PyToolConnection>,
+) -> PyResult<(Option<String>, Option<stonetread::Author>)> {
+    match connection {
+        Some(_) if account.is_some() || owner.is_some() => Err(PyTypeError::new_err(
+            "connection cannot replace account or account_owner",
+        )),
+        Some(c) => Ok((Some(c.0.id().into()), c.0.owner().cloned())),
+        None => Ok((account, convert::opt_author(owner, "account_owner")?)),
+    }
 }
 
 fn configured(
@@ -97,7 +111,7 @@ impl PyMcpToolset {
     /// or a `timedelta`.
     #[new]
     #[pyo3(signature = (
-        name, url, *, credentials=None, account=None, account_owner=None, tools=None, gate=None, policy=None,
+        name, url, *, credentials=None, account=None, account_owner=None, connection=None, target=None, tools=None, gate=None, policy=None,
         idempotent=None, timeout=None, headers=None, client_info=None, effects=None
     ))]
     #[allow(clippy::too_many_arguments)]
@@ -108,6 +122,8 @@ impl PyMcpToolset {
         credentials: Option<&Bound<'_, PyAny>>,
         account: Option<String>,
         account_owner: Option<&Bound<'_, PyAny>>,
+        connection: Option<&PyToolConnection>,
+        target: Option<&PyToolTarget>,
         tools: Option<&Bound<'_, PyAny>>,
         gate: Option<&Bound<'_, PyAny>>,
         policy: Option<&Bound<'_, PyAny>>,
@@ -125,11 +141,15 @@ impl PyMcpToolset {
         if let Some(policy) = policy {
             builder = builder.policy(parse(policy, "toolset policy")?);
         }
-        if let Some(account) = account {
-            builder = builder.account(account);
+        let (id, owner) = binding(account, account_owner, connection)?;
+        if let Some(id) = id {
+            builder = builder.account(id);
         }
-        if let Some(owner) = convert::opt_author(account_owner, "account_owner")? {
+        if let Some(owner) = owner {
             builder = builder.account_owner(owner);
+        }
+        if let Some(target) = target {
+            builder = builder.target(target.0.clone());
         }
         if let Some(tools) = tools.filter(|t| !t.is_none()) {
             builder = builder.tools(convert::strings(tools, "tools")?);
@@ -180,6 +200,20 @@ impl PyMcpToolset {
         self.toolset.account()
     }
 
+    #[getter]
+    fn connection(&self) -> Option<PyToolConnection> {
+        stonetread::ToolConnection::new(
+            self.toolset.account()?,
+            self.toolset.account_owner().cloned(),
+        )
+        .ok()
+        .map(PyToolConnection)
+    }
+    #[getter]
+    fn target(&self) -> Option<PyToolTarget> {
+        self.toolset.target().cloned().map(PyToolTarget)
+    }
+
     /// The account's owner (only they may approve its calls by default), or `None`.
     #[getter]
     fn account_owner<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
@@ -203,7 +237,7 @@ impl PyScriptedToolset {
     /// `tools` maps each bare tool name to its description; `results` maps a tool to what its
     /// calls return (a `str` as it is, anything else as JSON).
     #[new]
-    #[pyo3(signature = (name, *, tools, results=None, account=None, account_owner=None, gate=None, policy=None, idempotent=None, effects=None))]
+    #[pyo3(signature = (name, *, tools, results=None, account=None, account_owner=None, connection=None, target=None, gate=None, policy=None, idempotent=None, effects=None))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         name: String,
@@ -211,6 +245,8 @@ impl PyScriptedToolset {
         results: Option<&Bound<'_, PyAny>>,
         account: Option<String>,
         account_owner: Option<&Bound<'_, PyAny>>,
+        connection: Option<&PyToolConnection>,
+        target: Option<&PyToolTarget>,
         gate: Option<&Bound<'_, PyAny>>,
         policy: Option<&Bound<'_, PyAny>>,
         idempotent: Option<&Bound<'_, PyAny>>,
@@ -246,11 +282,15 @@ impl PyScriptedToolset {
                 toolset = toolset.returns(tool, value);
             }
         }
-        if let Some(account) = account {
-            toolset = toolset.account(account);
+        let (id, owner) = binding(account, account_owner, connection)?;
+        if let Some(id) = id {
+            toolset = toolset.account(id);
         }
-        if let Some(owner) = convert::opt_author(account_owner, "account_owner")? {
+        if let Some(owner) = owner {
             toolset = toolset.account_owner(owner);
+        }
+        if let Some(target) = target {
+            toolset = toolset.target(target.0.clone());
         }
         if let Some(gate) = gate.filter(|g| !g.is_none()) {
             toolset = toolset.gate(toolset_gate(Arc::new(sync_gate(gate, "gate")?)));

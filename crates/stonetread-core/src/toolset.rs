@@ -421,6 +421,11 @@ pub trait Toolset: Send + Sync + 'static {
         None
     }
 
+    /// An additional destination fixed by the host, independent of the connection.
+    fn target(&self) -> Option<&crate::ToolTarget> {
+        None
+    }
+
     /// The tools, read when the agent is put together for a run. `Err`: no list could be had,
     /// not even an earlier one; the run starts without this toolset and its snapshot says so.
     /// `ToolChanged` never comes from listing, and `Unknown` from listing is treated like
@@ -472,6 +477,13 @@ pub trait Toolset: Send + Sync + 'static {
         true
     }
 
+    /// May this member be retried after losing its reply?
+    /// The default uses the whole toolset's decision. A toolset that narrows
+    /// individual members must also preserve any set-wide prohibition.
+    fn allows_unknown_retry_for(&self, _member: &str) -> bool {
+        self.allows_unknown_retry()
+    }
+
     /// The toolset's own gate. The default asks for approval on every call, with the message
     /// "Run {toolset}__{tool}?".
     fn gate(
@@ -504,6 +516,9 @@ impl<T: Toolset + ?Sized> Toolset for std::sync::Arc<T> {
     fn account_owner(&self) -> Option<&Author> {
         (**self).account_owner()
     }
+    fn target(&self) -> Option<&crate::ToolTarget> {
+        (**self).target()
+    }
 
     fn list_tools<'a>(
         &'a self,
@@ -532,6 +547,9 @@ impl<T: Toolset + ?Sized> Toolset for std::sync::Arc<T> {
     }
     fn allows_unknown_retry(&self) -> bool {
         (**self).allows_unknown_retry()
+    }
+    fn allows_unknown_retry_for(&self, member: &str) -> bool {
+        (**self).allows_unknown_retry_for(member)
     }
 
     fn gate(&self, tool: &ToolsetTool, args: &Value, cx: &ToolContext) -> PermissionDecision {

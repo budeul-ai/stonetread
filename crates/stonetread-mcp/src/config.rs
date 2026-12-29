@@ -35,6 +35,9 @@ pub struct McpToolsetConfig {
     pub account: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_owner: Option<Author>,
+    /// Fixed server destination, independent of the selected connection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<stonetread_core::ToolTarget>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tools: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -59,6 +62,7 @@ impl McpToolsetConfig {
             url: url.into(),
             account: None,
             account_owner: None,
+            target: None,
             tools: None,
             policy: None,
             idempotent: Vec::new(),

@@ -9,7 +9,7 @@ async fn service_status() -> ToolResult<String> {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let definitions = AgentDir::open(concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/agents"))?;
-    let catalog = Catalog::builder()
+    let catalog = AgentCatalog::builder()
         .tool(service_status)
         .model("local", "scripted", "demo")
         .build()?;

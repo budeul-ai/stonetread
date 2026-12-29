@@ -1,8 +1,8 @@
 //! Remembered approvals (api.md "권한"; permissions.md "승인을 기억한다"; storage.md "기억한
 //! 승인").
 //!
-//! A remembered approval matches a later call by five things: the agent, the key, the
-//! account, who asked for the run (or anyone), and the thread (or every thread).
+//! A remembered approval matches the agent, key, connection (including owner), fixed
+//! destination, requester (or anyone), and thread (or every thread).
 
 use std::time::Duration;
 
@@ -11,7 +11,7 @@ use time::UtcDateTime;
 
 use crate::error::{Error, Result};
 use crate::id::{AgentKey, Author, ExecutionScope, GrantId, MAX_ID_LEN, QuestionId, ThreadId};
-use crate::limits::{check_account, check_duration};
+use crate::limits::check_duration;
 
 mod resource;
 
@@ -40,6 +40,12 @@ pub struct Grant {
     pub key: String,
     /// The account. `None`: a call without an account (SQL '').
     pub account: Option<String>,
+    /// The verified connection owner, independent of who granted access.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_owner: Option<Author>,
+    /// The fixed destination of this grant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<crate::ToolTarget>,
     /// Whose requests it covers. `None` with `any_requester`.
     pub requested_by: Option<Author>,
     /// It covers anyone who asks.
@@ -64,6 +70,14 @@ pub struct Grant {
     pub revoked_by: Option<Author>,
 }
 
+impl Grant {
+    /// The selected connection, excluding any fixed execution destination.
+    #[must_use]
+    pub fn connection(&self) -> Option<crate::ToolConnection> {
+        crate::ToolConnection::from_binding(self.account.as_deref(), self.account_owner.as_ref())
+    }
+}
+
 /// A remembered approval put in without a question (a settings screen). It must say whose
 /// requests it covers and where. Built with its methods; the fields read back what was given.
 #[derive(Debug, Clone, PartialEq)]
@@ -75,6 +89,10 @@ pub struct NewGrant {
     pub key: String,
     /// The account, if any.
     pub account: Option<String>,
+    /// The verified connection owner, independent of who granted access.
+    pub account_owner: Option<Author>,
+    /// The fixed destination of this grant.
+    pub target: Option<crate::ToolTarget>,
     /// Whose requests it covers, unless it covers anyone.
     pub requested_by: Option<Author>,
     /// It covers anyone who asks.
@@ -96,6 +114,8 @@ impl NewGrant {
             agent: agent.into(),
             key: key.into(),
             account: None,
+            account_owner: None,
+            target: None,
             requested_by: None,
             any_requester: false,
             thread: None,
@@ -108,7 +128,25 @@ impl NewGrant {
     /// For calls on this account.
     #[must_use]
     pub fn account(mut self, account: impl Into<String>) -> Self {
-        self.account = Some(account.into());
+        let account = account.into();
+        // G1 uses the empty string for a grant without a connection.
+        self.account = (!account.is_empty()).then_some(account);
+        self.account_owner = None;
+        self
+    }
+
+    /// For one connection and its owner.
+    #[must_use]
+    pub fn with_connection(mut self, connection: &crate::ToolConnection) -> Self {
+        self.account = Some(connection.id().into());
+        self.account_owner = connection.owner().cloned();
+        self
+    }
+
+    /// Pin this grant to a particular execution destination.
+    #[must_use]
+    pub fn target(mut self, target: &crate::ToolTarget) -> Self {
+        self.target = Some(target.clone());
         self
     }
 
@@ -157,7 +195,7 @@ impl NewGrant {
     /// `INVALID_ARGUMENT` unless exactly one of `requested_by` and `any_requester`, exactly one
     /// of `thread` and `every_thread`, and `granted_by` were given (storage.md "앱이 넣는 행도
     /// 누구와 어디를 밝힌다"), the key passes [`check_grant_key`], the account passes
-    /// [`check_account`] (at most 255 characters) and `expires_in`
+    /// [`crate::limits::check_toolset_account`] (at most 255 characters) and `expires_in`
     /// passes [`check_duration`]. `INVALID_ID` for a bad agent
     /// key, requester, granter or thread id.
     pub fn validate(&self) -> Result<()> {
@@ -182,8 +220,11 @@ impl NewGrant {
                 "a resource grant requires an answer to its approval question",
             ));
         }
+        if let Some(owner) = &self.account_owner {
+            owner.validate()?;
+        }
         if let Some(account) = &self.account {
-            check_account(account)?;
+            crate::limits::check_toolset_account(account)?;
         }
         if let Some(expires_in) = self.expires_in {
             check_duration("a remembered approval's lifetime", expires_in)?;
@@ -275,6 +316,10 @@ pub struct GrantLookup {
     pub key: String,
     /// The call's account. `None`: a call without one.
     pub account: Option<String>,
+    /// The verified connection owner, independent of who granted access.
+    pub account_owner: Option<Author>,
+    /// The fixed destination of this grant.
+    pub target: Option<crate::ToolTarget>,
     /// Who asked for the run. `None`: a run nobody asked for, which matches only approvals
     /// for anyone.
     pub requested_by: Option<Author>,

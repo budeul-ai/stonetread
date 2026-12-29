@@ -14,7 +14,7 @@ from stonetread import (
     AgentRevisionConflictError,
     AgentSpec,
     AgentSpecError,
-    Catalog,
+    AgentCatalog,
     MemoryStore,
     Message,
     Runtime,
@@ -28,7 +28,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     store = MemoryStore()
     agents = store.agents()
     model = ScriptedProvider()
-    catalog = Catalog(models={"local": ("scripted", "demo")})
+    catalog = AgentCatalog(models={"local": ("scripted", "demo")})
     async with Runtime(
         store=store,
         agent_source=agents,

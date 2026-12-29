@@ -109,6 +109,16 @@ impl Pods {
         make: impl Fn() -> Agent + Send + Sync + 'static,
         gate: Option<Arc<AppGateFn>>,
     ) -> Self {
+        Self::start_workers(engines, model, make, gate, false).await
+    }
+
+    pub async fn start_workers(
+        engines: usize,
+        model: &ScriptedProvider,
+        make: impl Fn() -> Agent + Send + Sync + 'static,
+        gate: Option<Arc<AppGateFn>>,
+        tasks: bool,
+    ) -> Self {
         let clock = ClockOffset::new();
         let store = Arc::new(MemoryStore::with_clock(clock.clone()));
         let resolver: Arc<dyn AgentResolver> = Arc::new(Builds(Arc::new(make)));
@@ -127,6 +137,11 @@ impl Pods {
                 .agent_resolver(resolver.clone())
                 .cancel_grace(Duration::from_millis(500))
                 .manual_ticks();
+            if tasks {
+                builder = builder
+                    .task_lead("a", stonetread_core::Collaboration::new())
+                    .delegated_approvals(true);
+            }
             if let Some(gate) = &gate {
                 builder = builder.gate(gate.clone());
             }

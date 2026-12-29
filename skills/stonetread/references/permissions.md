@@ -25,10 +25,16 @@ Inspect `agent.permissions()` to find declarations and omissions. It does not ru
 
 ## Handle a pending question
 
+Keep the requester, verified connection owner, actual approver and grant issuer distinct. A fixed tool target can also matter, such as a specific workspace. Test two connections to the same account and two targets behind one connection. Recheck membership and ownership after a restart and before disclosing the result.
+
+In Rust, a local tool can declare a verified `ToolConnection` with `with_connection` and a stable `ToolTarget` with `with_target`. For an HTTP MCP client, bind the account and credential provider with `for_account` and use `target` for a fixed destination when applicable. Check request-specific resources, such as a document number, separately in the gate.
+
 Use the actual question ID and run reference. Derive the answering identity from the authenticated session. By default an execution approval belongs to the account owner when present, otherwise the requester. A custom `may_answer` **replaces** that check. Preserve the intended restrictions.
 
 Show the choices offered by this question. Omit `remember` for one-time consent. Do not offer persistence for a missing `remember` field. Answer with `runtime.answer_run(...)` in Rust or `await runtime.answer(run, ..., by=actor)` in Python. Resume through the returned handle. Never invoke the tool directly to simulate resumption.
 
 Test refusal, same-scope reuse, another requester or thread, revocation, and a changed live policy as applicable. Count side effects. A rejected call may still end in a successful model reply.
+
+For a task, query `wait_for_questions` with the authenticated decision maker. Check the original task, tool and intended effect before answering. When a change may already have happened, inspect the source system and the recorded outcome. An observation-only question cannot authorize a resend. Keep remote transport retries distinct from the runtime's question about trying a call again.
 
 [Permissions](https://budeul-ai.github.io/stonetread/components/permissions/) · [Policy details](https://budeul-ai.github.io/stonetread/design/declarative-permissions/)

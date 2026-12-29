@@ -13,6 +13,7 @@ mod outcomes;
 mod reconciliation;
 pub(crate) use outcomes::reason_for;
 pub use outcomes::{TaskToolOutcome, ToolOutcomeReason};
+pub use reconciliation::RetryAccess;
 pub(crate) use reconciliation::may_read_observation;
 mod commands;
 mod conversation;
@@ -448,8 +449,8 @@ impl Engine {
         if options.task_timeout.is_some() {
             team.job_mut(&root)?.deadline_cap = Some(deadline);
         }
-        team.options = options;
         team.delegated_approvals = self.inner.delegated_approvals && !options.refuse_questions;
+        team.options = options;
         if let TaskInput::Instruction { launcher, .. } = input {
             team.launched_by = launcher.cloned();
         }

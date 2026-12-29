@@ -59,6 +59,14 @@ pub(crate) async fn configuration(
     if !scheduler::owns(&row, job, run) {
         return Err(invalid("task is not assigned to this run"));
     }
+    let selected: &[String] = if link.task == link.root {
+        &team.options.skills
+    } else {
+        &[]
+    };
+    if run.request.skills != selected {
+        return Err(invalid("task skill selection changed"));
+    }
     let origin = team.call_origin(&link.thread, &link.task)?;
     let mut latest = job.latest_deadline();
     let mut parent = &job.view.parent_id;

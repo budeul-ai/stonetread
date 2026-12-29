@@ -35,6 +35,7 @@ struct State {
 pub struct TestToolset {
     name: String,
     policy: Option<ToolsetPolicy>,
+    pub target: Option<stonetread_core::ToolTarget>,
     state: Arc<Mutex<State>>,
 }
 
@@ -51,6 +52,7 @@ impl TestToolset {
         Self {
             name: name.to_owned(),
             policy: None,
+            target: None,
             state: Arc::new(Mutex::new(State {
                 account: None,
                 owner: None,
@@ -163,6 +165,10 @@ impl Toolset for TestToolset {
 
     fn account(&self) -> Option<&str> {
         self.state().account
+    }
+
+    fn target(&self) -> Option<&stonetread_core::ToolTarget> {
+        self.target.as_ref()
     }
 
     fn account_owner(&self) -> Option<&Author> {

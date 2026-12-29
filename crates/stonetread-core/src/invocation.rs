@@ -2,7 +2,7 @@
 use crate::{
     AgentKey, Author, Error, Result, RunId, ToolCallId, ToolTarget, limits, split_toolset_tool,
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use time::UtcDateTime;
@@ -13,7 +13,7 @@ const PREFIX: &str = "tool.v1.";
 /// The host authenticates the requester, authorizes the target and chooses a stable
 /// key. Never deserialize a browser submission as an authorized invocation.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(remote = "Self", deny_unknown_fields)]
 pub struct ToolInvocation {
     root: RunId,
     agent: AgentKey,
@@ -26,6 +26,8 @@ pub struct ToolInvocation {
     account: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     owner: Option<Author>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    target: Option<ToolTarget>,
     #[serde(
         default,
         serialize_with = "crate::timestamp::option::serialize",
@@ -33,6 +35,32 @@ pub struct ToolInvocation {
         skip_serializing_if = "Option::is_none"
     )]
     expires_at: Option<UtcDateTime>,
+}
+
+// Older requests used the reserved local target key as the account. Normalize it
+// on input so redelivery compares equal to a request made with the current builder.
+impl<'de> Deserialize<'de> for ToolInvocation {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        let mut request = Self::deserialize(d)?;
+        if request.target.is_none()
+            && request.owner.is_none()
+            && split_toolset_tool(&request.tool).is_none()
+            && let Some(key) = request
+                .account
+                .as_deref()
+                .filter(|k| k.starts_with(ToolTarget::PREFIX))
+        {
+            request.target = Some(ToolTarget::try_from(key).map_err(de::Error::custom)?);
+            request.account = None;
+        }
+        Ok(request)
+    }
+}
+
+impl Serialize for ToolInvocation {
+    fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        Self::serialize(self, s)
+    }
 }
 
 // Store clocks and SQL date columns have microsecond resolution. Always
@@ -86,6 +114,7 @@ impl ToolInvocation {
             binding: None,
             account: None,
             owner: None,
+            target: None,
             expires_at: None,
         };
         request.validate()?;
@@ -108,11 +137,18 @@ impl ToolInvocation {
         self
     }
 
-    /// Pin a local tool's registered destination.
+    /// Pin the verified connection, leaving any fixed destination intact.
+    #[must_use]
+    pub fn with_connection(mut self, connection: &crate::ToolConnection) -> Self {
+        self.account = Some(connection.id().into());
+        self.owner = connection.owner().cloned();
+        self
+    }
+
+    /// Pin a registered destination, leaving any connection and owner intact.
     #[must_use]
     pub fn target(mut self, target: &ToolTarget) -> Self {
-        self.account = Some(target.as_str().to_owned());
-        self.owner = None;
+        self.target = Some(target.clone());
         self
     }
 
@@ -161,7 +197,19 @@ impl ToolInvocation {
     pub fn expected_binding(&self) -> Option<&str> {
         self.binding.as_deref()
     }
-    /// Expected account label or local target.
+    /// The expected destination, separate from the connection.
+    #[must_use]
+    pub fn expected_target(&self) -> Option<&ToolTarget> {
+        self.target.as_ref()
+    }
+
+    /// The expected connection, if any.
+    #[must_use]
+    pub fn connection(&self) -> Option<crate::ToolConnection> {
+        crate::ToolConnection::from_binding(self.account(), self.account_owner())
+    }
+
+    /// Expected non-secret connection ID.
     #[must_use]
     pub fn account(&self) -> Option<&str> {
         self.account.as_deref()
@@ -192,18 +240,12 @@ impl ToolInvocation {
         {
             return Err(Error::invalid_argument("invalid tool invocation binding"));
         }
-        match (
-            self.account.as_deref(),
-            self.owner.as_ref(),
-            split_toolset_tool(&self.tool),
-        ) {
-            (None, None, _) => (),
-            (Some(label), Some(owner), Some(_)) => {
-                limits::check_toolset_account(label)?;
-                owner.validate()?;
-            }
-            (Some(label), None, None) if label.starts_with("local:v1:") => (),
-            _ => return Err(Error::invalid_argument("invalid tool invocation account")),
+        if let Some(id) = &self.account {
+            crate::ToolConnection::new(id, self.owner.clone())?;
+        } else if self.owner.is_some() {
+            return Err(Error::invalid_argument(
+                "a connection owner needs a connection ID",
+            ));
         }
         limits::check_payload_text("tool arguments", &self.arguments)?;
         let value: Value = serde_json::from_str(&self.arguments)
@@ -227,5 +269,68 @@ impl ToolInvocation {
                     .bytes()
                     .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ToolConnection;
+    use serde_json::json;
+
+    fn request() -> ToolInvocation {
+        ToolInvocation::new("key", "archive", Author::user("sam"), "inspect", json!({})).unwrap()
+    }
+
+    #[test]
+    fn a_connection_and_target_are_independent_selectors() {
+        let c = ToolConnection::new("catalogue", Author::user("curator")).unwrap();
+        let t = ToolTarget::new("archive", "north").unwrap();
+        for connection in [None, Some(c.clone())] {
+            for target in [None, Some(t.clone())] {
+                let mut input = request();
+                if let Some(value) = &connection {
+                    input = input.with_connection(value);
+                }
+                if let Some(value) = &target {
+                    input = input.target(value);
+                }
+                input.validate().unwrap();
+                assert_eq!(input.expected_target(), target.as_ref());
+                assert_eq!(input.account(), connection.as_ref().map(ToolConnection::id));
+                assert_eq!(input.connection(), connection);
+                let encoded = serde_json::to_string(&input).unwrap();
+                assert_eq!(
+                    serde_json::from_str::<ToolInvocation>(&encoded).unwrap(),
+                    input
+                );
+            }
+        }
+        let first = request()
+            .for_account(c.id(), c.owner().unwrap().clone())
+            .target(&t);
+        let second = request().target(&t).with_connection(&c);
+        assert_eq!(first, second);
+        assert_eq!(first.account_owner(), c.owner());
+        assert_eq!(first.expected_target(), Some(&t));
+        assert!(
+            request()
+                .for_account(t.as_str(), Author::user("x"))
+                .validate()
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn an_old_local_binding_remains_a_target_only() {
+        let t = ToolTarget::new("archive", "north").unwrap();
+        let mut value = serde_json::to_value(request()).unwrap();
+        value["account"] = json!(t.as_str());
+        let saved: ToolInvocation = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(saved, request().target(&t));
+        assert_eq!(saved.account(), None);
+        assert_eq!(saved.expected_target(), Some(&t));
+        value["account"] = json!("local:v1:archive:../wrong");
+        assert!(serde_json::from_value::<ToolInvocation>(value).is_err());
     }
 }

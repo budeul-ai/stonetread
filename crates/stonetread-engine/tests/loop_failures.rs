@@ -2337,7 +2337,12 @@ async fn local_refusal_feedback_does_not_follow_the_tool_to_another_target(backe
         assert!(feedback[1].1.contains("restricted at office A"));
         let call = &calls_named(&h, &t, "search").await[1];
         assert_eq!(call.status, ToolCallStatus::Denied);
-        assert_eq!(call.account.as_deref(), Some("local:v1:office:a"));
+        assert_eq!(
+            call.target
+                .as_ref()
+                .map(stonetread_core::ToolTarget::as_str),
+            Some("local:v1:office:a")
+        );
 
         resolver.set(vec![agent("a").tools(next).build().unwrap()]);
         model.queue(Reply::text("OK"));

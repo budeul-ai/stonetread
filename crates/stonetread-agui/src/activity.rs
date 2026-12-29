@@ -68,6 +68,8 @@ mod tests {
             arguments: "private-argument".into(),
             runs_on: RunsOn::Server,
             account: Some("private-account".into()),
+            account_owner: None,
+            target: None,
             status: ToolCallStatus::Failed,
             retries: 0,
             allowed_by: None,

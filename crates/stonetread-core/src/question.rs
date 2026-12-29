@@ -233,6 +233,9 @@ pub struct QuestionBody {
     /// The account's owner.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_owner: Option<Author>,
+    /// The execution destination fixed by the host, separate from the connection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<crate::ToolTarget>,
     /// What the answer may remember. `None`: nothing was offered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remember: Option<RememberOffer>,
@@ -321,6 +324,9 @@ pub struct PendingQuestion {
     pub account: Option<String>,
     /// The account's owner.
     pub account_owner: Option<Author>,
+    /// The execution destination fixed by the host, separate from the connection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<crate::ToolTarget>,
     /// What the answer may remember. `None`: nothing was offered.
     pub remember: Option<RememberOffer>,
     /// When it expires. `None`: never, or (a client tool call) the clock is not running.
@@ -330,6 +336,14 @@ pub struct PendingQuestion {
     /// again (subagents.md "AG-UI").
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subagent: Option<SubagentTask>,
+}
+
+impl PendingQuestion {
+    /// The selected connection, excluding any fixed execution destination.
+    #[must_use]
+    pub fn connection(&self) -> Option<crate::ToolConnection> {
+        crate::ToolConnection::from_binding(self.account.as_deref(), self.account_owner.as_ref())
+    }
 }
 
 impl PendingQuestion {
@@ -362,6 +376,7 @@ impl PendingQuestion {
             toolset: None,
             account: None,
             account_owner: None,
+            target: None,
             remember: None,
             expires_at: None,
             subagent: None,

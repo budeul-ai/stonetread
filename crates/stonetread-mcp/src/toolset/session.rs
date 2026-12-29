@@ -61,7 +61,7 @@ impl Channel<'_> {
         cx: Option<&ToolContext>,
     ) -> Result<Answer, Failure> {
         match self {
-            Self::Stateless(conn) => Box::pin(set.send(conn, request, cx)).await,
+            Self::Stateless(conn) => Box::pin(set.send(conn, request, cx, None)).await,
             Self::Isolated(session) => Box::pin(session.send(request, cx)).await,
         }
     }

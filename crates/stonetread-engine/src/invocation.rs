@@ -168,7 +168,7 @@ impl Engine {
                 || call.run_id != *root
                 || call.name != request.tool()
                 || call.arguments != request.arguments()
-                || call.account.is_some() && call.account.as_deref() != request.account()
+                || call.has_destination() && !call.matches_destination(snapshot)
                 || !matches_binding(snapshot, request, call.runs_on)
             {
                 return Err(missing());
@@ -201,7 +201,7 @@ impl Engine {
                     || verified.reference.result_run_id.as_ref() != Some(&latest.run_id)
                     || verified.arguments != request.arguments()
                     || verified.call.tool != request.tool()
-                    || call.account.as_deref() != request.account()
+                    || !call.matches_destination(snapshot)
                 {
                     return Ok(None);
                 }
@@ -245,6 +245,7 @@ impl Engine {
                 || pending.requested_by.as_ref() != Some(request.requested_by())
                 || pending.account.as_deref() != request.account()
                 || pending.account_owner.as_ref() != request.account_owner()
+                || pending.target.as_ref() != request.expected_target()
                 || q.answered_by.as_ref().is_some_and(|author| author != by)
                 || !pending.default_may_answer(by)
                 || !self.inner.questions.may_view_question(&pending, by).await
@@ -278,26 +279,24 @@ fn matches_binding(
     {
         return false;
     }
+    if !snapshot.matches_destination(
+        request.tool(),
+        runs_on,
+        request.account(),
+        request.account_owner(),
+        request.expected_target(),
+    ) {
+        return false;
+    }
     match runs_on {
         RunsOn::Client => false,
-        RunsOn::Server => {
-            snapshot.tools.iter().any(|t| t.name == request.tool())
-                && snapshot
-                    .tool_targets
-                    .get(request.tool())
-                    .map(String::as_str)
-                    == request.account()
-                && request.account_owner().is_none()
-        }
+        RunsOn::Server => snapshot.tools.iter().any(|t| t.name == request.tool()),
         RunsOn::Toolset => {
             let (_, set) = snapshot.tool_declaration(request.tool(), runs_on);
-            snapshot.toolsets.iter().any(|s| {
-                Some(s.name.as_str()) == set
-                    && !s.stale
-                    && !s.unavailable
-                    && s.account.as_deref() == request.account()
-                    && s.owner_id.as_deref() == request.account_owner().map(Author::id)
-            })
+            snapshot
+                .toolsets
+                .iter()
+                .any(|s| Some(s.name.as_str()) == set && !s.stale && !s.unavailable)
         }
     }
 }
@@ -346,7 +345,7 @@ pub(crate) async fn drive(
     let query = ToolCallQuery::new(scope).ids([&id]);
     let recorded = read(|| live.store().tool_calls(&query)).await?;
     if !recorded.is_empty() || live.owned.record.continues.is_some() {
-        let carried = tools::carry_on(live).await?;
+        let carried = Box::pin(tools::carry_on(live)).await?;
         return Ok(end(carried.outcome));
     }
     may_start(live)?;
@@ -443,6 +442,8 @@ pub(crate) async fn failed_closings(
                 expect: vec![call.status],
                 status,
                 account: None,
+                account_owner: None,
+                target: None,
                 error: None,
                 result: Some(message),
                 allowed_by: None,

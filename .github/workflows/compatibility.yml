@@ -39,6 +39,8 @@ jobs:
           base_version=$(git show "$ref:Cargo.toml" | python3 -c 'import sys,tomllib; print(tomllib.load(sys.stdin.buffer)["workspace"]["package"]["version"])')
           if [[ $base_version == 0.2.* && $version == 0.3.0 ]]; then
             echo 'TRANSITION_03=true' >> "$GITHUB_ENV"
+          elif [[ $base_version == 0.3.* && $version == 0.4.0 ]]; then
+            echo 'TRANSITION_04=true' >> "$GITHUB_ENV"
           fi
           mkdir "$RUNNER_TEMP/baseline"
           git archive "$ref" | tar -x -C "$RUNNER_TEMP/baseline"
@@ -61,5 +63,14 @@ jobs:
           if [[ ${TRANSITION_03:-} == true ]]; then
             cargo semver-checks -p stonetread-agui -p stonetread-core "${args[@]}"
             exclude+=(--exclude stonetread-agui --exclude stonetread-core)
+          elif [[ ${TRANSITION_04:-} == true ]]; then
+            # 0.4 renames the catalog and makes task skills and tool destinations explicit.
+            # All other crates and every subsequent patch keep the strict patch check.
+            changes=(stonetread stonetread-core stonetread-engine stonetread-agui stonetread-mcp)
+            for crate in "${changes[@]}"; do
+              selected+=(-p "$crate")
+              exclude+=(--exclude "$crate")
+            done
+            cargo semver-checks "${selected[@]}" "${args[@]}"
           fi
           cargo semver-checks --workspace "${exclude[@]}" "${args[@]}" --release-type patch

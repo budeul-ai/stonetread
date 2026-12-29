@@ -13,6 +13,6 @@
 //! See [`McpToolset::call_raw`] to use an existing toolset's gate.
 
 pub use stonetread_mcp::{
-    CallAccount, CredentialPurpose, CredentialRequest, McpCallCheck, McpToolCatalog, McpToolset,
-    McpToolsetBuilder, McpToolsetConfig, ProtocolRevision,
+    CallAccount, CredentialPurpose, CredentialRequest, McpBinding, McpCallCheck, McpCheckPhase,
+    McpServer, McpToolCatalog, McpToolset, McpToolsetBuilder, McpToolsetConfig, ProtocolRevision,
 };

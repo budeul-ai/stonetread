@@ -522,16 +522,9 @@ async fn ended_on_remembering(h: &Harness, any_requester: bool) {
         )
     };
     writer.update_calls(&*h.store, vec![gated]).await;
-    writer
-        .finish(
-            &*h.store,
-            ending_on(vec![approval_remembering(
-                "call-1",
-                "mail.send",
-                any_requester,
-            )]),
-        )
-        .await;
+    let mut question = approval_remembering("call-1", "mail.send", any_requester);
+    question.body.account = Some("team@example.com".into());
+    writer.finish(&*h.store, ending_on(vec![question])).await;
 }
 
 /// A5: an approving answer that remembers writes the grant in the same call: the asking
@@ -565,6 +558,25 @@ pub async fn a5_an_approval_that_remembers_writes_the_grant_with_it(h: &Harness)
         question_of(h, "t-1", "call-1").await.status,
         QuestionStatus::Answered
     );
+}
+
+/// A5: a question that names another destination cannot create a grant.
+pub async fn a5_a_different_connection_cannot_be_remembered(h: &Harness) {
+    let mut question = approval_remembering("call-1", "mail.send", false);
+    question.body.account = Some("other".into());
+    ended_on(h, "t-1", "r-1", Some(KIM), "call-1", question).await;
+    let answer = Answer::approve("call-1").remember(Remember::Thread);
+    let refused = h
+        .store
+        .record_input(answering("t-1", KIM, vec![answer]), &quiet)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), ErrorCode::InvalidArgument);
+    assert_eq!(
+        question_of(h, "t-1", "call-1").await.status,
+        QuestionStatus::Pending
+    );
+    none(&h.store.grants(&GrantQuery::new()).await.unwrap());
 }
 
 /// A5: an offer with `expires_in` gives the grant `expires_at = now + expires_in`.

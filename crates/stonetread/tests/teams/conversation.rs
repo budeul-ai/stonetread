@@ -26,7 +26,7 @@ async fn parallel_tasks_keep_their_own_turns(store: Shared, clock: ClockOffset) 
         .inherit_context(true)
         .publish_result(true);
     let a = rt
-        .start_task_with(&t, "quick", &by, "a", "Private A", share)
+        .start_task_with(&t, "quick", &by, "a", "Private A", share.clone())
         .await
         .unwrap();
     pause.entered().await;
@@ -34,7 +34,7 @@ async fn parallel_tasks_keep_their_own_turns(store: Shared, clock: ClockOffset) 
         .await
         .unwrap();
     let b = rt
-        .start_task_with(&t, "quick", &by, "b", "Private B", share)
+        .start_task_with(&t, "quick", &by, "b", "Private B", share.clone())
         .await
         .unwrap();
     let second = b.wait().await.unwrap();
@@ -144,7 +144,7 @@ async fn share_only_selected_results(store: Shared, clock: ClockOffset) {
         .unwrap();
     let options = TaskOptions::new().inherit_context(true).reply_to(seq);
     assert!(
-        rt.start_task_with(&t, "quick", &other, "x", "Question", options)
+        rt.start_task_with(&t, "quick", &other, "x", "Question", options.clone())
             .await
             .is_err()
     );
@@ -328,9 +328,9 @@ async fn public_questions_and_reservations_are_atomic(store: Shared, clock: Cloc
         .metadata("key", "v1");
     let second = Message::user("Two").id("second").author(&other);
     let (left, retry, right) = tokio::join!(
-        rt.start_task_for_message(&t, "quick", &by, first.clone(), options),
-        rt.start_task_for_message(&t, "quick", &by, first.clone(), options),
-        rt.start_task_for_message(&t, "quick", &other, second, options),
+        rt.start_task_for_message(&t, "quick", &by, first.clone(), options.clone()),
+        rt.start_task_for_message(&t, "quick", &by, first.clone(), options.clone()),
+        rt.start_task_for_message(&t, "quick", &other, second, options.clone()),
     );
     let left = left.unwrap();
     let right = right.unwrap();
@@ -366,9 +366,15 @@ async fn public_questions_and_reservations_are_atomic(store: Shared, clock: Cloc
         }
     }
     assert!(
-        rt.start_task_for_message(&t, "quick", &by, first.metadata("key", "v2"), options)
-            .await
-            .is_err()
+        rt.start_task_for_message(
+            &t,
+            "quick",
+            &by,
+            first.metadata("key", "v2"),
+            options.clone()
+        )
+        .await
+        .is_err()
     );
     // A message already committed through another API cannot be silently rebound.
     let old = Message::user("Already present").id("old").author(&by);
@@ -421,7 +427,7 @@ async fn failed_and_expired_prerequisites_block_admission() {
     let by = author();
     let options = TaskOptions::new().publish_result(true);
     let failed = rt
-        .start_task_with(&thread, "lead", &by, "failed", "Fail", options)
+        .start_task_with(&thread, "lead", &by, "failed", "Fail", options.clone())
         .await
         .unwrap();
     assert_eq!(failed.wait().await.unwrap().status, TaskStatus::Failed);

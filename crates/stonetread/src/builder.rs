@@ -177,7 +177,7 @@ impl RuntimeBuilder {
     }
 
     /// Register implementations available to published definitions.
-    pub fn catalog(mut self, catalog: crate::Catalog) -> Self {
+    pub fn catalog(mut self, catalog: crate::AgentCatalog) -> Self {
         self.definitions.duplicate |= self.definitions.catalog.replace(catalog).is_some();
         self
     }

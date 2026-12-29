@@ -85,6 +85,16 @@ impl ToolGroup {
         self
     }
 
+    /// Bind every member to the same verified connection.
+    #[must_use]
+    pub fn with_connection(mut self, connection: crate::ToolConnection) -> Self {
+        let connections = std::iter::repeat_n(connection, self.tools.len());
+        for (tool, connection) in self.tools.iter_mut().zip(connections) {
+            tool.bind_connection(connection);
+        }
+        self
+    }
+
     /// Bind every member to this target. A member already bound elsewhere will be
     /// rejected when the agent is built, just as for [`Tool::with_target`].
     #[must_use]

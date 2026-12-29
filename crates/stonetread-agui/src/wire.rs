@@ -276,6 +276,9 @@ pub fn interrupt(question: &PendingQuestion) -> ag_ui::Interrupt {
     if let Some(account) = &question.account {
         marks.insert("account".into(), json!(account));
     }
+    if let Some(target) = &question.target {
+        marks.insert("target".into(), json!(target));
+    }
     if let Some(owner) = &question.account_owner {
         marks.insert("accountOwner".into(), person(owner));
     }

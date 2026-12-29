@@ -3,6 +3,14 @@
 # `python -m support.parity --write` (from tests/) brings it up to date.
 
 [[pair]]
+python = "crates/stonetread-py/tests/test_tool_destinations.py::test_connection_and_destination_survive_approval"
+rust = "crates/stonetread/tests/tool_invocation/destinations.rs::connection_and_destination_survive_restart"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_tool_destinations.py::test_destination_validation_and_binding"
+rust = "crates/stonetread-core/src/invocation.rs::a_connection_and_target_are_independent_selectors"
+
+[[pair]]
 python = "crates/stonetread-py/tests/test_tool_results.py::test_task_results_follow_approval_and_survive_restart"
 rust = "crates/stonetread/tests/tool_results.rs::task_results_follow_approval_and_survive_restart"
 
@@ -1331,8 +1339,8 @@ python = "crates/stonetread-py/tests/test_definitions.py::test_render"
 rust = "crates/stonetread/tests/a2ui.rs::retry_two_renders_then_update_and_join"
 
 [[pair]]
-python = "crates/stonetread-py/tests/test_definitions.py::test_connectors_and_custom_source"
-rust = "crates/stonetread/tests/definitions.rs::connectors_preserve_identity_and_recheck_approval"
+python = "crates/stonetread-py/tests/test_definitions.py::test_toolset_providers_and_custom_source"
+rust = "crates/stonetread/tests/definitions.rs::toolset_providers_preserve_identity_and_recheck_approval"
 
 [[pair]]
 python = "crates/stonetread-py/tests/test_definitions.py::test_unknown_frame_preserves_extensions_and_continues"
@@ -1473,3 +1481,7 @@ rust = "crates/stonetread/tests/teams/lookup.rs::lookup_by_request"
 [[pair]]
 python = "crates/stonetread-py/tests/test_task_conversation.py::test_lookup_by_request_mysql"
 rust = "crates/stonetread/tests/teams/lookup.rs::lookup_by_request"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_definitions.py::test_a_task_selects_skill_members_without_an_ordinary_toolset"
+rust = "crates/stonetread/tests/task_skills.rs::a_message_keeps_the_same_skill_through_approval"

@@ -4,7 +4,7 @@ import pytest
 import httpx
 from starlette.applications import Starlette
 from starlette.routing import Mount
-from stonetread import AgentDir, Catalog, MemoryStore, Message, Runtime, Skill, tool
+from stonetread import AgentDir, AgentCatalog, MemoryStore, Message, Runtime, Skill, tool
 from stonetread.testing import ScriptedProvider, Text
 from stonetread_admin import Access, Admin
 
@@ -31,7 +31,7 @@ async def test_mounted_console():
     async with Runtime(
         store=store,
         model_providers=[ScriptedProvider()],
-        catalog=Catalog(models={"local": ("scripted", "offline")}),
+        catalog=AgentCatalog(models={"local": ("scripted", "offline")}),
         agent_source=agents,
     ) as runtime:
         admin = Admin(
@@ -100,7 +100,7 @@ async def test_read_only(tmp_path):
     async with Runtime(
         store=MemoryStore(),
         model_providers=[ScriptedProvider()],
-        catalog=Catalog(models={"local": ("scripted", "demo")}),
+        catalog=AgentCatalog(models={"local": ("scripted", "demo")}),
         agent_source=directory,
     ) as runtime:
         site = Admin(runtime, authorize=role)
@@ -147,7 +147,7 @@ async def test_application_store_and_history_pagination():
     async with Runtime(
         store=store,
         model_providers=[ScriptedProvider()],
-        catalog=Catalog(models={"local": ("scripted", "demo")}),
+        catalog=AgentCatalog(models={"local": ("scripted", "demo")}),
         agent_source=source,
     ) as runtime:
         site = Admin(runtime, authorize=authorize, protected=["notes00"])
@@ -204,10 +204,10 @@ async def test_catalog_picker_and_code_conversion_use_the_mounted_runtime():
     def connect(request):
         raise AssertionError("selection must not connect accounts")
 
-    catalog = Catalog(
+    catalog = AgentCatalog(
         models={"local": ("scripted", "offline")},
         tools=[health],
-        connectors={"github": connect},
+        toolset_providers={"github": connect},
         skills=[Skill("ops", "Operations", "private instructions")],
     )
     db = MemoryStore()
@@ -283,7 +283,7 @@ async def test_publish_to_the_runtime_and_run_with_an_etag():
         store=store,
         agent_source=store.agents(),
         model_providers=[provider],
-        catalog=Catalog(models={"local": ("scripted", "demo")}),
+        catalog=AgentCatalog(models={"local": ("scripted", "demo")}),
     ) as runtime:
         site = Admin(runtime, authorize=role)
         async with httpx.AsyncClient(
@@ -339,7 +339,7 @@ async def test_hidden_subagents_have_no_lookup_or_test_side_effects():
         store=MemoryStore(),
         agent_source=Source(),
         model_providers=[ScriptedProvider()],
-        catalog=Catalog(models={"local": ("scripted", "demo")}),
+        catalog=AgentCatalog(models={"local": ("scripted", "demo")}),
     ) as runtime:
         site = Admin(runtime, authorize=role, keys=["notes"], protected=["private"])
         async with httpx.AsyncClient(

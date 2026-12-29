@@ -2,9 +2,10 @@
 mod directory;
 pub use directory::AgentDir;
 pub use stonetread_core::definition::{
-    AgentIssue, AgentLayer, AgentRead, AgentRevision, AgentSource, AgentSpec, AgentSpecError,
-    AgentStore, AgentUses, Catalog, CatalogBuilder, CheckedAgent, ConnectRequest, ModelRef,
+    AgentCatalog, AgentCatalogBuilder, AgentIssue, AgentLayer, AgentRead, AgentRevision,
+    AgentSource, AgentSpec, AgentSpecError, AgentStore, AgentUses, CheckedAgent, ModelRef,
     Reference, SkillRef, SpecParams, SpecResult, StoredAgent, SubagentRef, ToolRef, ToolsetRef,
+    ToolsetRequest,
 };
 pub use stonetread_store::MemoryAgents;
 #[cfg(feature = "mysql")]
@@ -27,7 +28,7 @@ type Policy =
 
 #[derive(Default)]
 pub(crate) struct Config {
-    pub catalog: Option<Catalog>,
+    pub catalog: Option<AgentCatalog>,
     pub source: Option<Arc<dyn AgentSource>>,
     pub layer: Option<Layer>,
     pub authorize: Option<Policy>,
@@ -70,7 +71,7 @@ impl Definitions {
         if config.catalog.is_none() && config.source.is_none() {
             return Ok(None);
         }
-        config.catalog.get_or_insert_with(Catalog::default);
+        config.catalog.get_or_insert_with(AgentCatalog::default);
         let keys = fixed.iter().map(|a| a.key().clone()).collect();
         let definitions = Arc::new(Self {
             config,
@@ -346,7 +347,7 @@ impl Runtime {
     }
 
     #[must_use]
-    pub fn catalog(&self) -> Option<&Catalog> {
+    pub fn catalog(&self) -> Option<&AgentCatalog> {
         self.definitions()?.config.catalog.as_ref()
     }
 }

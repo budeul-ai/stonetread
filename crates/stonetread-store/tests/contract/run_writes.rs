@@ -470,6 +470,61 @@ fn by_grant(call: &str, grant: stonetread_core::GrantId) -> ToolCallStart {
     }
 }
 
+/// A live grant ID cannot authorize dispatch against a different owner or destination.
+pub async fn s3_rechecks_the_entire_destination(h: &Harness) {
+    use stonetread_core::{ToolConnection, ToolTarget};
+    let mut writer = with_call(h).await;
+    let target = ToolTarget::new("doors", "east").unwrap();
+    let owner = stonetread_core::Author::new(KIM);
+    let conn = ToolConnection::new("key-1", owner.clone()).unwrap();
+    let grant = h
+        .store
+        .put_grant(
+            NewGrant::new(AGENT, "mail.send")
+                .requested_by(KIM)
+                .thread(&ThreadId::from("t-1"))
+                .granted_by(KIM)
+                .target(&target)
+                .with_connection(&conn),
+        )
+        .await
+        .unwrap();
+    let expected = ToolCallStart {
+        account: Some(conn.id().to_owned()),
+        account_owner: Some(owner),
+        target: Some(target),
+        ..by_grant("call-1", grant.id)
+    };
+    let wrong = vec![
+        ToolCallStart {
+            account: None,
+            ..expected.clone()
+        },
+        ToolCallStart {
+            account_owner: None,
+            ..expected.clone()
+        },
+        ToolCallStart {
+            target: None,
+            ..expected.clone()
+        },
+        ToolCallStart {
+            target: Some(ToolTarget::new("doors", "west").unwrap()),
+            ..expected.clone()
+        },
+    ];
+    for call in wrong {
+        assert_eq!(
+            writer.start_calls(&*h.store, vec![call]).await,
+            [ToolCallStarted::GrantGone]
+        );
+    }
+    assert_eq!(
+        writer.start_calls(&*h.store, vec![expected]).await,
+        [ToolCallStarted::Started]
+    );
+}
+
 /// S3: a call let through by a live remembered approval starts and records it; nobody is
 /// asked. Check group 22 (a call let through by a grant).
 pub async fn s3_a_call_let_through_by_a_live_grant_starts_and_records_it(h: &Harness) {

@@ -1,9 +1,7 @@
 //! Prepare and gate a model step before starting any of its tools.
 
 use serde_json::Value;
-use stonetread_core::{
-    AllowedBy, Ask, NewQuestion, RunsOn, SubagentSnapshot, ToolCallId, ToolCallStatus,
-};
+use stonetread_core::{AllowedBy, Ask, NewQuestion, SubagentSnapshot, ToolCallId, ToolCallStatus};
 
 use super::{
     Batch, Exec, StepOutcome, StoredCall, ask_for_call, choices_of, outcome, parse_arguments,
@@ -157,24 +155,27 @@ impl Step {
         match decision {
             Decision::Deny(reason) => {
                 // An invalid account label may be the reason for refusing the call.
-                let account = exec.account.filter(|label| {
-                    exec.runs_on != RunsOn::Toolset
-                        || stonetread_core::limits::check_toolset_account(label).is_ok()
-                });
+                let destination = exec
+                    .account
+                    .as_deref()
+                    .is_none_or(|id| stonetread_core::limits::check_toolset_account(id).is_ok())
+                    .then_some(&exec);
                 changes.result(
                     live,
                     &exec.key,
                     (Pending, Denied),
                     gate_refused(&reason),
                     Some(reason),
-                    account,
+                    destination,
                 );
             }
             Decision::Ask { input, ask, joint } => {
                 // The re-check compares the call's stored account.
-                if exec.account.is_some() {
+                if exec.account.is_some() || exec.owner.is_some() || exec.target.is_some() {
                     let mut change = update(&exec.key, Pending, Pending);
                     change.account.clone_from(&exec.account);
+                    change.account_owner.clone_from(&exec.owner);
+                    change.target.clone_from(&exec.target);
                     changes.change(change);
                 }
                 self.gates.push(PendingGate {

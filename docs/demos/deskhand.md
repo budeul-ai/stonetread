@@ -84,7 +84,7 @@ if let Some(url) = &self.config.carrier_url {
 
 예를 들어 Alice가 주문 `A-1001`에 대해 500센트 환불을 승인하면 같은 상점에 연결된 다른 워커도 이어서 처리할 수 있다. 주문 번호와 소유자가 같아도 상점이 다르면 [승인 처리 함수](../../examples/deskhand/src/observers.rs)가 답변을 거절한다.
 
-[Shop](../../examples/deskhand/src/shop.rs)은 MySQL 쓰기 서버 한 대를 전제로 서버 UUID, 데이터베이스 이름, 실제 접속 계정(`CURRENT_USER()`)을 해시해 `ToolTarget`을 만든다. 새 연결을 열 때마다 대상이 일치하는지 확인한다. 로컬 환불 질문의 `account`에는 이 대상 키가 들어가고 `toolset`은 비어 있다. 키는 모델에 전달하지 않는다. 쓰기 서버나 계정을 교체하기 전에는 [미결 승인 처리 안내](../components/permissions.mdx#tool-target)를 확인한다.
+[Shop](../../examples/deskhand/src/shop.rs)은 MySQL 쓰기 서버 한 대를 전제로 서버 UUID, 데이터베이스 이름, 실제 접속 계정(`CURRENT_USER()`)을 해시해 `ToolTarget`을 만든다. 새 연결을 열 때마다 대상이 일치하는지 확인한다. 로컬 환불 질문의 `target`에 이 대상 키가 들어간다. 별도 인증 연결이 없어 `account`와 `toolset`은 비어 있다. 키는 모델에 전달하지 않는다. 쓰기 서버나 계정을 교체하기 전에는 [미결 승인 처리 안내](../components/permissions.mdx#tool-target)를 확인한다.
 
 ### 역할별 도구와 승인 조건
 

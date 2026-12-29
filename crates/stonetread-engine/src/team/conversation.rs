@@ -11,13 +11,16 @@ use stonetread_core::{
 use super::{Inner, TaskSnapshot, Team, invalid};
 
 /// Per-request choices made by the application. All options default to off.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 #[expect(
     clippy::struct_excessive_bools,
     reason = "independent, opt-in settings"
 )]
 pub struct TaskOptions {
+    /// Skills selected by the host for the root task, in first-selection order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<String>,
     /// Optional wall-clock limit for this task tree, measured from admission.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_timeout: Option<Duration>,
@@ -42,6 +45,25 @@ impl TaskOptions {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Select a skill for the root's first model input and subsequent turns.
+    /// As for [`RunRequest::skill`](stonetread_core::RunRequest::skill), the
+    /// host authorizes reading the instructions. Tool gates still apply.
+    /// Children receive only the skills configured on their own agents.
+    #[must_use]
+    pub fn skill(mut self, name: impl Into<String>) -> Self {
+        let name = name.into();
+        if !self.skills.contains(&name) {
+            self.skills.push(name);
+        }
+        self
+    }
+
+    /// Select several root skills in order. Repeated names are loaded once.
+    #[must_use]
+    pub fn skills<T: Into<String>>(self, names: impl IntoIterator<Item = T>) -> Self {
+        names.into_iter().fold(self, Self::skill)
     }
 
     /// Set a fixed deadline for this task tree (1 ms to 366 days). Queueing,
@@ -116,16 +138,18 @@ pub(super) async fn capture(
     team: &mut Team,
     question: Option<&Message>,
 ) -> Result<()> {
-    let options = team.options;
-    if !options.inherit_context && options.reply_to.is_none() && question.is_none() {
+    let TaskOptions {
+        inherit_context,
+        reply_to,
+        ..
+    } = team.options;
+    if !inherit_context && reply_to.is_none() && question.is_none() {
         return Ok(());
     }
     let scope = ExecutionScope::from(thread);
     let head = inner.store.thread(&scope).await?;
-    let through = options
-        .reply_to
-        .unwrap_or_else(|| head.as_ref().map_or(0, |t| t.last_message_seq));
-    let before = if options.reply_to.is_some() {
+    let through = reply_to.unwrap_or_else(|| head.as_ref().map_or(0, |t| t.last_message_seq));
+    let before = if reply_to.is_some() {
         through
             .checked_sub(1)
             .ok_or_else(|| invalid("reply_to must be a positive message sequence"))?
@@ -139,11 +163,11 @@ pub(super) async fn capture(
                 .ok_or_else(|| invalid("thread sequence exhausted"))?,
         );
         team.source_id = Some(question.id.clone());
-        if !options.inherit_context {
+        if !inherit_context {
             return Ok(());
         }
     }
-    let after = if options.inherit_context {
+    let after = if inherit_context {
         before.saturating_sub(RECENT)
     } else {
         before
@@ -154,7 +178,7 @@ pub(super) async fn capture(
         .roles([Role::User, Role::Assistant])
         .visible_only();
     let mut rows = inner.store.messages(&query).await?;
-    if options.reply_to.is_some() {
+    if reply_to.is_some() {
         let source = rows
             .pop()
             .filter(|m| {
@@ -303,7 +327,7 @@ pub(super) fn fingerprint(message: &Message) -> Result<String> {
 pub(super) fn verify_replay(original: &Team, candidate: &Team, root: &str) -> Result<()> {
     let old = &original.job(root)?.view;
     let new = &candidate.job(root)?.view;
-    let mut options = original.options;
+    let mut options = original.options.clone();
     // For a new question this is the sequence assigned by the winning writer.
     if original.question_hash.is_some() {
         options.reply_to = None;
@@ -350,6 +374,7 @@ mod approval_tests {
         verify_replay(&original, &team, "r").unwrap();
         for options in [
             TaskOptions::new().task_timeout(Duration::from_hours(1)),
+            TaskOptions::new().skill("notes"),
             TaskOptions::new().reuse_thread_grants(true),
             TaskOptions::new().reuse_resource_grants(true),
             TaskOptions::new().refuse_questions(true),

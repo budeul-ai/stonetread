@@ -243,6 +243,14 @@ fn take_answer(
         && let Some(call) = tx.rows.call_mut(call_id)
     {
         account.clone_from(&call.account);
+        crate::rules::check_remembered_destination(
+            &question,
+            call.account.as_deref(),
+            call.account_owner.as_ref().map(Author::id),
+            call.target
+                .as_ref()
+                .map(stonetread_core::ToolTarget::as_str),
+        )?;
         if call.status == ToolCallStatus::AwaitingApproval {
             call.status = answered_call(question.kind, approves);
             if call.status == ToolCallStatus::Rejected {
@@ -287,6 +295,8 @@ fn remember(
         agent: question.agent.clone(),
         key: grant.offer.key.clone(),
         account: account.unwrap_or_default(),
+        account_owner: question.body.account_owner.as_ref().map(id_only),
+        target: question.body.target.clone(),
         requested_by,
         thread: match remember_scope {
             Remember::Thread => Some(tx.rows.parent.as_ref().unwrap_or(&scope).clone()),

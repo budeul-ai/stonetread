@@ -9,6 +9,56 @@ use stonetread_core::{
     store::{RetryTarget, ToolObservation, VerifiedToolObservation},
 };
 
+/// Identities verified by the host for a single retry or observation.
+///
+/// Pass `&Author` directly for the requester's own approval. Use
+/// [`Self::delegated`] only after checking both actors and the current
+/// connection. This does not grant access to the conversation or tool.
+#[derive(Clone, Copy)]
+pub struct RetryAccess<'a> {
+    requester: &'a Author,
+    connection: Option<(&'a Author, &'a str)>,
+}
+
+impl<'a> From<&'a Author> for RetryAccess<'a> {
+    fn from(requester: &'a Author) -> Self {
+        Self {
+            requester,
+            connection: None,
+        }
+    }
+}
+
+impl<'a> RetryAccess<'a> {
+    /// Confirm a toolset call approved once by the owner of this connection.
+    /// Resolve these identities from current host policy, never from model
+    /// input, a browser request body or the pending question alone.
+    #[must_use]
+    pub fn delegated(requester: &'a Author, owner: &'a Author, connection_id: &'a str) -> Self {
+        Self {
+            requester,
+            connection: Some((owner, connection_id)),
+        }
+    }
+
+    fn matches(self, target: &RetryTarget) -> bool {
+        if target.approval.requested_by.as_ref() != Some(self.requester) {
+            return false;
+        }
+        match self.connection {
+            None => &target.approved_by == self.requester,
+            Some((owner, id)) => {
+                owner == &target.approved_by
+                    && owner.validate().is_ok()
+                    && target.approval.account_owner.as_ref() == Some(owner)
+                    && target.approval.toolset.is_some()
+                    && !id.trim().is_empty()
+                    && target.approval.account.as_deref() == Some(id)
+            }
+        }
+    }
+}
+
 struct Attempt {
     target: RetryTarget,
     call: ToolCallRecord,
@@ -131,7 +181,7 @@ pub(crate) async fn may_read_observation(
     };
     let target = attempt.target;
     if target.retry.origin != live.approval.origin
-        || run.requested_by.as_ref() != Some(&target.approved_by)
+        || run.requested_by != target.approval.requested_by
         || target.retry.agent != run.agent
         || call != &attempt.call
     {
@@ -146,15 +196,29 @@ pub(crate) async fn may_read_observation(
                 && !s.unavailable
                 && !s.stale
                 && s.account == call.account
+                && s.target == call.target
                 && s.owner_id.as_deref() == target.retry.account_owner.as_ref().map(Author::id)
         })
     {
         return Ok(false);
     }
+    if !call.matches_destination(&live.snapshot) {
+        return Ok(false);
+    }
     let Some(found) = VerifiedToolObservation::from_message(target, call, row) else {
         return Ok(false);
     };
-    Ok(live.parts.visibility.allows_target(&found.target).await)
+    // A host may verify a call without granting the requester access to
+    // the owner's questions. Hide both the arguments and the observation
+    // from this model unless the requester may read both cards too.
+    let Some(requester) = &run.requested_by else {
+        return Ok(false);
+    };
+    let visibility = &live.parts.visibility;
+    Ok(visibility.allows_target(&found.target).await
+        && (requester == &found.target.approved_by
+            || (visibility.allows(&found.target.approval, requester).await
+                && visibility.allows(&found.target.retry, requester).await)))
 }
 
 // A stopped retry must still cancel its task. Only a reserved message tied to
@@ -178,9 +242,10 @@ pub(super) async fn observed_at(
 }
 
 impl TaskHandle {
-    async fn attempt(&self, by: &Author, id: &ToolCallId) -> Result<Option<Attempt>> {
+    async fn attempt(&self, access: RetryAccess<'_>, id: &ToolCallId) -> Result<Option<Attempt>> {
         self.inner.open()?;
         id.validate()?;
+        let by = access.requester;
         let team = self.outcome_team(by).await?;
         let view = &team.job(&self.id)?.view;
         let link = TeamLink {
@@ -204,7 +269,9 @@ impl TaskHandle {
             return Ok(None);
         };
         let target = &attempt.target;
-        if &target.approved_by != by
+        if !access.matches(target)
+            || (&target.approved_by != by
+                && (!self.inner.delegated_approvals || !store.supports_delegated_approvals()))
             || target.retry.origin != team.call_origin(&self.thread, &self.id)?
             || !journal.run_ids.contains(&target.run.run_id)
             || !journal.run_ids.contains(&target.retry.run_id)
@@ -218,16 +285,17 @@ impl TaskHandle {
 
     /// Inspect a pending retry before reading an external system. Authenticate
     /// the original requester and check current access first. This is limited
-    /// to a single owner-approved attempt on this exact task.
-    pub async fn retry_target(
+    /// to a single owner-approved attempt on this exact task. For a
+    /// different connection owner, supply [`RetryAccess::delegated`].
+    pub async fn retry_target<'a>(
         &self,
-        by: &Author,
+        by: impl Into<RetryAccess<'a>>,
         expected: &PendingQuestion,
     ) -> Result<Option<RetryTarget>> {
         let Some(id) = &expected.tool_call_id else {
             return Ok(None);
         };
-        let Some(a) = self.attempt(by, id).await? else {
+        let Some(a) = self.attempt(by.into(), id).await? else {
             return Ok(None);
         };
         if &a.target.retry != expected
@@ -262,16 +330,16 @@ impl TaskHandle {
     /// An exact replay returns true. No user decision or grant is created.
     /// The original tool outcome remains unknown, with the observation
     /// separately available through [`Self::tool_observation`].
-    pub async fn reconcile_retry(
+    pub async fn reconcile_retry<'a>(
         &self,
-        by: &Author,
+        by: impl Into<RetryAccess<'a>>,
         target: &RetryTarget,
         observation: &ToolObservation,
     ) -> Result<bool> {
         let Some(id) = target.retry.tool_call_id.as_ref() else {
             return Ok(false);
         };
-        let Some(attempt) = self.attempt(by, id).await? else {
+        let Some(attempt) = self.attempt(by.into(), id).await? else {
             return Ok(false);
         };
         if attempt.target != *target
@@ -310,9 +378,11 @@ impl TaskHandle {
 
     /// Resolve the private host observation for this exact task and outcome.
     /// A normal response, declined retry or missing source yields None.
-    pub async fn tool_observation(
+    /// Recheck current access and use the same pair of identities for a
+    /// delegated call. The returned approval and arguments stay private.
+    pub async fn tool_observation<'a>(
         &self,
-        by: &Author,
+        by: impl Into<RetryAccess<'a>>,
         outcome: &TaskToolOutcome,
     ) -> Result<Option<VerifiedToolObservation>> {
         if outcome.status != ToolCallStatus::Unknown
@@ -321,7 +391,7 @@ impl TaskHandle {
         {
             return Ok(None);
         }
-        let Some(a) = self.attempt(by, &outcome.tool_call_id).await? else {
+        let Some(a) = self.attempt(by.into(), &outcome.tool_call_id).await? else {
             return Ok(None);
         };
         let store = &self.inner.store;

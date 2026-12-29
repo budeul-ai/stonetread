@@ -767,6 +767,8 @@ async fn too_many_attempts_marks_every_running_call_of_the_thread_unknown() {
                             allowed_by: AllowedBy::Approval,
                             grant_id: None,
                             account: None,
+                            account_owner: None,
+                            target: None,
                             retry: false,
                         }])
                         .await?;
@@ -936,6 +938,8 @@ async fn a_write_whose_caller_is_gone_is_still_made() {
                             allowed_by: AllowedBy::Gate,
                             grant_id: None,
                             account: None,
+                            account_owner: None,
+                            target: None,
                             retry: false,
                         }])
                         .await?;

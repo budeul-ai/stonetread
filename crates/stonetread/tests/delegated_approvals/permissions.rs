@@ -71,7 +71,7 @@ async fn grant_options(app: App) {
 async fn remember_on_the_originating_thread(app: App) {
     let rt = app.builder(&app.store).build().await.unwrap();
     let reuse = TaskOptions::new().reuse_thread_grants(true);
-    let unattended = reuse.refuse_questions(true);
+    let unattended = reuse.clone().refuse_questions(true);
     app.script("mail", [send("one"), Reply::text("Sent")]);
     let msg = Message::user("Make a delivery").id("user-request");
     let task = rt
@@ -80,7 +80,7 @@ async fn remember_on_the_originating_thread(app: App) {
         .unwrap();
     let q = app.question(&task).await;
     assert!(q.remember.is_some());
-    for changed in [unattended, TaskOptions::new()] {
+    for changed in [unattended.clone(), TaskOptions::new()] {
         let retry = rt
             .start_task_for_message(&app.thread, "mail", &app.user, msg.clone(), changed)
             .await;
@@ -106,14 +106,14 @@ async fn remember_on_the_originating_thread(app: App) {
             &Author::user("other"),
             "other",
             "Send",
-            unattended,
+            unattended.clone(),
         )
         .await
         .unwrap();
     completed(&other).await;
     assert_eq!(app.sent().len(), 1);
     app.script("mail", [send("two"), Reply::text("Done")]);
-    completed(&app.task(&rt, "second", unattended).await).await;
+    completed(&app.task(&rt, "second", unattended.clone()).await).await;
     assert_eq!(app.sent().len(), 2);
     rt.revoke_grant(grants[0].id, &app.user).await.unwrap();
     app.script("mail", [send("three"), Reply::text("Done")]);

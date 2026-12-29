@@ -1220,3 +1220,6 @@ async fn a_grant_from_someone_else_cannot_authorize_the_account() {
     rt.cancel(&run.run_ref()).await.unwrap();
     rt.shutdown().await;
 }
+
+#[path = "tool_invocation/destinations.rs"]
+mod destinations;

@@ -423,7 +423,7 @@ async fn context(State(app): State<Admin>, Extension(user): Extension<Access>) -
         "scope": app.scope_label,
         "protected": if user.delete {app.protected.as_slice()} else {&[]},
         "history": matches!(app.source, Source::Store(_)),
-        "catalog": app.runtime.catalog().map(stonetread::Catalog::inventory)
+        "catalog": app.runtime.catalog().map(stonetread::AgentCatalog::inventory)
     }))
 }
 

@@ -130,6 +130,7 @@ pub(crate) struct Exec {
     pub(crate) approved_by: Option<Author>,
     input: Option<Value>,
     pub(crate) account: Option<String>,
+    pub(crate) target: Option<stonetread_core::ToolTarget>,
     pub(crate) owner: Option<Author>,
     pub(crate) toolset: Option<String>,
     /// For a grant start: the question to ask when the grant is gone (`input`, the ask).
@@ -153,18 +154,21 @@ impl Exec {
             runs_on,
             ..
         } = call;
-        let (account, owner, toolset) = match &kind {
+        let (account, owner, target, toolset) = match &kind {
             CallKind::Server(tool) => (
-                tool.target().map(|target| target.as_str().to_owned()),
-                None,
+                tool.connection().map(|c| c.id().to_owned()),
+                tool.connection().and_then(|c| c.owner()).cloned(),
+                tool.target().cloned(),
                 None,
             ),
             CallKind::Toolset { toolset, .. } => (
                 toolset.account().map(str::to_owned),
                 toolset.account_owner().cloned(),
+                toolset.target().cloned(),
                 Some(toolset.name().to_owned()),
             ),
             _ => (
+                None,
                 None,
                 None,
                 split_toolset_tool(&name)
@@ -192,6 +196,7 @@ impl Exec {
             input: None,
             account,
             owner,
+            target,
             toolset,
             ask: None,
             said: None,
@@ -216,9 +221,13 @@ impl Exec {
         if (call.status == ToolCallStatus::Approved || exec.allowed_by == AllowedBy::Approval)
             && let Some(answered) = waiting.latest(QuestionStatus::Answered)
         {
-            // The tool call itself stores only the account label. The question also records
-            // the identity that was entitled to approve the call at the time.
-            exec.owner.clone_from(&answered.body.account_owner);
+            // An answer cannot redirect the original connection or target.
+            if answered.body.account != call.account
+                || answered.body.account_owner != call.account_owner
+                || answered.body.target != call.target
+            {
+                exec.kind = CallKind::Missing;
+            }
             exec.authorization = Authorization::from_waiting(waiting, answered);
             exec.observe_only = waiting.retry.is_none()
                 && asking.is_some_and(|original| {
@@ -234,6 +243,8 @@ impl Exec {
         exec.said = carrying::said(call).map(str::to_owned);
         // The account the call was made on, which the re-check compares with today's (Q3).
         exec.account.clone_from(&call.account);
+        exec.owner.clone_from(&call.account_owner);
+        exec.target.clone_from(&call.target);
         exec
     }
 
@@ -245,6 +256,7 @@ impl Exec {
             toolset: self.toolset.as_deref(),
             account: self.account.as_deref(),
             account_owner: self.owner.as_ref(),
+            target: self.target.as_ref(),
             authorization: self
                 .authorization
                 .as_ref()
@@ -262,6 +274,8 @@ impl Exec {
                 None
             },
             account: self.account.clone(),
+            account_owner: self.owner.clone(),
+            target: self.target.clone(),
             retry: self.retry,
         }
     }
@@ -284,6 +298,11 @@ fn tool_context(
     parts.requested_by.clone_from(&exec.requested_by);
     parts.origin.clone_from(&live.approval.origin);
     parts.approved_by = approved_by;
+    parts.connection = exec
+        .account
+        .as_ref()
+        .and_then(|id| stonetread_core::ToolConnection::new(id, exec.owner.clone()).ok());
+    parts.target.clone_from(&exec.target);
     parts.input.clone_from(&exec.input);
     parts.team.clone_from(&record.request.team);
     parts.task_source.clone_from(&live.table.task_source);
@@ -310,6 +329,8 @@ fn update(call: &ToolCallId, expect: ToolCallStatus, status: ToolCallStatus) -> 
         expect: vec![expect],
         status,
         account: None,
+        account_owner: None,
+        target: None,
         error: None,
         result: None,
         allowed_by: None,
@@ -344,7 +365,7 @@ impl Batch {
         (expect, status): (ToolCallStatus, ToolCallStatus),
         content: String,
         error: Option<String>,
-        account: Option<String>,
+        destination: Option<&Exec>,
     ) {
         use ToolCallStatus::{Approved, Denied, Failed, Pending};
         let reason = match (expect, status) {
@@ -355,7 +376,11 @@ impl Batch {
         };
         let mut change = update(call, expect, status);
         change.error = error;
-        change.account = account;
+        if let Some(exec) = destination {
+            change.account.clone_from(&exec.account);
+            change.account_owner.clone_from(&exec.owner);
+            change.target.clone_from(&exec.target);
+        }
         self.record_result(live, change, content, reason);
     }
 
@@ -539,10 +564,15 @@ fn choices_of(args: &Value) -> Vec<String> {
     })
 }
 
+fn refuses_replay(exec: &Exec) -> bool {
+    matches!(&exec.kind, CallKind::Toolset { toolset, tool, .. }
+        if !toolset.allows_unknown_retry_for(tool.name()))
+}
+
 // A later worker may tighten the policy but must not undo the original
 // refusal, including when a previously open gate left no approval question.
 fn retry_permitted(exec: &Exec, made: Option<&RunRecord>) -> bool {
-    if matches!(&exec.kind, CallKind::Toolset { toolset, .. } if !toolset.allows_unknown_retry()) {
+    if refuses_replay(exec) {
         return false;
     }
     if exec.runs_on == RunsOn::Toolset
@@ -571,9 +601,8 @@ async fn unknown_rules(
     let stopped = made.is_some_and(|run| {
         run.status == stonetread_core::RunStatus::Cancelled || run.cancel_requested_at.is_some()
     });
-    let observe_only = exec.observe_only
-        && exec.allowed_by == AllowedBy::Approval
-        && matches!(&exec.kind, CallKind::Toolset { toolset, .. } if !toolset.allows_unknown_retry());
+    let observe_only =
+        exec.observe_only && exec.allowed_by == AllowedBy::Approval && refuses_replay(exec);
     if live.invocation().is_some() || (!observe_only && !retry_permitted(exec, made)) {
         batch.unknown(live, &exec.key, tool_said(RESULT_UNKNOWN, said), None);
         batch.write(live).await?;
@@ -734,10 +763,7 @@ pub(crate) async fn carry_on(live: &mut Live) -> Result<CarriedOn, Exit> {
                 // A worker can die after storing the gate's account but before
                 // posting the question. An earlier crash leaves it unset.
                 let call = &waiting.call;
-                if call.runs_on == RunsOn::Server
-                    && call.account.is_some()
-                    && call.account.as_ref() != live.snapshot.tool_targets.get(&call.name)
-                {
+                if call.has_destination() && !call.matches_destination(&live.snapshot) {
                     batch.fail(live, &id, no_such_tool(&call.name));
                 } else {
                     pending.push(StoredCall::from(call));

@@ -23,6 +23,7 @@ pub(crate) struct Binding {
     pub(crate) runs_on: RunsOn,
     pub(crate) retries: u8,
     pub(crate) account: Option<String>,
+    pub(crate) target: Option<stonetread_core::ToolTarget>,
     pub(crate) owner: Option<Author>,
 }
 
@@ -38,6 +39,8 @@ impl Binding {
             && call.arguments == *self.arguments
             && call.runs_on == self.runs_on
             && call.account == self.account
+            && call.account_owner == self.owner
+            && call.target == self.target
             && call.status == ToolCallStatus::Running
             && call.retries == self.retries
             && call.allowed_by == Some(host.allowed_by)
@@ -56,9 +59,14 @@ impl Binding {
             .filter(|snapshot| snapshot.key == run.agent)
             .ok_or_else(unavailable)?;
         match self.runs_on {
-            RunsOn::Server if snapshot.tools.iter().any(|t| t.name == self.name) => {
-                Ok(snapshot.tool_targets.get(&self.name) == self.account.as_ref())
-            }
+            RunsOn::Server if snapshot.tools.iter().any(|t| t.name == self.name) => Ok(snapshot
+                .matches_destination(
+                    &self.name,
+                    self.runs_on,
+                    self.account.as_deref(),
+                    self.owner.as_ref(),
+                    self.target.as_ref(),
+                )),
             RunsOn::Toolset => {
                 let (set, member) = split_toolset_tool(&self.name).ok_or_else(unavailable)?;
                 let listing = snapshot
@@ -71,6 +79,7 @@ impl Binding {
                     })
                     .ok_or_else(unavailable)?;
                 Ok(listing.account == self.account
+                    && listing.target == self.target
                     && listing.owner_id.as_deref() == self.owner.as_ref().map(Author::id))
             }
             _ => Err(unavailable()),
@@ -256,6 +265,8 @@ impl Host {
                 || row.runs_on != call.runs_on
                 || row.name != call.name
                 || row.account != call.account
+                || row.account_owner != call.account_owner
+                || row.target != call.target
             {
                 continue;
             }

@@ -4,9 +4,9 @@ Use the public `stonetread` crate. `use stonetread::prelude::*;` brings in `Agen
 
 ## Run the offline example
 
-Use Rust 1.100 or newer for the 0.1 SDK. Start a fresh binary with `cargo new note-agent` and `cd note-agent`. Copy [approval.rs](../assets/approval.rs) to `src/main.rs`. Use a scratch project for an existing application so its entrypoint stays intact.
+Use Rust 1.100 or newer for the 0.4 SDK. Start a fresh binary with `cargo new note-agent` and `cd note-agent`. Copy [approval.rs](../assets/approval.rs) to `src/main.rs`. Use a scratch project for an existing application so its entrypoint stays intact.
 
-Run `cargo add stonetread@0.1 --no-default-features`. With a local checkout use `cargo add stonetread --path /path/to/stonetread/crates/stonetread --no-default-features`. Point the path at the SDK crate directory.
+Run `cargo add stonetread@0.4 --no-default-features`. With a local checkout use `cargo add stonetread --path /path/to/stonetread/crates/stonetread --no-default-features`. Point the path at the SDK crate directory.
 
 ```sh
 cargo add tokio@1 --features macros,rt-multi-thread
@@ -16,6 +16,8 @@ cargo run -- reject
 ```
 
 Tokio supplies `#[tokio::main]`. This example uses `serde_json::json!` to script a tool call. In an existing server, reuse its async runtime and dependencies.
+
+The same project can run [selected.rs](../assets/selected.rs). Copy it to `src/bin/selected.rs`, run `cargo run --bin selected` and expect `tasks=2 replay=same tool=weekly`. No optional features are required.
 
 ## Adapt it
 

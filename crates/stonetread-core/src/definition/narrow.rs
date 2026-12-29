@@ -26,6 +26,9 @@ impl Toolset for Narrowed {
     fn account_owner(&self) -> Option<&Author> {
         self.inner.account_owner()
     }
+    fn target(&self) -> Option<&crate::ToolTarget> {
+        self.inner.target()
+    }
     fn check_policy(&self) -> crate::Result<()> {
         self.inner.check_policy()
     }
@@ -37,6 +40,9 @@ impl Toolset for Narrowed {
     }
     fn allows_unknown_retry(&self) -> bool {
         self.inner.allows_unknown_retry()
+    }
+    fn allows_unknown_retry_for(&self, member: &str) -> bool {
+        self.inner.allows_unknown_retry_for(member)
     }
     fn policy_fingerprint(&self) -> crate::Result<String> {
         let params = (

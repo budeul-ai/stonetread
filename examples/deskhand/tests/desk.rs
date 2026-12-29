@@ -144,7 +144,8 @@ async fn pending_refund(
     let Outcome::Interrupted(asks) = result.outcome else {
         panic!("refund must require approval");
     };
-    assert_eq!(asks[0].account.as_deref(), Some(shop.target().as_str()));
+    assert_eq!(asks[0].target.as_ref(), Some(shop.target()));
+    assert!(asks[0].account.is_none());
     assert!(asks[0].toolset.is_none());
     Ok(asks[0].id.clone())
 }

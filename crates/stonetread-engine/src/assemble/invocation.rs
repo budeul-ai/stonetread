@@ -123,6 +123,7 @@ async fn snapshot(
         tools: Vec::new(),
         tool_members: BTreeMap::new(),
         tool_targets: BTreeMap::new(),
+        tool_connections: BTreeMap::new(),
         skills: Vec::new(),
         preloaded_skill_bodies: Vec::new(),
         picked_skill_bodies: Vec::new(),
@@ -138,13 +139,24 @@ async fn snapshot(
         background_agent: None,
     };
     let name = input.tool();
-    if let Some((set, bare)) = split_toolset_tool(name) {
+    // A local ToolGroup member can use the same separator as a Toolset.
+    let local = agent.tools().iter().find(|tool| tool.name() == name);
+    let member = split_toolset_tool(name);
+    if let Some((set, _)) = member
+        && local.is_some()
+        && agent.toolsets().iter().any(|t| t.name() == set)
+    {
+        // An ambiguous host selection must not fall back to either implementation.
+        return Err(invalid());
+    }
+    if let Some((set, bare)) = member.filter(|_| local.is_none()) {
         let target = agent
             .toolsets()
             .iter()
             .find(|t| t.name() == set)
             .ok_or_else(invalid)?;
         if target.account() != input.account()
+            || target.target() != input.expected_target()
             || target.account_owner().map(Author::id) != input.account_owner().map(Author::id)
         {
             return Err(invalid());
@@ -158,19 +170,17 @@ async fn snapshot(
             || listing.unavailable
             || listing.tools.len() != 1
             || listing.account.as_deref() != input.account()
+            || listing.target.as_ref() != input.expected_target()
             || listing.owner_id.as_deref() != input.account_owner().map(Author::id)
         {
             return Err(invalid());
         }
         snapshot.toolsets = found;
     } else {
-        let tool = agent
-            .tools()
-            .iter()
-            .find(|t| t.name() == name)
-            .ok_or_else(invalid)?;
+        let tool = local.ok_or_else(invalid)?;
         if tool.ask_user_wait().is_some()
-            || tool.target().map(stonetread_core::ToolTarget::as_str) != input.account()
+            || tool.target() != input.expected_target()
+            || tool.connection() != input.connection().as_ref()
         {
             return Err(invalid());
         }
@@ -179,6 +189,11 @@ async fn snapshot(
             snapshot
                 .tool_members
                 .insert(name.to_owned(), member.clone());
+        }
+        if let Some(connection) = tool.connection() {
+            snapshot
+                .tool_connections
+                .insert(name.to_owned(), connection.clone());
         }
         if let Some(target) = tool.target() {
             snapshot

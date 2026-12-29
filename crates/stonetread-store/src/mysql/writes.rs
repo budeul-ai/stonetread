@@ -12,11 +12,11 @@ use serde_json::{Value, json};
 use sqlx::types::Json;
 use sqlx::{AssertSqlSafe, Row};
 use stonetread_core::{
-    AllowedBy, Error, ErrorCode, EventBatch, EventDraft, EventPlan, EventRange, Fence, Fenced,
-    ModelCallFinish, ModelCallStart, NewCompaction, NewQuestion, PostQuestion, PostedQuestion,
-    Prepared, QuestionId, QuestionKind, Result, Role, RunFinish, RunFinished, RunPreparation,
-    RunRef, RunStatus, StepInput, StepStart, StepWrite, StepWritten, SubagentPark, ThreadMoment,
-    ToolCallStart, ToolCallStarted, ToolCallStatus, ToolCallUpdate,
+    AllowedBy, Author, Error, ErrorCode, EventBatch, EventDraft, EventPlan, EventRange, Fence,
+    Fenced, ModelCallFinish, ModelCallStart, NewCompaction, NewQuestion, PostQuestion,
+    PostedQuestion, Prepared, QuestionId, QuestionKind, Result, Role, RunFinish, RunFinished,
+    RunPreparation, RunRef, RunStatus, StepInput, StepStart, StepWrite, StepWritten, SubagentPark,
+    ThreadMoment, ToolCallStart, ToolCallStarted, ToolCallStatus, ToolCallUpdate, ToolTarget,
 };
 use time::UtcDateTime;
 
@@ -446,14 +446,14 @@ pub(super) async fn start_tool_calls(
 /// running checks the grant is live, so a revoke committed just before stops it (storage.md
 /// "기억한 승인으로 실행할 때").
 async fn start_call(tx: &mut Tx, start: ToolCallStart, stopped: bool) -> Res<ToolCallStarted> {
-    let found: Option<(String, u8, Option<u64>)> = sqlx::query_as(
-        "SELECT status, retries, result_seq FROM st_tool_calls WHERE scope_id = ? AND tool_call_key = ?",
+    let found: Option<(String, u8, Option<u64>, bool)> = sqlx::query_as(
+        "SELECT status, retries, result_seq, account IS NULL AND account_owner IS NULL AND tool_target IS NULL FROM st_tool_calls WHERE scope_id = ? AND tool_call_key = ?",
     )
     .bind(tx.scope.id)
     .bind(start.tool_call_id.as_str())
     .fetch_optional(&mut *tx.conn)
     .await?;
-    let Some((status, retries, result_seq)) = found else {
+    let Some((status, retries, result_seq, unbound)) = found else {
         // S2: the whole write fails.
         return Err(Error::new(
             ErrorCode::ToolCallNotFound,
@@ -496,12 +496,15 @@ async fn start_call(tx: &mut Tx, start: ToolCallStart, stopped: bool) -> Res<Too
     let mut sql = String::from(
         "UPDATE st_tool_calls SET status = 'running', allowed_by = ?, grant_id = ?, \
          started_at = ?, retries = IF(?, 1, retries), error = IF(?, NULL, error), \
-         account = COALESCE(account, ?) WHERE scope_id = ? AND tool_call_key = ? AND status = ?",
+         account = IF(?, ?, account), account_owner = IF(?, ?, account_owner), tool_target=IF(?, ?, tool_target) WHERE scope_id = ? AND tool_call_key = ? AND status = ?",
     );
     let by_grant = start.allowed_by == AllowedBy::Grant;
     if by_grant {
         let _ = write!(sql, " AND {}", super::grants::LIVE_GRANT);
     }
+    let account = start.account.as_deref();
+    let owner = start.account_owner.as_ref().map(Author::id);
+    let target = start.target.as_ref().map(ToolTarget::as_str);
     let mut update = sqlx::query(AssertSqlSafe(sql))
         .bind(start.allowed_by.as_str())
         .bind(start.grant_id.map(|grant| grant.0))
@@ -509,13 +512,25 @@ async fn start_call(tx: &mut Tx, start: ToolCallStart, stopped: bool) -> Res<Too
         .bind(start.retry)
         // S4: a retry starts with no error: this attempt gives its own.
         .bind(start.retry)
-        .bind(start.account)
+        .bind(unbound)
+        .bind(account)
+        .bind(unbound)
+        .bind(owner)
+        .bind(unbound)
+        .bind(target)
         .bind(tx.scope.id)
         .bind(start.tool_call_id.as_str())
         .bind(current.as_str());
     if by_grant {
         update = update
             .bind(start.grant_id.map(|grant| grant.0))
+            // Grants use empty strings for missing selectors, calls use NULL.
+            .bind(account.unwrap_or_default())
+            .bind(owner.unwrap_or_default())
+            .bind(target.unwrap_or_default())
+            .bind(account)
+            .bind(owner)
+            .bind(target)
             .bind(time::OffsetDateTime::from(tx.now));
     }
     let done = update.execute(&mut *tx.conn).await?;

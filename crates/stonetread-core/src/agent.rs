@@ -5,7 +5,7 @@
 //! run by an [`AgentResolver`]. What a run actually used is kept with the run as an
 //! [`AgentSnapshot`].
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
@@ -65,7 +65,7 @@ pub struct Agent {
     skill_toolsets: Vec<SkillToolset>,
     toolsets: Vec<Arc<dyn Toolset>>,
     skill_tool_names: HashSet<String>,
-    skill_toolset_sources: HashSet<String>,
+    skill_toolset_sources: BTreeSet<String>,
     context_sources: Vec<Arc<dyn ContextSource>>,
     policy: Option<ContextPolicy>,
     speed: Option<OutputSpeed>,
@@ -111,7 +111,7 @@ impl Agent {
                 skill_toolsets: Vec::new(),
                 toolsets: Vec::new(),
                 skill_tool_names: HashSet::new(),
-                skill_toolset_sources: HashSet::new(),
+                skill_toolset_sources: BTreeSet::new(),
                 context_sources: Vec::new(),
                 policy: None,
                 speed: None,
@@ -502,10 +502,22 @@ impl AgentBuilder {
     /// Registers a source of skill-only tools. Skills select individual `source__member` names.
     #[must_use]
     pub fn skill_toolset_source(mut self, toolset: impl Toolset) -> Self {
-        self.agent
-            .skill_toolset_sources
-            .insert(toolset.name().to_owned());
+        self.reserve_skill_source(toolset.name());
         self.toolset(toolset)
+    }
+
+    // A catalog validates references before it may select an account. Keep
+    // the namespace reserved even if the provider returns no connection.
+    pub(crate) fn reserve_skill_source(&mut self, name: &str) {
+        self.agent.skill_toolset_sources.insert(name.to_owned());
+    }
+
+    pub(crate) fn skill_sources(&self) -> &BTreeSet<String> {
+        &self.agent.skill_toolset_sources
+    }
+
+    pub(crate) fn has_toolset(&self, name: &str) -> bool {
+        self.agent.toolsets.iter().any(|s| s.name() == name)
     }
 
     /// Adds server tools.
@@ -976,6 +988,9 @@ pub struct AgentSnapshot {
     /// have no bindings and cannot authorize a newly targeted tool.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub tool_targets: std::collections::BTreeMap<String, String>,
+    /// Local implementations can use a connection in addition to their destination.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub tool_connections: std::collections::BTreeMap<String, crate::ToolConnection>,
     /// The run's client tools as the engine resolved them at the start: the request's when it
     /// gave some (an empty list: none), else those of the run it continues. A run that
     /// continues this one and is given none reads them from here.
@@ -1004,6 +1019,40 @@ pub struct AgentSnapshot {
     pub background_agent: Option<AgentKey>,
 }
 
+impl AgentSnapshot {
+    /// Compare all fixed identity dimensions before accepting a stored call
+    /// or replaying its contents. Absence is an exact value, never a wildcard.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn matches_destination(
+        &self,
+        name: &str,
+        runs_on: crate::RunsOn,
+        id: Option<&str>,
+        owner: Option<&crate::Author>,
+        target: Option<&crate::ToolTarget>,
+    ) -> bool {
+        match runs_on {
+            crate::RunsOn::Server => {
+                let connection = self.tool_connections.get(name);
+                self.tool_targets.get(name).map(String::as_str)
+                    == target.map(crate::ToolTarget::as_str)
+                    && connection.map(crate::ToolConnection::id) == id
+                    && connection.and_then(crate::ToolConnection::owner) == owner
+            }
+            crate::RunsOn::Toolset => crate::split_toolset_tool(name).is_some_and(|(set, _)| {
+                self.toolsets.iter().any(|s| {
+                    s.name == set
+                        && s.account.as_deref() == id
+                        && s.owner_id.as_deref() == owner.map(crate::Author::id)
+                        && s.target.as_ref() == target
+                })
+            }),
+            crate::RunsOn::Client => id.is_none() && owner.is_none() && target.is_none(),
+        }
+    }
+}
+
 /// What an agent snapshot keeps of a toolset.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolsetSnapshot {
@@ -1013,6 +1062,9 @@ pub struct ToolsetSnapshot {
     pub account: Option<String>,
     /// IDs are stable across display name changes.
     pub owner_id: Option<String>,
+    /// Host-bound destination, when the server has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<crate::ToolTarget>,
     /// Validated declaration, selection and retry rules, independent of list order.
     pub policy_fingerprint: String,
     /// A listing recovered from the last usable cache after server failure.
@@ -1889,6 +1941,7 @@ mod tests {
             instructions: vec![Instruction::new("agent", "너는 조수다.")],
             tools: vec![named("search").spec()],
             tool_targets: std::collections::BTreeMap::new(),
+            tool_connections: std::collections::BTreeMap::new(),
             tool_members: std::collections::BTreeMap::new(),
             client_tools: vec![
                 ToolSpec::builder("open_project")
@@ -1916,6 +1969,7 @@ mod tests {
                 name: "notion".into(),
                 account: Some("jiyoung@example.com".into()),
                 owner_id: None,
+                target: None,
                 policy_fingerprint: "v1".into(),
                 stale: false,
                 revision: Some("2026-07-28".into()),
@@ -1981,6 +2035,7 @@ mod tests {
             name: "returns".into(),
             account: None,
             owner_id: None,
+            target: None,
             policy_fingerprint: String::new(),
             revision: None,
             stale: false,

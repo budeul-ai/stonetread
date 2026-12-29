@@ -49,9 +49,9 @@ pub mod definition;
 #[cfg(feature = "mysql")]
 pub use definition::MysqlAgents;
 pub use definition::{
-    AgentDir, AgentLayer, AgentRead, AgentRevision, AgentSource, AgentSpec, AgentSpecError,
-    AgentStore, AgentUses, Catalog, CatalogBuilder, CheckedAgent, ConnectRequest, MemoryAgents,
-    StoredAgent,
+    AgentCatalog, AgentCatalogBuilder, AgentDir, AgentLayer, AgentRead, AgentRevision, AgentSource,
+    AgentSpec, AgentSpecError, AgentStore, AgentUses, CheckedAgent, MemoryAgents, StoredAgent,
+    ToolsetRequest,
 };
 mod hooks;
 mod observer;
@@ -171,7 +171,9 @@ pub use stonetread_core::{
     DispatchAdmission, DispatchPlan, DispatchSnapshot, DispatchStatus, DispatchStep, StepStatus,
 };
 pub use stonetread_core::{RunKind, RunUsage, TaskUsage, ThreadUsage};
-pub use stonetread_engine::{DispatchHandle, TaskHandle, TaskOptions, TaskSnapshot, TaskStatus};
+pub use stonetread_engine::{
+    DispatchHandle, RetryAccess, TaskHandle, TaskOptions, TaskSnapshot, TaskStatus,
+};
 pub use stonetread_engine::{RunRelations, RunToolOutcome, ToolResultRef, VerifiedToolResult};
 pub use stonetread_engine::{
     TaskEvent, TaskInputKey, TaskInputObservation, TaskInputReceipt, TaskInputStatus,
@@ -210,10 +212,10 @@ pub use stonetread_core::{
     RunStart, RunStatus, RunSummary, RunSummaryQuery, Skill, SkillBuilder, SkillToolset, Store,
     StoredMessage, Subagent, SubagentContext, SubagentParent, SubagentSnapshot, SubagentTask,
     Subscribe, SubscribeStart, SummaryPolicy, Thinking, ThreadActivity, ThreadId, Tool,
-    ToolAdmission, ToolAttempt, ToolBuilder, ToolCall, ToolCallId, ToolContext, ToolContextParts,
-    ToolEffect, ToolError, ToolEvent, ToolGroup, ToolInvocation, ToolMember, ToolResult,
-    ToolTarget, Toolset, ToolsetPolicy, ToolsetTool, ToolsetToolBuilder, Usage, UsageSource,
-    load_skills_from_dir,
+    ToolAdmission, ToolAttempt, ToolBuilder, ToolCall, ToolCallId, ToolConnection, ToolContext,
+    ToolContextParts, ToolEffect, ToolError, ToolEvent, ToolGroup, ToolInvocation, ToolMember,
+    ToolResult, ToolTarget, Toolset, ToolsetPolicy, ToolsetTool, ToolsetToolBuilder, Usage,
+    UsageSource, load_skills_from_dir,
 };
 pub use stonetread_engine::{
     AcceptedMessage, ExternalMessage, Received, RunHandle, current_run_data,

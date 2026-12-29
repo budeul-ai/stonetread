@@ -347,6 +347,8 @@ pub async fn w5_methods_without_a_fence_never_change_write_seq(h: &Harness) {
             agent: AGENT.into(),
             key: "mail.send".into(),
             account: None,
+            account_owner: None,
+            target: None,
             requested_by: Some(KIM.into()),
             scope: thread("t-1"),
         })

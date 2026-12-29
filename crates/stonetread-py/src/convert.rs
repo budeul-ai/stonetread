@@ -582,6 +582,7 @@ pub(crate) fn tool_call_to_py<'py>(
         .set("runs_on", call.runs_on.as_str())?
         .set("toolset", call.toolset.as_deref())?
         .set("account", call.account.as_deref())?
+        .set("target", call.target.clone().map(crate::tool::PyToolTarget))?
         .set(
             "account_owner",
             opt_author_to_py(py, call.account_owner.as_ref())?,
@@ -739,6 +740,10 @@ pub(crate) fn pending_question_to_py<'py>(
         )?
         .set("toolset", question.toolset.as_deref())?
         .set("account", question.account.as_deref())?
+        .set(
+            "target",
+            question.target.clone().map(crate::tool::PyToolTarget),
+        )?
         .set(
             "account_owner",
             opt_author_to_py(py, question.account_owner.as_ref())?,
@@ -979,6 +984,14 @@ pub(crate) fn grant_to_py<'py>(py: Python<'py>, grant: &Grant) -> PyResult<Bound
         .set("key", grant.key.as_str())?
         .set("account", grant.account.as_deref())?
         .set(
+            "target",
+            grant.target.clone().map(crate::tool::PyToolTarget),
+        )?
+        .set(
+            "account_owner",
+            opt_author_to_py(py, grant.account_owner.as_ref())?,
+        )?
+        .set(
             "requested_by",
             opt_author_to_py(py, grant.requested_by.as_ref())?,
         )?
@@ -1111,6 +1124,9 @@ pub(crate) fn pending_question_from_py(obj: &Bound<'_, PyAny>) -> PyResult<Pendi
     q.tool_call_id = opt_string(&field("tool_call_id")?)?.map(Into::into);
     q.toolset = opt_string(&field("toolset")?)?;
     q.account = opt_string(&field("account")?)?;
+    q.target = field("target")?
+        .extract::<Option<PyRef<'_, crate::tool::PyToolTarget>>>()?
+        .map(|t| t.0.clone());
     let remember = field("remember")?;
     if !remember.is_none() {
         q.remember = Some(remember_from_py(&remember)?);
@@ -1202,6 +1218,9 @@ fn tool_call_from_py(obj: &Bound<'_, PyAny>) -> PyResult<ToolCall> {
     .runs_on(choice(py, "ToolCall.runs_on", &runs_on, RUNS_ON)?);
     call.toolset = opt_string(&attr(obj, "toolset", what)?)?;
     call.account = opt_string(&attr(obj, "account", what)?)?;
+    call.target = attr(obj, "target", what)?
+        .extract::<Option<PyRef<'_, crate::tool::PyToolTarget>>>()?
+        .map(|t| t.0.clone());
     call.account_owner = opt_author(
         Some(&attr(obj, "account_owner", what)?),
         "ToolCall.account_owner",

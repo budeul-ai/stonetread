@@ -25,6 +25,7 @@ pub struct ScriptedToolset {
     results: HashMap<String, String>,
     account: Option<String>,
     account_owner: Option<Author>,
+    target: Option<stonetread_core::ToolTarget>,
     gate: Option<Arc<ToolsetGateFn>>,
     idempotent: HashSet<String>,
     effects: BTreeMap<String, ToolEffect>,
@@ -52,6 +53,7 @@ impl ScriptedToolset {
             results: HashMap::new(),
             account: None,
             account_owner: None,
+            target: None,
             gate: None,
             idempotent: HashSet::new(),
             effects: BTreeMap::new(),
@@ -94,6 +96,13 @@ impl ScriptedToolset {
     #[must_use]
     pub fn account_owner(mut self, owner: Author) -> Self {
         self.account_owner = Some(owner);
+        self
+    }
+
+    /// Bind the scripted tools to one fixed service destination.
+    #[must_use]
+    pub fn target(mut self, target: stonetread_core::ToolTarget) -> Self {
+        self.target = Some(target);
         self
     }
 
@@ -151,6 +160,10 @@ impl Toolset for ScriptedToolset {
 
     fn account(&self) -> Option<&str> {
         self.account.as_deref()
+    }
+
+    fn target(&self) -> Option<&stonetread_core::ToolTarget> {
+        self.target.as_ref()
     }
 
     fn account_owner(&self) -> Option<&Author> {

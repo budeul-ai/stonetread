@@ -317,7 +317,7 @@ async fn drive(live: &mut Live) -> Result<RunStatus, Exit> {
     if let Driver::Tool(request) = &live.driver {
         return Box::pin(crate::invocation::drive(live, request.clone())).await;
     }
-    let carried = tools::carry_on(live).await?;
+    let carried = Box::pin(tools::carry_on(live)).await?;
     match carried.outcome {
         StepOutcome::Interrupted => return Ok(RunStatus::Interrupted),
         StepOutcome::Waits => return Ok(RunStatus::Succeeded),
@@ -507,6 +507,8 @@ async fn finish(mut live: Live, outcome: Result<RunStatus, Exit>) -> RunEnd {
                 expect: vec![ToolCallStatus::Running],
                 status: ToolCallStatus::Unknown,
                 account: None,
+                account_owner: None,
+                target: None,
                 error: None,
                 result: Some(message),
                 allowed_by: None,
@@ -572,6 +574,8 @@ async fn never_started(live: &Live) -> Result<Vec<ToolCallUpdate>, Exit> {
             expect: vec![ToolCallStatus::Pending],
             status: ToolCallStatus::Cancelled,
             account: None,
+            account_owner: None,
+            target: None,
             error: None,
             result: None,
             allowed_by: None,

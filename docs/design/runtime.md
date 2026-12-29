@@ -379,7 +379,7 @@ tool call을 닫는 이벤트도 인계받은 pod가 쓴다. `MESSAGES_SNAPSHOT`
   일이 일어났는지 알 수 없는 도구가 `ToolError::unknown(..)`을 돌려줘도 그렇다. 도구가 `ToolError::unknown(reason)`으로 까닭을 주면, 서버의 Tool의 결과를 모른다는 글(모델이 읽는 결과와 대신하는 결과, `retry` 질문의 글) 끝에 " The tool said: {reason}"이 붙고 그 까닭은 호출의 `error`에도 저장된다. 까닭이 없거나 공백뿐이면 붙지 않고, Toolset 호출에는 붙지 않는다(그 "답이 없다"는 전송이 하는 말이기 때문이다). 다시 실행은 한 번이고 호출에 센다(`st_tool_calls.retries`, 0이나 1). 다시
   `running`으로 적는 쓰기가 0일 때만 1로 올리므로, 어느 pod가 찾든 두 번은 없다.
   - 실행 중인 Rust 도구와 Toolset은 결과를 안전하게 해석할 수 없을 때 `cx.forbid_unknown_retry()`를 호출하고 `ToolError::unknown` 또는 `ToolsetCallError::Unknown`을 반환할 수 있다. 런타임은 그 시도의 `running` → `unknown` 전환과 결과 안내를 한 번에 쓴다. 인계 후에도 결과가 저장된 호출에는 자동 재실행이나 재시도 질문이 없다. 이 표시는 실행 권한을 주지 않는다. 저장 전에 워커를 잃거나 다른 ID로 새 호출이 들어오면 이 표시는 이어지지 않는다. [전시장 예약 예제](../../examples/handbook/src/bin/exhibit-pass.rs)
-  - 재전송이 금지된 Toolset에서는 독립 루트 Task의 요청자가 직접 한 번 승인한 동작에 한해 [원본 확인을 기다릴 수 있다](delegated-approvals.md#retry-observation). 이때 `retry` 질문은 대기 중단만 허용한다. 확인한 사실은 별도 관찰로 남긴다.
+  - 재전송이 금지된 Toolset에서는 루트·자식 Task에서 계정 소유자(지정하지 않았으면 요청자)가 한 번 승인한 동작에 한해 [원본 확인을 기다릴 수 있다](delegated-approvals.md#retry-observation). 이때 `retry` 질문은 대기 중단만 허용한다. 확인한 사실은 별도 관찰로 남긴다.
   - 재시도를 금지하지 않은 `idempotent` 도구는 누가 허용했든 스스로 한 번 다시 실행한다.
   - 그 밖에는 그 호출이 어떻게 허용됐는지(`allowed_by`)가 정한다. `approval`이나 `grant`면 사람에게 한 번
     묻는다: 결과를 알 수 없는데 다시 실행할까. `gate`(호출 정책이 바로 허용한 호출)면 모델이 "결과를 알 수 없다"를 읽고

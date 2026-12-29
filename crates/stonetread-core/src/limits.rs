@@ -249,9 +249,12 @@ pub fn check_account(label: &str) -> Result<()> {
     at_most_chars("an account label", label, MAX_ACCOUNT_LEN)
 }
 
-/// A remote toolset cannot share a remembered approval with a local tool's
-/// [`crate::tool::ToolTarget`], even if the two use the same grant key.
+/// An authenticated connection needs a nonblank ID distinct from the empty
+/// database key for an unbound tool and the old fixed-target namespace.
 pub fn check_toolset_account(label: &str) -> Result<()> {
+    if label.trim().is_empty() {
+        return Err(Error::invalid_argument("a connection needs an ID"));
+    }
     if label.starts_with(crate::tool::ToolTarget::PREFIX) {
         return Err(Error::invalid_argument(
             "the account prefix `local:v1:` is reserved for local tools",

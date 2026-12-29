@@ -432,6 +432,7 @@ async fn recover() {
     let by = Author::user("owner");
     let options = TaskOptions::new().task_timeout(Duration::from_secs(60));
     let submit = |rt: &Runtime| {
+        let options = options.clone();
         let (thread, by, rt) = (thread.clone(), by.clone(), rt.clone());
         async move {
             rt.start_task_with(&thread, "worker", &by, "stable-1", "First", options)

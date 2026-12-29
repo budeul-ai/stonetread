@@ -123,6 +123,12 @@ async fn an_account_label_too_long_fails_at_assembly_and_refuses_later() {
 }
 
 #[tokio::test]
+async fn a_blank_connection_must_not_share_unbound_grants() {
+    invalid_toolset_account("").await;
+    invalid_toolset_account("  ").await;
+}
+
+#[tokio::test]
 async fn remote_tools_cannot_reuse_a_local_target_label() {
     invalid_toolset_account("local:v1:github:org-7/repo-42").await;
 }

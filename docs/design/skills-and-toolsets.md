@@ -84,7 +84,7 @@ Rust 서비스의 메서드를 묶는 [`#[toolset]`](../components/tools.mdx#loc
 
 | Rust 메서드 | 역할 |
 | --- | --- |
-| `name`, `account`, `account_owner` | 도구 이름에 붙일 접두사, 외부 계정 이름표, 승인할 소유자 제공 |
+| `name`, `account`, `account_owner`, `target` | 도구 이름에 붙일 접두사, 인증 연결 ID와 소유자, 고정 실행 대상 |
 | `list_tools` | `RunStart`를 받아 `ToolsetListing` 반환 |
 | `gate` | `ToolsetTool`, 검증한 인자와 `ToolContext`를 받아 호출 전 실행 조건 결정. 기본값은 승인 요청 |
 | `call` | 선택된 도구와 인자, `ToolContext`로 실행하고 `ToolsetOutput` 또는 `ToolsetCallError` 반환 |

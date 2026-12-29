@@ -249,8 +249,17 @@ pub(super) fn stored_message(row: &MySqlRow) -> Res<StoredMessage> {
 /// A tool call's columns (`c`, its thread `t`).
 pub(super) const CALL_COLUMNS: &str = "t.scope_key, c.tool_call_key, \
      (SELECT cr.run_key FROM st_runs cr WHERE cr.id = c.run_id) AS run_key, c.message_seq, \
-     c.ordinal, c.name, c.arguments, c.runs_on, c.account, c.status, c.retries, c.allowed_by, \
+     c.ordinal, c.name, c.arguments, c.runs_on, c.account, c.account_owner, c.tool_target, c.status, c.retries, c.allowed_by, \
      c.grant_id, c.result_seq, c.error, c.created_at, c.started_at, c.finished_at";
+
+fn tool_target(row: &MySqlRow) -> Res<Option<stonetread_core::ToolTarget>> {
+    Ok(row
+        .try_get::<Option<String>, _>("tool_target")?
+        .as_deref()
+        .filter(|key| !key.is_empty())
+        .map(stonetread_core::ToolTarget::try_from)
+        .transpose()?)
+}
 
 pub(super) fn tool_call(row: &MySqlRow) -> Res<ToolCallRecord> {
     let runs_on: String = row.try_get("runs_on")?;
@@ -265,6 +274,8 @@ pub(super) fn tool_call(row: &MySqlRow) -> Res<ToolCallRecord> {
         arguments: row.try_get("arguments")?,
         runs_on: RunsOn::parse(&runs_on).ok_or_else(|| bad("place a tool runs", &runs_on))?,
         account: row.try_get("account")?,
+        account_owner: author(row.try_get("account_owner")?),
+        target: tool_target(row)?,
         status: call_status(&row.try_get::<String, _>("status")?)?,
         retries: row.try_get("retries")?,
         allowed_by: match allowed_by {
@@ -332,7 +343,7 @@ pub(super) fn event(row: &MySqlRow) -> Res<StoredEvent> {
 }
 
 /// A grant's columns (`g`).
-pub(super) const GRANT_COLUMNS: &str = "g.id, g.agent_key, g.grant_key, g.account, g.requested_by, \
+pub(super) const GRANT_COLUMNS: &str = "g.id, g.agent_key, g.grant_key, g.account, g.account_owner, g.tool_target, g.requested_by, \
      g.any_requester, (SELECT gt.scope_key FROM st_execution_scopes gt WHERE gt.id = g.scope_id) AS scope_key, \
      g.granted_by, (SELECT gq.question_key FROM st_questions gq WHERE gq.id = g.question_id) AS question_key, \
      g.created_at, g.expires_at, g.revoked_at, g.revoked_by";
@@ -344,6 +355,8 @@ pub(super) fn grant(row: &MySqlRow) -> Res<Grant> {
         agent: row.try_get::<String, _>("agent_key")?.into(),
         key: row.try_get("grant_key")?,
         account: Some(account).filter(|account| !account.is_empty()),
+        account_owner: author(row.try_get("account_owner")?),
+        target: tool_target(row)?,
         requested_by: author(row.try_get("requested_by")?),
         any_requester: row.try_get("any_requester")?,
         thread: row

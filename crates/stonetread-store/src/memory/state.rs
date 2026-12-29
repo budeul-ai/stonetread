@@ -202,6 +202,8 @@ pub(super) struct GrantPut {
     pub(super) key: String,
     /// '' for a call without an account.
     pub(super) account: String,
+    pub(super) account_owner: Option<Author>,
+    pub(super) target: Option<stonetread_core::ToolTarget>,
     /// `None`: anyone who asks (`any_requester`).
     pub(super) requested_by: Option<Author>,
     pub(super) thread: Option<ExecutionScope>,
@@ -307,6 +309,8 @@ impl World {
                 && grant.agent == put.agent
                 && grant.key == put.key
                 && grant.account.as_deref().unwrap_or_default() == put.account
+                && grant.account_owner == put.account_owner
+                && grant.target == put.target
                 && grant.requested_by.as_ref().map(Author::id) == requester
                 && grant.thread == put.thread
         });
@@ -322,6 +326,8 @@ impl World {
             agent: put.agent,
             key: put.key,
             account: Some(put.account).filter(|account| !account.is_empty()),
+            account_owner: put.account_owner,
+            target: put.target,
             any_requester: put.requested_by.is_none(),
             requested_by: put.requested_by,
             thread: put.thread,
@@ -817,10 +823,16 @@ impl Tx<'_> {
     }
 
     /// The remembered approval exists, is not revoked and has not expired (S3).
-    pub(super) fn grant_is_live(&self, grant_id: GrantId) -> bool {
-        self.grants
-            .iter()
-            .any(|row| row.grant.id == grant_id && row.is_live(self.now))
+    pub(super) fn grant_is_live(&self, start: &stonetread_core::ToolCallStart) -> bool {
+        self.grants.iter().any(|row| {
+            let g = &row.grant;
+            Some(g.id) == start.grant_id
+                && row.is_live(self.now)
+                && g.account.as_deref().unwrap_or_default()
+                    == start.account.as_deref().unwrap_or_default()
+                && g.account_owner == start.account_owner
+                && g.target == start.target
+        })
     }
 
     /// Writes a remembered approval when the transaction commits (A5).

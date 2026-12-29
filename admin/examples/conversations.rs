@@ -51,7 +51,7 @@ fn builder() -> stonetread::Result<stonetread::RuntimeBuilder> {
     let schema = json!({
         "type":"object", "properties":{}, "required":[], "additionalProperties":false
     });
-    let catalog = Catalog::builder()
+    let catalog = AgentCatalog::builder()
         .model("local", "scripted", "offline")
         .tool(
             Tool::builder("service_status")

@@ -17,6 +17,8 @@ use stonetread::{
 };
 use tokio::time::timeout;
 
+#[path = "reconcile_retry/delegated.rs"]
+mod delegated;
 #[path = "reconcile_retry/observe_only.rs"]
 mod observe_only;
 
@@ -54,6 +56,10 @@ impl Fixture {
     }
 
     fn builder(&self) -> Result<RuntimeBuilder> {
+        self.builder_for(&self.owner)
+    }
+
+    fn builder_for(&self, requester: &Author) -> Result<RuntimeBuilder> {
         let calls = self.calls.clone();
         let tool = Tool::builder("check_in")
             .description("Check in a folio")
@@ -83,7 +89,11 @@ impl Fixture {
                     .model("scripted")
                     .collaboration(Collaboration::new())
                     .tool(tool)
-                    .toolset(Kiosk(self.calls.clone(), self.owner.clone()))
+                    .toolset(Kiosk {
+                        calls: self.calls.clone(),
+                        owner: self.owner.clone(),
+                        requester: requester.clone(),
+                    })
                     .toolset(observe_only::Register(
                         self.calls.clone(),
                         self.owner.clone(),
@@ -149,7 +159,11 @@ impl Fixture {
     }
 }
 
-struct Kiosk(Arc<AtomicUsize>, Author);
+struct Kiosk {
+    calls: Arc<AtomicUsize>,
+    owner: Author,
+    requester: Author,
+}
 impl Toolset for Kiosk {
     fn name(&self) -> &'static str {
         "kiosk"
@@ -158,7 +172,7 @@ impl Toolset for Kiosk {
         Some("room-a")
     }
     fn account_owner(&self) -> Option<&Author> {
-        Some(&self.1)
+        Some(&self.owner)
     }
     fn list_tools<'a>(
         &'a self,
@@ -179,9 +193,9 @@ impl Toolset for Kiosk {
     ) -> BoxFuture<'a, Result<ToolsetOutput, ToolsetCallError>> {
         Box::pin(async move {
             assert_eq!(call.tool, "receive");
-            assert_eq!(cx.requested_by(), Some(&self.1));
-            assert_eq!(cx.approved_by(), Some(&self.1));
-            self.0.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(cx.requested_by(), Some(&self.requester));
+            assert_eq!(cx.approved_by(), Some(&self.owner));
+            self.calls.fetch_add(1, Ordering::SeqCst);
             Err(ToolsetCallError::Unknown("kiosk offline".into()))
         })
     }

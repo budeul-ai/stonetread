@@ -387,7 +387,7 @@ const PICKED_RUNS: &str = "FROM picked JOIN st_runs r ON r.id = picked.id
     JOIN st_execution_scopes t ON t.id = r.scope_id";
 
 /// RD1, RD7: in `seq` order, with an assistant message's tool calls filled back in from their
-/// rows in ordinal order (`toolset` from the name, `account_owner` none).
+/// rows in ordinal order (`toolset` from the name, connection identity and destination from the call).
 pub(super) async fn messages(store: &MysqlStore, query: &MessageQuery) -> Res<Vec<StoredMessage>> {
     let query = query.clone();
     consistent_read(store, move |conn| {
@@ -495,6 +495,8 @@ async fn messages_on(
         if let Some(toolset) = toolset {
             made = made.toolset(toolset);
         }
+        made.account_owner = call.account_owner;
+        made.target = call.target;
         if let Some(account) = call.account {
             made = made.account(account);
         }

@@ -40,7 +40,7 @@ async fn retry_two_renders_then_update_and_join() -> anyhow::Result<()> {
         .store(store.clone())
         .model_provider(model.clone())
         .require_declared_permissions()
-        .catalog(Catalog::builder().tool(ui()?).build()?)
+        .catalog(AgentCatalog::builder().tool(ui()?).build()?)
         .agent_source(store.agents())
         .build()
         .await?;
