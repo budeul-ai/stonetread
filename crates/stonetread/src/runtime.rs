@@ -639,8 +639,10 @@ impl Runtime {
     ///
     /// The request ID belongs to this caller in the owning conversation. It
     /// is shared across root and child tasks with [`crate::TaskHandle::steer_once`].
-    /// Replaying the same ordered answers returns `Ok(())` without additional
-    /// work. Changing the questions, decision, reply or remember scope fails.
+    /// While the original questions and journals are retained, replaying the
+    /// same ordered answers returns `Ok(())` without additional work. A purged
+    /// source can leave a reserved key without a verifiable replay.
+    /// Changing the questions, decision, reply or remember scope fails.
     /// A fresh request to a closed question still fails. Authorization and
     /// all other checks are the same as for [`Self::answer`].
     ///

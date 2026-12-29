@@ -82,7 +82,7 @@ fn ordinal(view: &TaskSnapshot) -> Result<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use stonetread_core::Collaboration;
+    use stonetread_core::{Collaboration, TaskStatus};
 
     #[test]
     fn a_follow_up_keeps_received_reports_without_reading_a_sibling_or_future_turn() {
@@ -107,6 +107,7 @@ mod tests {
             job.view.instance_id = instance.into();
             job.view.agent = agent.into();
             job.view.parent_id = Some(parent.into());
+            job.view.status = TaskStatus::Completed;
             job.view.result = Some("private".into());
             job.read = read.into_iter().map(String::from).collect();
             team.jobs.insert(id.into(), job);
@@ -127,5 +128,15 @@ mod tests {
         }
         check("root.3", &["finance", "lead"]);
         check("root.10", &["archive", "editor", "index", "lead"]);
+        let prior = team.context_agents("root.4").expect("before storage limit");
+        team.storage_failure("root");
+        let restored: Team =
+            serde_json::from_value(serde_json::to_value(team).expect("save")).expect("restore");
+        assert_eq!(
+            restored
+                .context_agents("root.4")
+                .expect("after storage limit"),
+            prior
+        );
     }
 }
