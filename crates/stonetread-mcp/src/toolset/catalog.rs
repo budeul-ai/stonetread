@@ -5,7 +5,7 @@ use std::fmt;
 
 use stonetread_core::{AgentKey, Author, ToolsetCallError, ToolsetTool};
 
-use super::{Channel, MAX_LISTED_TOOLS, McpToolset, session::Session};
+use super::{Channel, McpToolset, session::Session};
 use crate::connect;
 use crate::credentials::{CredentialPurpose, CredentialRequest};
 use crate::outcome::Failure;
@@ -111,10 +111,11 @@ impl McpToolset {
     }
 
     async fn catalog_on(&self, conn: Channel<'_>) -> Result<McpToolCatalog, ToolsetCallError> {
-        let pages = self
-            .read_selected_pages(conn, None, MAX_LISTED_TOOLS)
+        let mut pages = self
+            .read_all_pages(conn, None)
             .await
             .map_err(|error| discovery_error(&error))?;
+        pages.tools.retain(|tool| self.selected(&tool.name));
         let mut names = HashSet::new();
         if pages
             .tools

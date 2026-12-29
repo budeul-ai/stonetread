@@ -75,6 +75,25 @@ impl ToolsetTool {
         self
     }
 
+    /// The declaration seen by a run's model and gate. Normalize before
+    /// comparing a fresh listing, without changing direct discovery.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn for_run(mut self) -> Self {
+        use crate::limits::MAX_TOOLSET_DESCRIPTION_BYTES;
+        if self.description.len() > MAX_TOOLSET_DESCRIPTION_BYTES {
+            let marker = format!(
+                " [Cut: the description was {} bytes.]",
+                self.description.len()
+            );
+            let end = self
+                .description
+                .floor_char_boundary(MAX_TOOLSET_DESCRIPTION_BYTES - marker.len());
+            self.description = format!("{}{marker}", &self.description[..end]);
+        }
+        self
+    }
+
     /// What the server says about the tool.
     #[must_use]
     pub fn annotations(mut self, annotations: ToolAnnotations) -> Self {

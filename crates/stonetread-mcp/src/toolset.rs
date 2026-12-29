@@ -822,11 +822,8 @@ impl McpToolset {
             }
             // A sibling sharing this connection could refresh the listing
             // during the slot or permission check.
-            if conn.needs_listing() {
-                let latest = conn.listing();
-                if latest.covers(&self.chosen, &call.tool) {
-                    self.check_member(&latest.tools, &call.tool, cx)?;
-                }
+            if let Some(latest) = conn.listing() {
+                self.check_member(&latest.tools, &call.tool, cx)?;
             }
         }
         Ok(slot)
@@ -958,7 +955,7 @@ fn rejected_reply(
 
 /// A list read in pages, with the server's cache hints.
 struct Pages {
-    /// Selected tools in server order. A run without a selection keeps the first 64.
+    /// Complete bounded response. Apply the model selection after checking all pages.
     tools: Vec<Tool>,
     /// How many tools the server listed.
     server_tools: usize,
@@ -984,14 +981,27 @@ impl McpToolset {
         look_for: Option<&str>,
     ) -> std::result::Result<(ListEntry, bool), Failure> {
         let pages = self.read_pages(key, conn, look_for).await?;
-        let entry = ListEntry::new(
+        let mut entry = ListEntry::new(
             pages.tools,
             pages.server_tools,
             conn.revision.version().to_string(),
             pages.server_limit,
         );
-        if conn.needs_listing() {
-            conn.replace_listing(&self.chosen, Arc::clone(&entry.tools), pages.valid_until);
+        // Remember what this connection actually saw, independently of the
+        // model's selection and of whether the transport needs a preflight.
+        // A later listing can remove a member or duplicate it past the cutoff.
+        conn.replace_listing(&self.chosen, Arc::clone(&entry.tools), pages.valid_until);
+        let limit = self.chosen.as_ref().map_or(MAX_TOOLS, |_| MAX_LISTED_TOOLS);
+        if entry.tools.len() > limit || entry.tools.iter().any(|tool| !self.selected(&tool.name)) {
+            entry.tools = Arc::new(
+                entry
+                    .tools
+                    .iter()
+                    .filter(|tool| self.selected(&tool.name))
+                    .take(limit)
+                    .cloned()
+                    .collect(),
+            );
         }
         registry().keep_list(key, &self.chosen, &entry, pages.public);
         Ok((entry, pages.saw))
@@ -1004,7 +1014,7 @@ impl McpToolset {
         look_for: Option<&str>,
     ) -> std::result::Result<Pages, Failure> {
         let began = Instant::now();
-        self.read_selected_pages(Channel::Stateless(conn), look_for, MAX_TOOLS)
+        self.read_all_pages(Channel::Stateless(conn), look_for)
             .await
             .inspect_err(|failure| {
                 if matches!(failure, Failure::RejectedResponse(_)) {
@@ -1015,12 +1025,10 @@ impl McpToolset {
     }
 
     // Catalog inspection and runs enforce the same bounds on the entire listing.
-    // Only the default selection differs when no explicit .tools() was supplied.
-    async fn read_selected_pages(
+    async fn read_all_pages(
         &self,
         conn: Channel<'_>,
         look_for: Option<&str>,
-        default_limit: usize,
     ) -> std::result::Result<Pages, Failure> {
         let mut pages = Pages {
             tools: Vec::new(),
@@ -1075,7 +1083,7 @@ impl McpToolset {
                 }
                 pages.public &= cache_scope == CacheScope::Public;
             }
-            // Bounded in all, and only what can be offered is kept.
+            // Validate the complete list before narrowing it for a model.
             for tool in page.tools {
                 pages.server_tools += 1;
                 pages.bytes += json_size(&tool);
@@ -1091,11 +1099,7 @@ impl McpToolset {
                     )));
                 }
                 pages.saw |= look_for.is_some_and(|name| tool.name == name);
-                if (self.chosen.is_some() || pages.tools.len() < default_limit)
-                    && self.selected(&tool.name)
-                {
-                    pages.tools.push(tool);
-                }
+                pages.tools.push(tool);
             }
             if let Some(next) = page.next_cursor {
                 cursor = Some(next);
@@ -1338,8 +1342,9 @@ impl McpToolset {
         if !conn.needs_listing() {
             return Ok(());
         }
-        let listing = conn.listing();
-        if listing.reusable(&self.chosen, tool) {
+        if let Some(listing) = conn.listing()
+            && listing.reusable(&self.chosen, tool)
+        {
             return self.check_member(&listing.tools, tool, cx);
         }
         let pages = until_stopped(cx, self.read_pages(key, conn, None))

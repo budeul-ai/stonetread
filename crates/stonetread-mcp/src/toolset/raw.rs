@@ -14,8 +14,8 @@ use stonetread_core::{
 };
 
 use super::{
-    Answer, Channel, MAX_TOOLS, McpToolset, before_dispatch, call_credential, call_request,
-    session::Session, until_stopped,
+    Answer, Channel, McpToolset, before_dispatch, call_credential, call_request, session::Session,
+    until_stopped,
 };
 use crate::outcome::Failure;
 
@@ -221,13 +221,18 @@ impl McpToolset {
         before_call: impl Future<Output = bool>,
     ) -> Result<Value, ToolsetCallError> {
         let pages = source
-            .prepare(self.read_selected_pages(conn, None, MAX_TOOLS))
+            .prepare(self.read_all_pages(conn, None))
             .await
             .map_err(before_dispatch)
             .map_err(|error| redacted(&error))?;
         let tool = self
             .member(&pages.tools, &call.tool)
             .ok_or_else(not_selected)?;
+        let tool = if matches!(source, Dispatch::Run(cx) if cx.preparation().member.is_some()) {
+            tool.for_run()
+        } else {
+            tool
+        };
         let schema = tool.input_schema();
         if schema["type"] != "object"
             || json_depth(schema) > MAX_TOOLSET_SCHEMA_DEPTH

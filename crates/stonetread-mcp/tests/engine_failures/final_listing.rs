@@ -59,6 +59,10 @@ async fn approve(
         agent_with(builder.build().unwrap())
     })
     .await;
+    check_approval(server, &pods, allowed, expire).await;
+}
+
+async fn check_approval(server: &RawServer, pods: &Pods, allowed: bool, expire: bool) {
     let room = ExecutionScope::from("reading");
     let q = interrupts(&pods.run_to_end(&room, "reader").await).remove(0);
     assert_eq!(server.count("tools/call"), 0);
@@ -74,11 +78,7 @@ async fn approve(
         .await
         .unwrap();
     assert_eq!(end.outcome, Outcome::Succeeded);
-    assert_eq!(
-        server.count("tools/call"),
-        usize::from(allowed),
-        "{revision:?}, custom: {custom}"
-    );
+    assert_eq!(server.count("tools/call"), usize::from(allowed));
     let row = pods.call_of(&room, "ext__echo").await;
     assert_eq!(row.retries, 0);
     if allowed {
@@ -203,77 +203,137 @@ async fn a_grant_or_open_declarative_policy_cannot_skip_the_last_check() {
 }
 
 #[tokio::test]
-async fn a_shared_connection_may_refresh_while_the_application_checks_access() {
-    use stonetread_mcp::McpCheckPhase::{BeforeResult, BeforeSend};
-    for (changed, ttl, overlap) in [
-        (false, 0, false),
-        (true, 0, false),
-        (false, 60_000, false),
-        (true, 60_000, false),
-        (true, 60_000, true),
-    ] {
-        let server = listing_server(move |n| {
-            let mut tool = echo();
-            if changed && n == 4 {
-                tool["description"] = json!("A different operation");
-            }
-            (if n == 4 { ttl } else { 0 }, json!([tool]))
-        })
-        .await;
-        let url = server.url.clone();
-        let mut other = bound(&url, Auto).gate(open);
-        if overlap {
-            other = other.tools(["echo", "status"]);
-        }
-        let sibling = Arc::new(other.build().unwrap());
-        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let checks = Arc::clone(&calls);
-        let pods = Pods::start(1, &script(), move || {
-            let sibling = Arc::clone(&sibling);
-            let checks = Arc::clone(&checks);
-            agent_with(
-                bound(&url, Auto)
-                    .gate(|_, _, _| PermissionDecision::approval("Read?"))
-                    .recheck(move |phase, _, _| {
-                        checks.lock().unwrap().push(phase);
-                        let sibling = Arc::clone(&sibling);
-                        async move {
-                            if phase == BeforeSend {
-                                sibling
-                                    .list_tools(&support::run_start("reader"))
-                                    .await
-                                    .unwrap();
-                            }
-                            true
-                        }
+async fn long_utf8_descriptions_compare_as_the_engine_displayed_them() {
+    use stonetread_core::limits::MAX_TOOLSET_DESCRIPTION_BYTES;
+    for private in [false, true] {
+        for changed in [false, true] {
+            let server = listing_server(move |n| {
+                let mut tool = echo();
+                let first = if changed && n == 3 { "B" } else { "A" };
+                tool["description"] = json!(format!("{first}{}", "本".repeat(6_000)));
+                (0, json!([tool]))
+            })
+            .await;
+            let url = server.url.clone();
+            let pods = Pods::start(1, &script(), move || {
+                let set = if private {
+                    toolset(&url)
+                        .for_account_without_bearer("desk", Author::user("reader"))
+                        .tools(["echo"])
+                } else {
+                    bound(&url, Auto)
+                };
+                agent_with(
+                    set.gate(|tool, _, _| {
+                        assert!(tool.description().len() <= MAX_TOOLSET_DESCRIPTION_BYTES);
+                        assert!(
+                            tool.description()
+                                .ends_with(" [Cut: the description was 18001 bytes.]")
+                        );
+                        PermissionDecision::approval("Read?")
                     })
                     .build()
                     .unwrap(),
-            )
+                )
+            })
+            .await;
+            check_approval(&server, &pods, !changed, false).await;
+            assert_eq!(server.count("tools/list"), 3);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_duplicate_beyond_the_default_cutoff_cannot_redefine_an_offered_member() {
+    for duplicate in [false, true] {
+        let server =
+            listing_server(move |n| {
+                let mut tools = vec![echo()];
+                tools.extend((1..64).map(
+                    |id| json!({"name":format!("entry_{id}"),"inputSchema":{"type":"object"}}),
+                ));
+                tools.push(if duplicate && n == 3 {
+                    echo()
+                } else {
+                    json!({"name":"outside","inputSchema":{"type":"object"}})
+                });
+                (0, Value::Array(tools))
+            })
+            .await;
+        let url = server.url.clone();
+        let pods = Pods::start(1, &script(), move || {
+            agent_with(toolset(&url).retry_calls(false).build().unwrap())
         })
         .await;
-        let room = ExecutionScope::from("reading");
-        let q = interrupts(&pods.run_to_end(&room, "reader").await).remove(0);
-        let end = pods
-            .a()
-            .answer(&room, vec![Answer::approve(q.id)], &Author::user("reader"))
-            .await
-            .unwrap()
-            .wait()
-            .await
-            .unwrap();
-        assert_eq!(end.outcome, Outcome::Succeeded);
-        assert_eq!(server.count("server/discover"), 1);
-        assert_eq!(server.count("tools/list"), 4);
-        assert_eq!(server.count("tools/call"), usize::from(!changed));
-        assert_eq!(
-            *calls.lock().unwrap(),
-            if changed {
-                vec![BeforeSend]
-            } else {
-                vec![BeforeSend, BeforeResult]
-            }
-        );
-        pods.assert_script_used();
+        check_approval(&server, &pods, !duplicate, false).await;
+        assert_eq!(support::engine::offered(&pods.request(0), "ext").len(), 64);
+        assert_eq!(server.count("tools/list"), 3);
+    }
+}
+
+#[tokio::test]
+async fn a_shared_connection_may_refresh_while_the_application_checks_access() {
+    use stonetread_mcp::McpCheckPhase::{BeforeResult, BeforeSend};
+    let mut changed = echo();
+    changed["description"] = json!("A different operation");
+    let other = json!({"name":"status","inputSchema":{"type":"object"}});
+    for (revision, reads) in [(Auto, 4), (V2026_07_28, 3)] {
+        for (ttl, tools, allowed) in [
+            (0, json!([echo()]), true),
+            (0, json!([changed]), false),
+            (60_000, json!([echo(), other]), true),
+            (60_000, json!([changed]), false),
+            (60_000, json!([other]), false),
+            (60_000, json!([]), false),
+        ] {
+            let server = listing_server(move |n| {
+                if n == reads {
+                    (ttl, tools.clone())
+                } else {
+                    (0, json!([echo()]))
+                }
+            })
+            .await;
+            let url = server.url.clone();
+            let set = move || bound(&url, revision).retry_calls(revision == V2026_07_28);
+            let sibling = Arc::new(set().gate(open).tools(["echo", "status"]).build().unwrap());
+            let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let checks = Arc::clone(&calls);
+            let pods = Pods::start(1, &script(), move || {
+                let sibling = Arc::clone(&sibling);
+                let checks = Arc::clone(&checks);
+                agent_with(
+                    set()
+                        .gate(|_, _, _| PermissionDecision::approval("Read?"))
+                        .recheck(move |phase, _, _| {
+                            checks.lock().unwrap().push(phase);
+                            let sibling = Arc::clone(&sibling);
+                            async move {
+                                if phase == BeforeSend {
+                                    sibling
+                                        .list_tools(&support::run_start("reader"))
+                                        .await
+                                        .unwrap();
+                                }
+                                true
+                            }
+                        })
+                        .build()
+                        .unwrap(),
+                )
+            })
+            .await;
+            check_approval(&server, &pods, allowed, false).await;
+            assert_eq!(server.count("server/discover"), 1);
+            assert_eq!(server.count("tools/list"), reads);
+            assert_eq!(
+                *calls.lock().unwrap(),
+                if allowed {
+                    vec![BeforeSend, BeforeResult]
+                } else {
+                    vec![BeforeSend]
+                }
+            );
+        }
     }
 }

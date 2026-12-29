@@ -167,13 +167,13 @@ pub(crate) struct Conn {
     retry_calls: bool,
     pub(crate) service: RunningService<RoleClient, ClientConfig>,
     pub(crate) issues: EventIssues,
-    listed: Mutex<ListedTools>,
+    listed: Mutex<Option<ListedTools>>,
     pub(crate) posts: tokio::sync::Semaphore,
 }
 
 // Toolsets with different selections may share an rmcp connection. Only a positive
 // match from the latest complete listing for this selection can skip a preflight read.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(crate) struct ListedTools {
     chosen: Chosen,
     pub(crate) tools: Arc<Vec<Tool>>,
@@ -188,12 +188,6 @@ impl ListedTools {
                 .is_some_and(|deadline| Instant::now() < deadline)
             && self.tools.iter().any(|tool| tool.name == name)
     }
-
-    // A different selection cannot authorize a call, but an overlapping
-    // member can change the connection's parameter headers.
-    pub(crate) fn covers(&self, chosen: &Chosen, name: &str) -> bool {
-        &self.chosen == chosen || self.tools.iter().any(|tool| tool.name == name)
-    }
 }
 
 impl Conn {
@@ -203,7 +197,7 @@ impl Conn {
 
     // An expired listing can veto an in-flight dispatch if another client
     // changed its definition. It can never skip a preflight read.
-    pub(crate) fn listing(&self) -> ListedTools {
+    pub(crate) fn listing(&self) -> Option<ListedTools> {
         self.listed
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -221,7 +215,7 @@ impl Conn {
             tools,
             valid_until,
         };
-        *self.listed.lock().unwrap_or_else(PoisonError::into_inner) = listing;
+        *self.listed.lock().unwrap_or_else(PoisonError::into_inner) = Some(listing);
     }
 }
 

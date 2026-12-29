@@ -169,9 +169,15 @@ impl McpToolset {
     }
 
     pub(super) fn member(&self, tools: &[rmcp::model::Tool], name: &str) -> Option<ToolsetTool> {
-        let mut matches = tools.iter().filter(|tool| tool.name == name);
-        let tool = matches.next()?;
-        matches.next().is_none().then(|| self.toolset_tool(tool))
+        let mut matches = tools
+            .iter()
+            .enumerate()
+            .filter(|(_, tool)| tool.name == name);
+        let (index, tool) = matches.next()?;
+        if (self.chosen.is_none() && index >= super::MAX_TOOLS) || matches.next().is_some() {
+            return None;
+        }
+        Some(self.toolset_tool(tool))
     }
 
     pub(super) fn check_member(
@@ -185,11 +191,13 @@ impl McpToolset {
         let preparation = cx.preparation();
         // Direct checked calls have only the adapter's gate. Engine calls
         // carry the selected member even when no adapter gate was needed.
-        let expected = preparation
-            .member
-            .as_deref()
-            .or_else(|| preparation.get::<Checked>().map(|checked| &checked.tool));
-        if expected.is_some_and(|tool| tool != &current) {
+        if let Some(expected) = preparation.member.as_deref() {
+            if *expected != current.for_run() {
+                return Err(changed());
+            }
+        } else if let Some(checked) = preparation.get::<Checked>()
+            && checked.tool != current
+        {
             return Err(changed());
         }
         Ok(())
