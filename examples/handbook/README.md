@@ -34,6 +34,7 @@ uv run --locked --project examples/handbook python examples/handbook/python/quic
 | `store-mysql`, `operations-takeover` | [Store](../../docs/components/store.mdx)의 전용 MySQL과 `STONETREAD_HANDBOOK_MYSQL_URL`. `operations-worker`는 변수가 없으면 메모리에서 실행한다. |
 | `gemini-approval` | `GEMINI_API_KEY`를 설정하면 실제 Gemini가 임의의 슬롯을 조회한다. 승인 대기 중 Runtime을 다시 열고, 승인 후 로컬 장부에 한 번만 기록했는지와 영수증을 검증한다. 기본값은 `gemini-3.5-flash-lite`이며 `STONETREAD_GEMINI_MODEL`로 함수 호출과 JSON 응답을 함께 지원하는 다른 Gemini 모델 ID를 지정할 수 있다. API 비용이 발생할 수 있다. [Rust](src/bin/gemini-approval.rs) · [Python](python/gemini-approval.py) |
 | `model-provider` | [ModelProvider](../../docs/components/model-provider.mdx)의 로컬 HTTP 모델 서버 또는 호환 엔드포인트. |
+| `model-access` | [대출 조회](src/bin/model-access.rs) 도중 권한이 회수되면 도구 결과를 다음 모델 요청에 보내지 않는다. |
 | `community-hall` | [공용 시설 예약](src/bin/community-hall.rs)에서 같은 함수로 MCP 서버 두 개를 등록하고 자식의 승인·거절·철회와 응답 유실 뒤 원본 확인을 검증한다. `cargo run --locked --offline --manifest-path examples/handbook/Cargo.toml --bin community-hall`로 실행한다. |
 | `carrier-mcp` | [McpToolset](../../docs/components/mcp.mdx)의 Deskhand MCP 서버. |
 | `seed-kiosk` | [씨앗 도서관](src/bin/seed-kiosk.rs)이 모델·Agent 없이 `call_once_for`로 예약을 전송한다. 소유자 불일치, 인자 변경, 응답 유실 뒤 중복 접수를 확인한다. |

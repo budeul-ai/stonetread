@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use futures::{FutureExt, StreamExt};
 use serde_json::json;
+use stonetread_core::model::ModelToolContext;
 use stonetread_core::{
     ChatMessage, CompactionInput, CustomCompaction, FinishReason, FrameworkMessage,
     ModelCallFinish, ModelCallPurpose, ModelCallStart, ModelEvent, ModelRequest, NewCompaction,
@@ -352,7 +353,8 @@ async fn summarize(
             started = async {
                 dispatched = true;
                 crate::gen_ai::dispatched(model);
-                model.provider.stream(request.clone()).await
+                let context = ModelToolContext::for_compaction(live.model_start());
+                model.provider.stream_with_tools(request.clone(), context).await
             } => started,
         };
         let mut events = match started {

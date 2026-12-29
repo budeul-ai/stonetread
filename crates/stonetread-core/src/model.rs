@@ -720,7 +720,15 @@ pub struct ModelToolContext {
     /// internal tool call ID in each turn. Never send these keys to a model as metadata.
     pub history: std::collections::BTreeMap<String, serde_json::Value>,
     output: Arc<std::sync::OnceLock<serde_json::Value>>,
-    team: Option<Arc<crate::TeamLink>>,
+    origin: Option<ModelOrigin>,
+}
+
+// Process-local routing information. Do not derive Debug or Serialize.
+#[derive(Clone)]
+enum ModelOrigin {
+    Step(Arc<crate::RunStart>),
+    Compaction(Arc<crate::RunStart>),
+    Team(Arc<crate::TeamLink>),
 }
 
 impl ModelToolContext {
@@ -730,21 +738,65 @@ impl ModelToolContext {
         Self::default()
     }
 
+    /// The engine's start for this attempt, including built-in compaction.
+    ///
+    /// Check current access before forwarding a request, including those that
+    /// contain tool results. The start identifies the run. The host decides
+    /// whether the requester still has access. Keep this information local.
+    /// Direct provider calls using [`Self::new`] have no start.
+    #[must_use]
+    pub fn run_start(&self) -> Option<&crate::RunStart> {
+        match self.origin.as_ref()? {
+            ModelOrigin::Step(start) | ModelOrigin::Compaction(start) => Some(start),
+            ModelOrigin::Team(_) => None,
+        }
+    }
+
+    /// A summary request from built-in context compaction. Check the owning
+    /// run but do not attach the agent's ordinary input or tool history.
+    #[must_use]
+    pub fn is_compaction(&self) -> bool {
+        matches!(self.origin, Some(ModelOrigin::Compaction(_)))
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn for_step(start: Arc<crate::RunStart>) -> Self {
+        Self {
+            origin: Some(ModelOrigin::Step(start)),
+            ..Self::default()
+        }
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn for_compaction(start: Arc<crate::RunStart>) -> Self {
+        Self {
+            origin: Some(ModelOrigin::Compaction(start)),
+            ..Self::default()
+        }
+    }
+
     /// The scheduler's task address for this model step, if any.
     ///
     /// The host can select task-local resources without putting identifiers
-    /// in the prompt. Ordinary runs and compaction have no task address.
+    /// in the prompt. This is `None` for ordinary runs and compaction.
+    /// Use [`Self::run_start`] to check the owner of a compaction request.
     /// Never serialize the link into a provider request or use it as proof
     /// of access. Check the requester and current permissions separately.
     #[must_use]
     pub fn team(&self) -> Option<&crate::TeamLink> {
-        self.team.as_deref()
+        match self.origin.as_ref()? {
+            ModelOrigin::Step(start) => start.team(),
+            ModelOrigin::Compaction(_) => None,
+            ModelOrigin::Team(link) => Some(link),
+        }
     }
 
     #[doc(hidden)]
     #[must_use]
     pub fn with_team(mut self, team: Option<crate::TeamLink>) -> Self {
-        self.team = team.map(Arc::new);
+        self.origin = team.map(|link| ModelOrigin::Team(Arc::new(link)));
         self
     }
 
@@ -787,8 +839,10 @@ pub trait ModelProvider: Send + Sync {
         false
     }
 
-    /// Stream a request with group and replay information. Existing providers receive
-    /// ordinary flat functions by default. Wrappers should forward the context unchanged.
+    /// Stream a request with the run start, group and replay information.
+    /// The engine uses this for agent steps and built-in compaction. Providers
+    /// implementing only [`Self::stream`] still receive flat functions by default.
+    /// Wrappers should forward the context unchanged.
     fn stream_with_tools(
         &self,
         request: ModelRequest,
@@ -1024,8 +1078,32 @@ mod tests {
             task: "second".into(),
             instance: "first".into(),
         };
-        let context = ModelToolContext::new().with_team(Some(link.clone()));
+        let plain = ModelToolContext::new();
+        assert!(plain.run_start().is_none() && !plain.is_compaction());
+        let manual = plain.with_team(Some(link.clone()));
+        assert_eq!(manual.team(), Some(&link));
+        assert!(manual.run_start().is_none());
+
+        let start = Arc::new(
+            crate::RunStart::new(
+                "room".into(),
+                "run".into(),
+                "guide".into(),
+                Some(crate::Author::user("reader")),
+                2,
+            )
+            .with_team(Some(link.clone())),
+        );
+        let summary = ModelToolContext::for_compaction(start.clone());
+        assert!(summary.is_compaction() && summary.team().is_none());
+        assert_eq!(summary.run_start().unwrap().team(), Some(&link));
+        let context = ModelToolContext::for_step(start);
         let wrapper = context.clone();
+        assert!(!wrapper.is_compaction());
+        assert!(std::ptr::eq(
+            wrapper.run_start().unwrap(),
+            summary.run_start().unwrap()
+        ));
         assert_eq!(wrapper.team(), Some(&link));
         assert!(ModelToolContext::default().team().is_none());
         assert!(wrapper.history.is_empty());

@@ -3,6 +3,7 @@
 //! context sources, list remote tools or write the snapshot.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use stonetread_core::{
     Agent, AgentSnapshot, Error, ErrorCode, ResolvedModel, RunPreparation, RunStart, ToolSpec,
@@ -70,8 +71,8 @@ pub(super) async fn load(
         .resolve(model_name)
         .map_err(|error| Exit::Failed(Error::new(ErrorCode::ModelFailed, error.to_string())))?;
     let mut prepared = match kept {
-        Some(snapshot) => restore(parts, owned, agent, model, snapshot, child).await?,
-        None => prepare_new(parts, owned, agent, model, &start, child).await?,
+        Some(snapshot) => restore(parts, owned, agent, model, snapshot, start, child).await?,
+        None => prepare_new(parts, owned, agent, model, start, child).await?,
     };
     let approval = Box::pin(prepared.bind_team_tools(owned, child)).await?;
     Ok((prepared, approval))
@@ -83,6 +84,7 @@ async fn restore(
     agent: Agent,
     model: ResolvedModel,
     mut snapshot: AgentSnapshot,
+    start: RunStart,
     child: bool,
 ) -> Result<PreparedAgent, Exit> {
     // A new delegation may not use a removed target or a revoked conversation grant.
@@ -116,7 +118,7 @@ async fn restore(
     Ok(PreparedAgent {
         agent,
         snapshot,
-        driver: crate::run_loop::Driver::Model(model),
+        driver: crate::run_loop::Driver::Model(model, Arc::new(start)),
         table,
         boundary: owned.record.input_through_seq,
     })
@@ -127,7 +129,7 @@ async fn prepare_new(
     owned: &OwnedRun,
     agent: Agent,
     model: ResolvedModel,
-    start: &RunStart,
+    start: RunStart,
     child: bool,
 ) -> Result<PreparedAgent, Exit> {
     // A fixed agent's spec was checked when the engine was built; a resolver's agent is
@@ -142,13 +144,13 @@ async fn prepare_new(
     })?;
     let record = &owned.record;
     let (extra, hidden) =
-        hooked(&owned.signals, call_sources(&owned.store, &agent, start)).await??;
+        hooked(&owned.signals, call_sources(&owned.store, &agent, &start)).await??;
     let (skills, preloaded, picked) = hooked(
         &owned.signals,
         skill_parts(&agent, &record.request.skills, parts.gate.is_some()),
     )
     .await??;
-    let toolsets = hooked(&owned.signals, listings(&agent, start)).await??;
+    let toolsets = hooked(&owned.signals, listings(&agent, &start)).await??;
     for message in &hidden {
         if let Err(error) =
             stonetread_core::limits::check_payload_text("a hidden message", &message.content)
@@ -225,7 +227,7 @@ async fn prepare_new(
     Ok(PreparedAgent {
         agent,
         snapshot,
-        driver: crate::run_loop::Driver::Model(model),
+        driver: crate::run_loop::Driver::Model(model, Arc::new(start)),
         table,
         boundary: prepared.input_through_seq,
     })

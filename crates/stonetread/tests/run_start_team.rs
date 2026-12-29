@@ -8,9 +8,11 @@ use serde_json::json;
 use stonetread::model::{ModelError, ModelRequest, ModelStream, ModelToolContext};
 use stonetread::prelude::*;
 use stonetread::testing::{Pause, Reply, ScriptedProvider};
-use stonetread::{ClockOffset, ModelProvider, TeamLink};
+use stonetread::{ClockOffset, ModelProvider, ModelSpec};
 use stonetread::{Store, Toolset, ToolsetCall, ToolsetCallError, ToolsetListing, ToolsetOutput};
 use stonetread_store::testing::TestDatabase;
+
+mod support;
 
 #[derive(Clone, Default)]
 struct Inventory(Arc<Mutex<Vec<RunStart>>>);
@@ -40,7 +42,7 @@ impl Toolset for Inventory {
 #[derive(Clone)]
 struct Recorder {
     script: ScriptedProvider,
-    links: Arc<Mutex<Vec<Option<TeamLink>>>>,
+    starts: Arc<Mutex<Vec<RunStart>>>,
 }
 
 impl ModelProvider for Recorder {
@@ -48,8 +50,12 @@ impl ModelProvider for Recorder {
         self.script.name()
     }
 
-    fn stream(&self, request: ModelRequest) -> BoxFuture<'_, Result<ModelStream, ModelError>> {
-        self.script.stream(request)
+    fn model_spec(&self, model: &str) -> Option<ModelSpec> {
+        self.script.model_spec(model)
+    }
+
+    fn stream(&self, _: ModelRequest) -> BoxFuture<'_, Result<ModelStream, ModelError>> {
+        Box::pin(async { Err(ModelError::Other("missing host context".into())) })
     }
 
     fn stream_with_tools(
@@ -57,7 +63,15 @@ impl ModelProvider for Recorder {
         request: ModelRequest,
         context: ModelToolContext,
     ) -> BoxFuture<'_, Result<ModelStream, ModelError>> {
-        self.links.lock().unwrap().push(context.team().cloned());
+        let start = context.run_start().unwrap();
+        if context.is_compaction() {
+            assert!(context.team().is_none());
+            assert!(context.members.is_empty() && context.history.is_empty());
+        } else {
+            assert_eq!(context.team(), start.team());
+        }
+        assert_eq!(context.is_compaction(), request.model == "brief");
+        self.starts.lock().unwrap().push(start.clone());
         self.script.stream_with_tools(request, context)
     }
 }
@@ -85,7 +99,7 @@ fn inventory_script(pause: Pause) -> ScriptedProvider {
 
 async fn team_links(store: impl Store + 'static) {
     let calls = Inventory::default();
-    let links = Arc::default();
+    let observations = Arc::default();
     let pause = Pause::new();
     let model = inventory_script(pause.clone());
     let rt = Runtime::builder()
@@ -93,7 +107,7 @@ async fn team_links(store: impl Store + 'static) {
         .flush_interval(Duration::from_millis(2))
         .model_provider(Recorder {
             script: model.clone(),
-            links: Arc::clone(&links),
+            starts: Arc::clone(&observations),
         })
         .agent(
             Agent::builder("desk")
@@ -153,15 +167,23 @@ async fn team_links(store: impl Store + 'static) {
         assert!(start.conversation_id().is_none());
         assert!(start.subagent_parent().is_none());
     }
-    let observed = links.lock().unwrap().clone();
+    let observed = observations.lock().unwrap().clone();
     assert_eq!(observed.len(), 6);
-    assert_eq!(&observed[..2], &[None, None]);
+    for step in &observed {
+        let listing = starts
+            .iter()
+            .find(|s| s.run_id() == step.run_id() && s.scope() == step.scope())
+            .unwrap();
+        assert_eq!(step.agent(), listing.agent());
+        assert_eq!(step.requested_by(), listing.requested_by());
+        assert_eq!(step.team(), listing.team());
+    }
     // A model may call the provider more than once in the same run.
     for (start, expected) in [(&starts[2], 3), (&starts[3], 1)] {
         assert_eq!(
             observed
                 .iter()
-                .filter(|item| item.as_ref() == start.team())
+                .filter(|item| item.team() == start.team())
                 .count(),
             expected
         );
@@ -197,7 +219,7 @@ async fn taking_over_the_same_task_preserves_the_provider_link() {
         script: ScriptedProvider::new()
             .then(Reply::text("discarded").pause_after(0, paused.clone()))
             .then_text("recovered"),
-        links: Arc::default(),
+        starts: Arc::default(),
     };
     let clock = ClockOffset::new();
     let store = Arc::new(MemoryStore::with_clock(clock.clone()));
@@ -240,14 +262,152 @@ async fn taking_over_the_same_task_preserves_the_provider_link() {
         .unwrap()
         .unwrap();
     assert_eq!(result.result.as_deref(), Some("recovered"));
-    let links = model.links.lock().unwrap().clone();
-    assert_eq!(links.len(), 2);
-    assert_eq!(links[0], links[1]);
-    let actual = links[1].as_ref().unwrap();
+    let starts = model.starts.lock().unwrap().clone();
+    assert_eq!(starts.len(), 2);
+    assert_eq!(starts[0].team(), starts[1].team());
+    assert_eq!(starts[0].run_id(), starts[1].run_id());
+    assert_eq!((starts[0].attempt(), starts[1].attempt()), (1, 2));
+    assert!(starts[0].restored_model().is_none());
+    assert_eq!(starts[1].restored_model(), Some("scripted:desk"));
+    let actual = starts[1].team().unwrap();
     assert_eq!(actual.task, id);
     assert_eq!(actual.root, id);
     assert_eq!(actual.instance, result.instance_id);
     assert_eq!(actual.thread, room);
     next.shutdown().await;
+    model.script.assert_done();
+}
+
+#[tokio::test]
+async fn parallel_runs_and_approval_continuations_keep_their_own_start() {
+    let blocked = Pause::new();
+    let model = Recorder {
+        script: ScriptedProvider::new()
+            .then(Reply::text("public").pause_after(0, blocked.clone()))
+            .then_call("publish", json!({}))
+            .then_text("private"),
+        starts: Arc::default(),
+    };
+    let rt = Runtime::builder()
+        .store(MemoryStore::new())
+        .model_provider(model.clone())
+        .agent(
+            Agent::builder("desk")
+                .model("scripted:desk")
+                .tool(support::approval_tool("publish"))
+                .build()
+                .unwrap(),
+        )
+        .build()
+        .await
+        .unwrap();
+    let room = ThreadId::generate();
+    let reader = Author::user("hidden-reader");
+    let editor = Author::user("hidden-editor");
+    let public = rt
+        .run(
+            RunRequest::new(&room, "desk")
+                .requested_by(&reader)
+                .run_id("private-run-marker"),
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), blocked.entered())
+        .await
+        .unwrap();
+    let standalone = rt
+        .run(
+            RunRequest::threadless("desk")
+                .requested_by(&editor)
+                .run_id("private-run-marker"),
+        )
+        .await
+        .unwrap();
+    let q = standalone.wait().await.unwrap().pending_questions.remove(0);
+    let next = rt
+        .answer_run(&standalone.run_ref(), [Answer::approve(&q.id)], &editor)
+        .await
+        .unwrap();
+    assert_eq!(next.wait().await.unwrap().text(), "private");
+    blocked.release();
+    assert_eq!(public.wait().await.unwrap().text(), "public");
+    let observed = model.starts.lock().unwrap().clone();
+    assert_eq!(observed.len(), 3);
+    for (step, (run, by)) in
+        observed
+            .iter()
+            .zip([(&public, &reader), (&standalone, &editor), (&next, &editor)])
+    {
+        assert_eq!(step.run_id(), &run.run_ref().run_id);
+        assert_eq!(step.scope(), &run.run_ref().scope);
+        assert_eq!(step.requested_by(), Some(by));
+        assert!(step.team().is_none());
+    }
+    assert_eq!(observed[1].standalone_root(), observed[2].standalone_root());
+    assert_ne!(observed[1].run_id(), observed[2].run_id());
+    for entry in model.script.requests() {
+        let json = serde_json::to_string(&entry.request).unwrap();
+        let debug = format!("{:?}", entry.request);
+        for private in [
+            room.as_str(),
+            "hidden-reader",
+            "hidden-editor",
+            "private-run-marker",
+        ] {
+            assert!(!json.contains(private) && !debug.contains(private));
+        }
+    }
+    rt.shutdown().await;
+    model.script.assert_done();
+}
+
+#[tokio::test]
+async fn compaction_checks_the_same_owner_without_attaching_ordinary_input() {
+    let model = Recorder {
+        script: ScriptedProvider::new()
+            .spec(ModelSpec::new().context_window(100))
+            .script("brief", [Reply::text("Summary")])
+            .script("desk", [Reply::text("Reported")]),
+        starts: Arc::default(),
+    };
+    let rt = Runtime::builder()
+        .store(MemoryStore::new())
+        .model_provider(model.clone())
+        .agent(
+            Agent::builder("desk")
+                .model("scripted:desk")
+                .context_policy(
+                    ContextPolicy::new().compaction(
+                        Compaction::auto()
+                            .keep_recent(1)
+                            .summary_model("scripted:brief"),
+                    ),
+                )
+                .build()
+                .unwrap(),
+        )
+        .build()
+        .await
+        .unwrap();
+    let room = ThreadId::generate();
+    let by = Author::user("reader");
+    let run = rt
+        .run(
+            RunRequest::new(&room, "desk")
+                .requested_by(&by)
+                .messages((0..10).map(|_| Message::user("one page ".repeat(24)).author(&by))),
+        )
+        .await
+        .unwrap();
+    assert_eq!(run.wait().await.unwrap().text(), "Reported");
+    let observed = model.starts.lock().unwrap().clone();
+    assert_eq!(observed.len(), 2);
+    for start in observed {
+        assert_eq!(start.run_id(), &run.run_ref().run_id);
+        assert_eq!(start.agent().as_str(), "desk");
+        assert_eq!(start.conversation_id(), Some(&room));
+        assert_eq!(start.requested_by(), Some(&by));
+    }
+    rt.shutdown().await;
     model.script.assert_done();
 }
