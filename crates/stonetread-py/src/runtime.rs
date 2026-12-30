@@ -26,7 +26,9 @@ use crate::policy::{PyContextPolicy, PyOutputSpeed};
 use crate::provider::{PyGemini, PyOpenAiCompatible, PyScriptedProvider};
 use crate::question::PyAnswer;
 use crate::store::{PyMemoryStore, PyMysqlStore};
-use crate::stream::{Opening, ResponseSubscription, TaskSubscription, WatchSubscription};
+use crate::stream::{
+    Opening, ResponseSubscription, RunTextSubscription, TaskSubscription, WatchSubscription,
+};
 use crate::tool::PyData;
 
 // ---- durable plans ----
@@ -766,30 +768,44 @@ fn agui_options(
     Ok(options)
 }
 
+fn cursor_sequence(cursor: &Bound<'_, PyAny>, field: &str) -> PyResult<u64> {
+    let value = cursor.getattr(field)?;
+    if value.is_instance_of::<PyBool>() || !value.is_instance_of::<PyInt>() {
+        return Err(PyTypeError::new_err(format!(
+            "cursor.{field} must be an integer"
+        )));
+    }
+    value.extract().map_err(|_| {
+        errors::invalid_argument(
+            cursor.py(),
+            format!("cursor.{field} is outside the unsigned 64-bit range"),
+        )
+    })
+}
+
 fn output_cursor(py: Python<'_>, cursor: &Bound<'_, PyAny>) -> PyResult<stonetread::OutputCursor> {
     if !cursor.is_instance(&convert::record_class(py, "OutputCursor")?)? {
         return Err(PyTypeError::new_err(
             "cursor must be an OutputCursor or None",
         ));
     }
-    let sequence = |field: &str| -> PyResult<u64> {
-        let value = cursor.getattr(field)?;
-        if value.is_instance_of::<PyBool>() || !value.is_instance_of::<PyInt>() {
-            return Err(PyTypeError::new_err(format!(
-                "cursor.{field} must be an integer"
-            )));
-        }
-        value.extract().map_err(|_| {
-            errors::invalid_argument(
-                py,
-                format!("cursor.{field} is outside the unsigned 64-bit range"),
-            )
-        })
-    };
     Ok(stonetread::OutputCursor {
         thread_id: ThreadId::from(cursor.getattr("thread_id")?.extract::<String>()?),
-        after_seq: sequence("after_seq")?,
-        through_seq: sequence("through_seq")?,
+        after_seq: cursor_sequence(cursor, "after_seq")?,
+        through_seq: cursor_sequence(cursor, "through_seq")?,
+    })
+}
+
+fn run_text_cursor(cursor: &Bound<'_, PyAny>) -> PyResult<stonetread::RunTextCursor> {
+    if !cursor.is_instance(&convert::record_class(cursor.py(), "RunTextCursor")?)? {
+        return Err(PyTypeError::new_err(
+            "after must be a RunTextCursor or None",
+        ));
+    }
+    Ok(stonetread::RunTextCursor {
+        thread_id: ThreadId::from(cursor.getattr("thread_id")?.extract::<String>()?),
+        run_id: stonetread::RunId::from(cursor.getattr("run_id")?.extract::<String>()?),
+        seq: cursor_sequence(cursor, "seq")?,
     })
 }
 
@@ -1356,6 +1372,25 @@ impl NativeRuntime {
             py,
             async move { Ok(runtime.tasks(&thread).await?) },
             crate::tasks::snapshots_to_py,
+        )
+    }
+
+    #[pyo3(signature = (thread, run_id, by, after))]
+    fn subscribe_run_text<'py>(
+        &self,
+        py: Python<'py>,
+        thread: &str,
+        run_id: &str,
+        by: &Bound<'py, PyAny>,
+        after: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Opening<'py, RunTextSubscription>> {
+        RunTextSubscription::open(
+            py,
+            self.facade.clone(),
+            thread_id(thread),
+            stonetread::RunId::from(run_id),
+            author(by, "by")?,
+            after.map(run_text_cursor).transpose()?,
         )
     }
 

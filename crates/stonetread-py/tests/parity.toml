@@ -1501,3 +1501,59 @@ rust = "crates/stonetread/tests/task_skills.rs::a_message_keeps_the_same_skill_t
 [[pair]]
 python = "crates/stonetread-py/tests/test_task_conversation.py::test_subtree_limits_apply_to_both_entry_points"
 rust = "crates/stonetread/tests/teams/subtree_limits.rs::subtree_options_are_scoped_and_validated_before_admission"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_run_text.py::test_replay_and_resume"
+rust = "crates/stonetread/tests/run_text.rs::replay_and_resume"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_run_text.py::test_replay_and_resume_mysql"
+rust = "crates/stonetread/tests/run_text.rs::replay_and_resume_mysql"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_run_text.py::test_questions_end_the_run"
+rust = "crates/stonetread/tests/run_text.rs::questions_end_the_run"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_run_text.py::test_deleted_and_shutdown"
+rust = "crates/stonetread/tests/run_text.rs::deleted_and_shutdown"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_run_text.py::test_cancelled_and_failed"
+rust = "crates/stonetread/tests/run_text.rs::cancelled_and_failed"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_run_text.py::test_merged"
+rust = "crates/stonetread/tests/run_text.rs::merged"
+
+[[rust_only]]
+rust = "crates/stonetread/tests/run_text.rs::stale_cursor"
+why = "Rust advances the store clock and prunes event pages directly. The Python store has no equivalent fixture."
+
+[[python_only]]
+python = "crates/stonetread-py/tests/test_run_text.py::test_cursor_conversion"
+why = "The Python binding converts frozen cursor records and rejects bool and integers outside u64."
+
+[[python_only]]
+python = "crates/stonetread-py/tests/test_run_text.py::test_aclose_ends_the_pending_read_without_stopping_the_run"
+why = "Python Stream.aclose() releases a pending asyncio read while leaving the run active."
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_run_text.py::test_no_requester"
+rust = "crates/stonetread/tests/run_text.rs::no_requester"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_run_text.py::test_queued_cancellation"
+rust = "crates/stonetread/tests/run_text.rs::queued_cancellation"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_run_text.py::test_remote_deletion"
+rust = "crates/stonetread/tests/run_text.rs::remote_deletion"
+
+[[rust_only]]
+rust = "crates/stonetread/tests/run_text.rs::takeover"
+why = "The Rust test controls the worker lease and simulated process failure."
+
+[[rust_only]]
+rust = "crates/stonetread/tests/run_text.rs::no_prior_run_reads"
+why = "The Rust test instruments the event page reads of a custom store."

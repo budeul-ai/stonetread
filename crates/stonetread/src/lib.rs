@@ -186,7 +186,8 @@ pub use task_graph::{TaskAction, TaskDecision, TaskGraph, TaskNode, TaskObservat
 pub use task_watch::TaskWatch;
 
 pub use stonetread_agui::{
-    Frame, RunSnapshot, RunToolCall, Subscription, ThreadSnapshot, ThreadUpdated, ThreadWatch,
+    Frame, RunSnapshot, RunTextCursor, RunTextEvent, RunTextStream, RunToolCall, Subscription,
+    ThreadSnapshot, ThreadUpdated, ThreadWatch,
 };
 // The types the extension traits (`Store`, `Toolset`, `CustomSummary`,..) and a tool's test
 // name.

@@ -51,6 +51,8 @@ __all__ = [
     "RunResult",
     "RunStart",
     "RunSummary",
+    "RunTextCursor",
+    "RunTextEvent",
     "RunUsage",
     "ScriptedRequest",
     "StoredMessage",
@@ -776,6 +778,31 @@ class Frame:
 
     seq: int | None
     event: dict[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
+class RunTextCursor:
+    """Last applied text event of one run in a named conversation."""
+
+    thread_id: str
+    run_id: str
+    seq: int
+
+
+@dataclass(frozen=True, slots=True)
+class RunTextEvent:
+    """A text boundary, a delta, or the terminal status of one run.
+
+    A replayed start which reopens a message has no cursor. Save only non-None
+    cursors after applying their events. An incomplete end closes a partial message.
+    """
+
+    kind: Literal["start", "delta", "end", "finished"]
+    cursor: RunTextCursor | None = None
+    message_id: str | None = None
+    delta: str | None = None
+    incomplete: bool | None = None
+    status: Literal["interrupted", "succeeded", "failed", "cancelled", "merged"] | None = None
 
 
 @dataclass(frozen=True, slots=True)

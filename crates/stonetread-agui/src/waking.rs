@@ -485,6 +485,9 @@ impl Store for Waking {
     ) -> StoreFuture<'a, CancelOutcome> {
         Box::pin(async move {
             let result = self.inner.delete_thread(thread_id, plan).await;
+            if result.is_ok() {
+                self.tailer.mark_deleted(thread_id);
+            }
             self.woke(thread_id, result)
         })
     }

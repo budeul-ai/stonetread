@@ -71,7 +71,10 @@ pub(crate) struct Head {
     pub last_pruned_event_seq: u64,
     /// The run in progress.
     pub running_run: Option<RunId>,
-    /// The thread is deleted.
+    /// A committed deletion is known. Run readers stop immediately, even if
+    /// conversation subscribers are still draining the events before closing.
+    pub tombstoned: bool,
+    /// The conversation reader can close after draining to the deleted head.
     pub deleted: bool,
     /// The tailer has been held at a gap above the pruned point for `GAP_WAIT`.
     pub stuck: bool,
@@ -353,6 +356,14 @@ impl EventTailer {
         }
     }
 
+    /// Invalidate buffered output before the local delete returns. A poll that
+    /// started before this commit cannot clear the mark.
+    pub(crate) fn mark_deleted(&self, scope: &ExecutionScope) {
+        if let Some(followed) = self.inner.threads().get(scope) {
+            followed.head.send_modify(|head| head.tombstoned = true);
+        }
+    }
+
     /// How many events the production check (and the check of each catch-up) has refused since
     /// start. For tests: each refusal is logged at `error` with the
     /// thread, the seq and the rule, which is what production reads.
@@ -506,6 +517,7 @@ fn head_of(head: ThreadHead) -> Head {
         last_event_seq: head.last_event_seq,
         last_pruned_event_seq: head.last_pruned_event_seq,
         running_run: head.running_run,
+        tombstoned: head.deleted_at.is_some(),
         deleted: head.deleted_at.is_some(),
         stuck: false,
         idle_cycle: None,
@@ -974,10 +986,11 @@ fn publish(followed: &mut Followed, store: &Head) {
     let stuck = followed
         .gap
         .is_some_and(|(since, _)| since.elapsed() >= GAP_WAIT);
-    let published = Head {
+    let mut published = Head {
         last_event_seq: followed.known,
         last_pruned_event_seq: store.last_pruned_event_seq,
         running_run: store.running_run.clone(),
+        tombstoned: store.deleted,
         deleted: store.deleted && (followed.gone || followed.known >= store.last_event_seq),
         stuck,
         idle_cycle: store
@@ -985,6 +998,7 @@ fn publish(followed: &mut Followed, store: &Head) {
             .filter(|_| followed.known == store.last_event_seq),
     };
     followed.head.send_if_modified(|current| {
+        published.tombstoned |= current.tombstoned;
         if *current == published {
             false
         } else {

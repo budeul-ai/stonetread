@@ -1,7 +1,8 @@
 """Python runtime, run handles, and event subscriptions.
 
 Run operations are coroutines, so `asyncio.create_task(runtime.run(..))` works.
-`subscribe`, `subscribe_task`, `sse` and `watch` schedule registration and return async iterators.
+`subscribe`, `subscribe_run_text`, `subscribe_task`, `sse` and `watch` schedule registration
+and return async iterators.
 """
 
 from __future__ import annotations
@@ -48,6 +49,8 @@ if TYPE_CHECKING:
         Received,
         RunRef,
         RunSummary,
+        RunTextCursor,
+        RunTextEvent,
         StoredMessage,
         SubagentRun,
         TaskSnapshot,
@@ -965,6 +968,23 @@ class Runtime:
     async def tasks(self, thread: str) -> list[TaskSnapshot]:
         """Read the tasks and subtasks in a conversation the application has authorized."""
         return await self._rt().tasks(thread)
+
+    def subscribe_run_text(
+        self, thread: str, run_id: str, *, by: str, after: RunTextCursor | None = None,
+    ) -> Stream[RunTextEvent]:
+        """Read text from one existing run, including work in progress.
+
+        Authenticate the requester and check access to the conversation before opening.
+        A draft can precede a tool call. Check disclosure before forwarding it.
+        Resume with the last applied cursor for this run. An unknown run or an
+        expired cursor raises InvalidArgumentError on open. A finished event ends
+        the stream, including on interruption or merge. A continuation has its own ID.
+        Cancelling a read keeps the next item. Closing the stream leaves the run active.
+        """
+        native = self._rt()
+        self._check_streams()
+        source, opening = native.subscribe_run_text(thread, run_id, by, after)
+        return Stream(source.next_event, source.close, opening)
 
     def subscribe_task(
         self, thread: str, task_id: str, *, by: str, after: int | None = None,

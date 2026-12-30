@@ -72,6 +72,8 @@ affected = links.downstream([run.run_id])
 
 ## 구독과 재접속
 
+[한 Run의 텍스트](output.md#run-text)만 읽을 때는 `runtime.subscribe_run_text(thread, run_id, by=user, after=cursor)`를 호출한다. `Stream[RunTextEvent]`의 `kind`는 `start`, `delta`, `end`, `finished`다. `after`는 처음에 생략하고, 다시 연결할 때는 이 Run에 마지막으로 적용한 `RunTextCursor`를 넘긴다. `item.cursor`가 `None`이면 이전 위치를 유지한다. [문서 색인 예제](../components/streaming.mdx#run-text)는 본문 중간에 구독을 닫고 이어 읽는다.
+
 `subscribe()`, `sse()`, `watch()`는 구독 등록을 예약한다. ASGI 핸들러는 `await stream.open()`으로 등록을 끝낸 뒤 응답 헤더를 보낼 수 있다. 서버 예제는 삭제된 대화의 등록 오류(`THREAD_DELETED`)를 HTTP 410으로, 종료 중인 Runtime의 오류(`SHUT_DOWN`)를 503으로 반환한다. 커서가 이미 정리된 이벤트를 가리키면 서버는 현재 대화 상태로 다시 합류하는 프레임을 보낸다. 첫 읽기와 여러 `open()`은 같은 등록 작업을 기다린다. 소비를 끝내면 `aclose()`로 구독을 닫는다.
 
 ```python

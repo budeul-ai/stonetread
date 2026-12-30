@@ -127,6 +127,7 @@ assert first.message_seq == retry.message_seq
 | 대화 구독 | `subscribe(&thread, Subscribe::after(seq))` | `await runtime.subscribe(thread, after=seq).open()` |
 | SSE 응답 | `agui::sse(subscription)` | `subscription.as_sse()` (`respond` 결과) 또는 `await runtime.sse(thread, after=seq).open()` |
 | 삭제되지 않은 대화인지 확인 | `thread_exists(&thread)` | `thread_exists(thread)` |
+| [대화의 특정 실행에서 나온 텍스트 이어 읽기](output.md#run-text) | `subscribe_run_text(&thread, &run_id, &user, after.as_ref())` | `subscribe_run_text(thread, run_id, by=user, after=after)` |
 | 대화의 특정 실행 상태와 질문 조회 | `run_snapshot(&thread, &run_id)` | `run_snapshot(thread, run_id)` |
 | 화면에 표시할 대화 조회 | `snapshot(&thread)` | `snapshot(thread)` |
 | 대화의 공개 메시지 한 건 대조 | `public_message(&thread, &message_id)` | — |
