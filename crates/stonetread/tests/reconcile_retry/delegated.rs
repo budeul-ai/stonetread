@@ -152,6 +152,8 @@ async fn verify_reopened(
     assert_eq!(evidence.target, target);
     assert_eq!(evidence.observation, read);
     assert!(task.tool_observation(&reader, entry).await?.is_none());
+    assert!(task.tool_dispatch(&reader, entry).await.is_err());
+    assert!(task.tool_dispatch(owner, entry).await.is_err());
     assert!(task.tool_observation(owner, entry).await.is_err());
     assert!(
         task.tool_observation(RetryAccess::delegated(&reader, owner, "new"), entry)

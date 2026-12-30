@@ -201,6 +201,29 @@ impl PyTaskHandle {
         )
     }
 
+    /// Read one authorized server dispatch. Only an unstarted call returns None.
+    #[pyo3(signature=(outcome, *, by))]
+    fn tool_dispatch<'py>(
+        &self,
+        py: Python<'py>,
+        outcome: &Bound<'py, PyAny>,
+        by: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let task = self.inner.clone();
+        let by = convert::author(by, "by")?;
+        let outcome = crate::results::outcome(outcome)?;
+        errors::coroutine(
+            py,
+            async move { Ok(task.tool_dispatch(&by, &outcome).await?) },
+            |py, value| match value {
+                Some(dispatch) => {
+                    Ok(Bound::new(py, crate::results::PyToolDispatch(dispatch))?.into_any())
+                }
+                None => Ok(py.None().into_bound(py)),
+            },
+        )
+    }
+
     /// Deliver another instruction to this task. Retry with the original message id.
     #[pyo3(signature = (message, *, by, message_id))]
     fn steer<'py>(

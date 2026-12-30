@@ -50,6 +50,14 @@ async def test_task_results_follow_approval_and_survive_restart() -> None:
         yes = next(c for c in calls if c.status == "succeeded")
         no = next(c for c in calls if c.status == "rejected")
         assert await task.tool_result(no, by=owner) is None
+        assert await task.tool_dispatch(no, by=owner) is None
+        with pytest.raises(InvalidArgumentError):
+            await task.tool_dispatch(pending, by=owner)
+        sent = await task.tool_dispatch(yes, by=owner)
+        assert sent and sent.allowed_by == "approval" and sent.approved_by == owner
+        assert "private-copy" in sent.arguments and "private-copy" not in repr(sent)
+        assert sent.connection is None and sent.target is None
+        assert sent.grant_id is None and sent.retries == 0
         assert await task.tool_result(replace(yes, tool="forged"), by=owner) is None
         with pytest.raises(InvalidArgumentError):
             await task.tool_result(yes, by="user:other")
@@ -98,6 +106,8 @@ async def test_unknown_is_not_a_successful_response() -> None:
         await task.wait()
         [call] = await task.tool_outcomes(by=owner)
         assert call.reason == "result_unknown" and await task.tool_result(call, by=owner) is None
+        lost = await task.tool_dispatch(call, by=owner)
+        assert lost and lost.allowed_by == "gate" and lost.approved_by is None
     model.assert_done()
 
 

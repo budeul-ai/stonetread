@@ -9,11 +9,12 @@ use std::{collections::BTreeSet, sync::Arc};
 pub(super) struct Narrowed {
     pub inner: Arc<dyn Toolset>,
     pub members: Option<BTreeSet<String>>,
+    pub additional: BTreeSet<String>,
     pub approval: bool,
 }
 impl Narrowed {
     fn allows(&self, name: &str) -> bool {
-        self.members.as_ref().is_none_or(|m| m.contains(name))
+        self.members.as_ref().is_none_or(|m| m.contains(name)) || self.additional.contains(name)
     }
 }
 impl Toolset for Narrowed {
@@ -50,8 +51,12 @@ impl Toolset for Narrowed {
             &self.members,
             self.approval,
         );
-        let bytes =
-            serde_json::to_vec(&params).map_err(|e| Error::invalid_argument(e.to_string()))?;
+        let bytes = if self.additional.is_empty() {
+            serde_json::to_vec(&params)
+        } else {
+            serde_json::to_vec(&(params, &self.additional))
+        }
+        .map_err(|e| Error::invalid_argument(e.to_string()))?;
         Ok(hex::encode(Sha256::digest(bytes)))
     }
     fn gate(

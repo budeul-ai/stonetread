@@ -318,6 +318,14 @@ async fn a_pending_retry_survives_restart_and_yields_one_private_observation() -
     assert_eq!(pending.status, ToolCallStatus::AwaitingApproval);
     assert_eq!(pending.reason, Some(ToolOutcomeReason::ResultUnknown));
     assert!(task.tool_observation(owner, &pending).await?.is_none());
+    let sent = task
+        .tool_dispatch(owner, &pending)
+        .await?
+        .context("initial submission")?;
+    assert_eq!(sent.approved_by.as_ref(), Some(owner));
+    assert_eq!(sent.connection, target.approval.connection());
+    assert_eq!(sent.target, target.approval.target);
+    assert_eq!(Some(&sent.arguments), target.approval.arguments.as_ref());
     let id = task.id().to_owned();
     first.shutdown().await;
     drop((first, task));
@@ -662,6 +670,18 @@ async fn a_remembered_grant_is_not_a_one_time_owner_decision() -> Result<()> {
         let call = task.tool_outcomes(&app.owner).await?.remove(0);
         assert_eq!(call.status, ToolCallStatus::AwaitingApproval);
         assert_eq!(call.reason, Some(ToolOutcomeReason::ResultUnknown));
+        let sent = task
+            .tool_dispatch(&app.owner, &call)
+            .await?
+            .context("dispatched")?;
+        if key == "remember" {
+            assert_eq!(sent.admission.allowed_by, AllowedBy::Approval);
+            assert_eq!(sent.approved_by.as_ref(), Some(&app.owner));
+        } else {
+            assert_eq!(sent.admission.allowed_by, AllowedBy::Grant);
+            assert!(sent.admission.grant_id.is_some());
+            assert!(sent.approved_by.is_none());
+        }
         task.cancel().await?;
     }
     assert_eq!(app.calls.load(Ordering::SeqCst), 2);
@@ -865,6 +885,15 @@ async fn a_followup_on_the_same_instance_cannot_read_the_previous_toolset_observ
     assert_eq!(past.toolset.as_deref(), Some("kiosk"));
     assert!(original.tool_observation(owner, &past).await?.is_some());
     assert!(later.tool_observation(owner, &past).await?.is_none());
+    assert!(later.tool_dispatch(owner, &past).await.is_err());
+    let sent = root
+        .tool_dispatch(owner, &past)
+        .await?
+        .context("child dispatch")?;
+    assert_eq!(sent.approved_by.as_ref(), Some(owner));
+    let mut reassigned = past.clone();
+    reassigned.origin.task = Some(later.id().to_owned());
+    assert!(root.tool_dispatch(owner, &reassigned).await.is_err());
     assert_eq!(later.tool_outcomes(owner).await?, []);
 
     let requests = app.model.requests();

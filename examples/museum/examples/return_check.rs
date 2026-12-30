@@ -285,6 +285,16 @@ async fn main() -> stonetread::Result<()> {
     assert_eq!(call.status, ToolCallStatus::Unknown);
     assert_eq!(call.reason, Some(ToolOutcomeReason::ResultUnknown));
     assert!(task.tool_result(&owner, call).await?.is_none());
+    // We can tell which return was sent, not whether it succeeded. The
+    // independently verified observation below is still required.
+    let sent = task.tool_dispatch(&owner, call).await?.expect("dispatch");
+    assert_eq!(sent.approved_by.as_ref(), Some(&owner));
+    assert_eq!(
+        sent.connection.as_ref().map(ToolConnection::id),
+        Some("circulation")
+    );
+    assert_eq!(sent.admission.retries, 0);
+    assert_eq!(Some(sent.arguments), approval.arguments);
     let checked = task
         .tool_observation(&owner, call)
         .await?

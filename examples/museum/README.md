@@ -36,6 +36,8 @@ The example checks that two tasks exist, the correct one was cancelled, and the 
 
 The example tests also cover a curator who delegates a return. The application reopens the desk's task using the question's origin after a restart. The parent can see the pending question but cannot record the observation for its child.
 
+The host uses `tool_dispatch` to check the original input, connection and approver even when `tool_result` has no response. Only the register can confirm the actual return.
+
 A librarian approves one folio return. The desk records it, then loses the reply. The toolset forbids resends and marks just the return action with `observe_only_on_unknown()`. A new runtime reopens the same private task, checks `is_observation_only()` and rejects a resend approval. The host uses `retry_target` to recover the original approval and checks the call ID, caller, loan, item and time of receipt against the circulation register. It submits the one matching entry with `reconcile_retry`. A local scripted provider reads the private observation and reports the current state.
 
 ~~~sh

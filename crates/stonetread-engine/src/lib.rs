@@ -24,7 +24,7 @@ mod gates;
 mod gen_ai;
 mod handle;
 mod relations;
-pub use handle::{RunToolOutcome, ToolResultRef, VerifiedToolResult};
+pub use handle::{RunToolOutcome, ToolDispatch, ToolResultRef, VerifiedToolResult};
 pub use relations::RunRelations;
 mod input;
 mod invocation;

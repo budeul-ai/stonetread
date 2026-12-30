@@ -57,6 +57,8 @@ Agent를 해석하거나 문맥을 추가할 때 `start.team`으로 이 실행�
 
 ### 도구 원문과 실행 관계
 
+답변을 받기 전에 서버가 실행을 시작했는지는 [`await task.tool_dispatch(entry, by=owner)`](delegated-approvals.md#tool-dispatch)로 확인한다. 결과가 불명확한 호출도 확인할 수 있다. 호출의 인자와 연결은 서버에서만 취급한다.
+
 `await run.tool_call(id)`로 호출 상태를 확인하고, 앱에서 현재 권한을 확인한 경우에만 `await run.tool_result(id, by=owner)` 또는 `await task.tool_result(entry, by=owner)`를 호출한다. Rust와 같은 저장 기록을 검사한다. `VerifiedToolResult`의 인자와 본문은 비공개다. 저장할 때는 `result.reference`만 남긴다.
 
 ```python

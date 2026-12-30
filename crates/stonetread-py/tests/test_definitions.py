@@ -161,7 +161,8 @@ async def test_published_agent_accepts_tasks_by_opt_in_and_retains_reply_links()
 
 
 @pytest.mark.asyncio
-async def test_a_task_selects_skill_members_without_an_ordinary_toolset() -> None:
+@pytest.mark.parametrize("base", [False, True])
+async def test_a_task_selects_skill_members_with_optional_defaults(base: bool) -> None:
     store = MemoryStore()
     roles = store.agents()
     service = ScriptedToolset(
@@ -186,7 +187,8 @@ async def test_a_task_selects_skill_members_without_an_ordinary_toolset() -> Non
         store=store, agent_source=roles, catalog=registry, model_providers=[model],
         task_leads={"devops": Collaboration()}, delegated_approvals=True,
     ) as rt:
-        spec = AgentSpec.from_yaml(BASE + "skills: [lookup, booking]")
+        defaults = "toolsets: [{use: calendar, tools: [free]}]\n" if base else ""
+        spec = AgentSpec.from_yaml(BASE + defaults + "skills: [lookup, booking]")
         await roles.create(await rt.check_agent(spec), by="editor")
         assert not providers
         for key, names in [("basic", []), ("lookup", ["lookup"])]:
@@ -211,7 +213,8 @@ async def test_a_task_selects_skill_members_without_an_ordinary_toolset() -> Non
         assert model.requests[2].instructions.count("LOOKUP RULES") == 1
         assert "BOOKING RULES" in model.requests[3].instructions
         assert [sorted(t for t in r.tool_names if t.startswith("calendar__")) for r in model.requests] == [
-            [], ["calendar__free"], ["calendar__book", "calendar__free"], ["calendar__book", "calendar__free"],
+            ["calendar__free"] if base else [], ["calendar__free"],
+            ["calendar__book", "calendar__free"], ["calendar__book", "calendar__free"],
         ]
     model.assert_done()
 

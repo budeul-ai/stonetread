@@ -1,7 +1,10 @@
 //! Read the committed call and reply at their own positions. Do not infer
 //! provenance from neighboring messages, agent text, or a shared dispatch.
 use super::RunHandle;
+mod dispatch;
 use crate::{TaskToolOutcome, ToolOutcomeReason, team::reason_for};
+pub use dispatch::ToolDispatch;
+pub(crate) use dispatch::task_dispatch;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeSet, fmt};
@@ -152,6 +155,23 @@ pub(crate) async fn task_result(
         None,
     )
     .await
+}
+
+async fn task_journal(
+    store: &dyn Store,
+    link: &TeamLink,
+    run: &RunRef,
+    owner: &Author,
+) -> Result<Option<stonetread_core::store::TaskJournal>> {
+    Ok(store
+        .task_journal(&link.thread, &link.task, owner)
+        .await?
+        .filter(|journal| {
+            link.root == TeamLink::root_of(&link.task)
+                && link.instance == journal.instance_id
+                && run.scope.standalone_root().map(RunId::as_str) == Some(link.instance.as_str())
+                && journal.run_ids.contains(&run.run_id)
+        }))
 }
 
 async fn lookup(
@@ -470,16 +490,9 @@ async fn read_result(
     }
     let journal = if let Some(link) = &origin.request.team {
         let Some(owner) = by else { return Ok(None) };
-        let Some(journal) = store.task_journal(&link.thread, &link.task, owner).await? else {
+        let Some(journal) = task_journal(store, link, run, owner).await? else {
             return Ok(None);
         };
-        if link.root != TeamLink::root_of(&link.task)
-            || link.instance != journal.instance_id
-            || run.scope.standalone_root().map(RunId::as_str) != Some(link.instance.as_str())
-            || !journal.run_ids.contains(&run.run_id)
-        {
-            return Ok(None);
-        }
         Some(journal)
     } else {
         None

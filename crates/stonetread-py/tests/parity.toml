@@ -1495,7 +1495,7 @@ python = "crates/stonetread-py/tests/test_task_conversation.py::test_lookup_by_r
 rust = "crates/stonetread/tests/teams/lookup.rs::lookup_by_request"
 
 [[pair]]
-python = "crates/stonetread-py/tests/test_definitions.py::test_a_task_selects_skill_members_without_an_ordinary_toolset"
+python = "crates/stonetread-py/tests/test_definitions.py::test_a_task_selects_skill_members_with_optional_defaults"
 rust = "crates/stonetread/tests/task_skills.rs::a_message_keeps_the_same_skill_through_approval"
 
 [[pair]]

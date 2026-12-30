@@ -110,7 +110,13 @@ impl ToolTable {
             let mut current_scoped = false;
             let mut owners = HashSet::new();
             // Only a binding present on both sides of a takeover can authorize a call.
-            for binding in agent.skill_toolsets() {
+            // Default members do not rely on any skill activation.
+            let bindings = if agent.is_default_member(&spec.name) {
+                &[][..]
+            } else {
+                agent.skill_toolsets()
+            };
+            for binding in bindings {
                 let whole_set =
                     set.is_some_and(|set| binding.toolset_names().any(|name| name == set));
                 if !whole_set && !binding.tool_names().any(|name| name == spec.name) {
@@ -480,7 +486,7 @@ pub(crate) fn owns_tool(skill: &SkillSnapshot, name: &str, set: Option<&str>) ->
 fn shadows_skill_candidate(agent: &Agent, name: &str) -> bool {
     agent.is_skill_candidate(name, None)
         || stonetread_core::split_toolset_tool(name)
-            .is_some_and(|(set, _)| agent.is_skill_candidate(name, Some(set)))
+            .is_some_and(|(set, _)| agent.is_skill_candidate("", Some(set)))
 }
 
 fn initial_activations(skills: &[SkillSnapshot]) -> HashMap<String, u64> {
