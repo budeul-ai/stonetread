@@ -37,6 +37,10 @@ while True:
 
 ## 독립 작업의 입력과 구독
 
+Python에서는 `Runtime(task_observers={"receipts": desk}, ...)`로 [루트 종료 알림](task-and-run.md#task-observer)을 받는다. `desk`는 `(runtime, event)`를 받는 함수 또는 `task_finished(runtime, event)` 메서드를 갖춘 객체다. `FinishedTask.thread`와 `FinishedTask.task.id`를 묶어 저장하면 전달이 반복돼도 같은 영수증을 유지할 수 있다.
+
+입력 대기도 확인하려면 객체에 `task_waiting_input(runtime, event)`를 구현한다. `WaitingTask.task`는 자식일 수도 있다. `event.run_id`와 현재 보이는 질문을 대조하고 권한을 확인한다. 접근 정책을 바꾼 뒤에는 `await runtime.recheck_waiting_tasks()`로 이 워커가 아는 대기를 다시 검사하도록 요청할 수 있다.
+
 Agent를 해석하거나 문맥을 추가할 때 `start.team`으로 이 실행의 소속을 확인한다. 팀이 시작한 실행에는 원 대화와 루트·대상 Task, 인스턴스를 담은 `TeamLink`가 있다. 일반 대화와 별도 단독 실행은 `None`이다. 소속 정보만으로 접근을 허용하지 않고 요청자와 현재 권한도 대조한다.
 
 여러 루트 Task의 실행 순서는 [`TaskGraph`](task-and-run.md#task-graph)로 계산한다. `watch_tasks`로 받은 현재 상태를 각 노드의 `TaskObservation`에 넣고 `graph.plan(observations, max_active=2)`를 호출한다. 시작과 중단은 앱이 기존 Runtime API로 수행한다. 같은 장비를 쓰는 독립 작업에는 [같은 자원 키](task-and-run.md#exclusive-resource)를 지정한다. 예를 들어 `TaskNode("map", exclusive="scanner")`와 `TaskNode("photo", exclusive="scanner")`는 순서를 기다리되 한 작업의 실패가 다른 작업으로 전파되지 않는다.

@@ -131,6 +131,7 @@ def test_callables_keep_their_signatures_and_invalid_hooks_are_rejected(tmp_path
         "assert_type(seats.fn(2), str)\n"
         "assert_type(ask_user().fn, None)\n"
         "seats.fn('wrong')  # type: ignore[arg-type]\n"
+        "Runtime(task_observers={'receipt': 42})  # type: ignore[dict-item]\n"
         "Runtime(observers={'feed': 42})  # type: ignore[dict-item]\n"
     )
     checked = subprocess.run(

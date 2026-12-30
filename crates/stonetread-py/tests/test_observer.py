@@ -128,3 +128,73 @@ async def test_observers_delivered_after_shutdown_with_nothing_left_is_ok() -> N
     await asyncio.wait_for(observers_delivered(rt), 1)  # returns at once, raising nothing
     assert len(seen) == 1
     model.assert_done()
+
+@pytest.mark.asyncio
+async def test_waiting_task_observer_rechecks_policy_and_receives_cancellation() -> None:
+    from stonetread import Collaboration, FinishedTask, WaitingTask, tool
+    from stonetread.testing import Call
+
+    @tool(approval=True)
+    def send() -> str:
+        """Deliver the proof to the printer."""
+        raise AssertionError("never approved")
+
+    waiting: asyncio.Queue[WaitingTask] = asyncio.Queue()
+    finished: list[FinishedTask] = []
+
+    class Desk:
+        async def task_waiting_input(self, runtime: Runtime, event: WaitingTask) -> None:
+            assert runtime is rt
+            await waiting.put(event)
+
+        def task_finished(self, runtime: Runtime, event: FinishedTask) -> None:
+            assert runtime is rt
+            finished.append(event)
+
+    model = ScriptedProvider([Call("send", {})])
+    agent = Agent("mail", model="scripted", tools=[send], collaboration=Collaboration())
+    async with asyncio.timeout(20), Runtime(
+        store=MemoryStore(), agents=[agent], model_providers=[model], delegated_approvals=True,
+        task_observers={"desk": Desk()}, flush_interval=0.002,
+    ) as rt:
+        root = await rt.start_task("paper", "mail", "Send proof", by="user:sam", request_id="one")
+        first = await waiting.get()
+        assert first.thread == "paper" and first.task.id == root.id and first.task.status == "waiting_input"
+        questions = await root.wait_for_questions(by="user:sam")
+        assert questions and questions[0].run_id == first.run_id
+        assert not finished
+        await rt.recheck_waiting_tasks()
+        assert await waiting.get() == first
+        await root.cancel()
+        await observers_delivered(rt)
+        await wait_until(lambda: len(finished) == 1)
+        assert finished[0].thread == "paper" and finished[0].task.id == root.id
+        assert finished[0].task.status == "cancelled"
+
+
+@pytest.mark.asyncio
+async def test_task_observer_retries_only_the_failed_delivery() -> None:
+    from stonetread import Collaboration, FinishedTask
+
+    called: list[str] = []
+
+    async def flaky(runtime: Runtime, event: FinishedTask) -> None:
+        called.append(event.task.id)
+        if len(called) == 1:
+            raise ConnectionError("try again")
+
+    saved: list[FinishedTask] = []
+
+    def save(runtime: Runtime, event: FinishedTask) -> None:
+        saved.append(event)
+
+    provider = ScriptedProvider([Text("done")])
+    async with asyncio.timeout(20), Runtime(
+        store=MemoryStore(), agents=[Agent("mail", model="scripted", collaboration=Collaboration())],
+        model_providers=[provider], task_observers={"flaky": flaky, "save": save}, flush_interval=0.002,
+    ) as rt:
+        root = await rt.start_task("a", "mail", "Estimate", by="user:sam", request_id="one")
+        result = await root.wait()
+        await wait_until(lambda: len(called) == 2, timeout=8)
+        assert called == [root.id, root.id]
+        assert saved == [FinishedTask(thread="a", task=result)]

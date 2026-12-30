@@ -575,6 +575,14 @@ python = "crates/stonetread-py/tests/test_hooks.py::test_a_gate_that_never_retur
 rust = "crates/stonetread/tests/hooks.rs::a_gate_that_never_returns_does_not_hold_a_stop"
 
 [[pair]]
+python = "crates/stonetread-py/tests/test_observer.py::test_waiting_task_observer_rechecks_policy_and_receives_cancellation"
+rust = "crates/stonetread/tests/delegated_approvals/observers.rs::resume_wait_and_cancel"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_observer.py::test_task_observer_retries_only_the_failed_delivery"
+rust = "crates/stonetread/tests/delegated_approvals/observers.rs::retry_only_missing_observer"
+
+[[pair]]
 python = "crates/stonetread-py/tests/test_observer.py::test_an_observer_gets_the_runtime_and_can_start_a_run"
 rust = "crates/stonetread/tests/observer.rs::an_observer_gets_the_runtime_and_can_start_a_run"
 

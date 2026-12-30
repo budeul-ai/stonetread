@@ -35,6 +35,8 @@ __all__ = [
     "DispatchStep",
     "ExternalMessage",
     "FinishedRun",
+    "FinishedTask",
+    "WaitingTask",
     "Frame",
     "Grant",
     "Instruction",
@@ -419,6 +421,23 @@ class TaskSnapshot:
     def is_terminal(self) -> bool:
         """Whether this task is finished. Follow-up work receives a new task ID."""
         return self.status in ("completed", "cancelled", "expired", "failed")
+
+
+@dataclass(frozen=True, slots=True)
+class FinishedTask:
+    """A settled root. Deduplicate effects by thread and task.id."""
+
+    thread: str
+    task: TaskSnapshot
+
+
+@dataclass(frozen=True, slots=True)
+class WaitingTask:
+    """A potentially transient input wait. Always recheck current questions."""
+
+    thread: str
+    task: TaskSnapshot
+    run_id: str
 
 
 @dataclass(frozen=True, slots=True)

@@ -431,6 +431,54 @@ fn task_options(
     Ok(options)
 }
 
+fn observers(
+    mut builder: RuntimeBuilder,
+    key: &str,
+    value: &Bound<'_, PyAny>,
+    handed: &mut Handed,
+    weak: &Arc<Py<PyAny>>,
+) -> PyResult<RuntimeBuilder> {
+    let Ok(observers) = value.cast::<PyDict>() else {
+        return Err(PyTypeError::new_err(format!(
+            "{key}= is a dict of name to observer, not {}",
+            type_name(value)
+        )));
+    };
+    for (name, observer) in observers.copy()?.iter() {
+        let name = convert::name(&name, "an observer's name")?;
+        let task = key == "task_observers";
+        let hook = handed.hook(Hook::method_or_callable(
+            &observer,
+            if task {
+                "task_finished"
+            } else {
+                "run_finished"
+            },
+            &format!("{key}[{name:?}]"),
+        )?);
+        let adapter = ObserverAdapter {
+            hook,
+            runtime: weak.clone(),
+        };
+        builder = if task {
+            let waiting = observer
+                .getattr_opt("task_waiting_input")?
+                .map(|callback| Hook::new(&callback).map(|hook| handed.hook(hook)))
+                .transpose()?;
+            builder.task_observer(
+                name,
+                hooks::TaskAdapter {
+                    finished: adapter,
+                    waiting,
+                },
+            )
+        } else {
+            builder.observer(name, adapter)
+        };
+    }
+    Ok(builder)
+}
+
 /// Bind the runtime's providers, agents, Python callbacks and shared data.
 /// A setting left as `None` keeps the Rust builder's default.
 fn builder_from(
@@ -485,31 +533,7 @@ fn builder_from(
                     "agent_resolver=",
                 )?),
             }),
-            "observers" => {
-                let Ok(observers) = value.cast::<PyDict>() else {
-                    return Err(PyTypeError::new_err(format!(
-                        "observers= is a dict of name to observer, not {}",
-                        type_name(&value)
-                    )));
-                };
-                let mut builder = builder;
-                for (name, observer) in observers.copy()?.iter() {
-                    let name = convert::name(&name, "an observer's name")?;
-                    let hook = handed.hook(Hook::method_or_callable(
-                        &observer,
-                        "run_finished",
-                        &format!("observers[{name:?}]"),
-                    )?);
-                    builder = builder.observer(
-                        name,
-                        ObserverAdapter {
-                            hook,
-                            runtime: weak.clone(),
-                        },
-                    );
-                }
-                builder
-            }
+            "observers" | "task_observers" => observers(builder, &key, &value, &mut handed, &weak)?,
             "data" => {
                 let data = Arc::new(value.clone().unbind());
                 handed.objects.push(data.clone());
@@ -1362,6 +1386,18 @@ impl NativeRuntime {
             py,
             async move { Ok(runtime.task_handle(&thread, &task_id).await?) },
             crate::tasks::handle_to_py,
+        )
+    }
+
+    fn recheck_waiting_tasks<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let runtime = self.rt(py)?;
+        errors::awaitable(
+            py,
+            async move {
+                runtime.recheck_waiting_tasks();
+                Ok(())
+            },
+            errors::none,
         )
     }
 

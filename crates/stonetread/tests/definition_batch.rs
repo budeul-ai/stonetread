@@ -15,10 +15,9 @@ use stonetread::{
 use stonetread_store::testing::TestDatabase;
 
 fn row(key: &str, children: serde_json::Value) -> StoredAgent {
-    let mut spec = AgentSpec::from_value(json!({
-        "key":key,"model":"local","instructions":"chair","subagents":children
-    }))
-    .expect("fixture");
+    let mut value = json!({"key": key, "model": "local", "instructions": "chair"});
+    value["subagents"] = children;
+    let mut spec = AgentSpec::from_value(value).expect("fixture");
     spec.description = Some(format!("{key} 🦀"));
     StoredAgent {
         spec,
@@ -85,7 +84,10 @@ async fn check_store(store: impl AgentStore + Clone) -> anyhow::Result<()> {
         ("missing".into(), "1".into()),
         (key.clone(), "2".into()),
     ];
-    assert!(store.active_revisions(&[]).await?.is_empty());
+    assert_eq!(
+        store.active_revisions(&[]).await?,
+        [] as [Option<StoredAgent>; 0]
+    );
     assert_eq!(
         store.active_revisions(&pins).await?,
         [
@@ -121,7 +123,7 @@ async fn check_store(store: impl AgentStore + Clone) -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn memory_candidates() -> anyhow::Result<()> {
-    check_store(MemoryAgents::new()).await
+    Box::pin(check_store(MemoryAgents::new())).await
 }
 
 #[tokio::test]
@@ -129,7 +131,7 @@ async fn mysql_candidates() -> anyhow::Result<()> {
     let Some(db) = TestDatabase::create("candidate").await else {
         return Ok(());
     };
-    check_store(db.store().agents()).await
+    Box::pin(check_store(db.store().agents())).await
 }
 
 fn candidate(key: &str, text: Option<&str>) -> CandidateRef {
