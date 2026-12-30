@@ -161,11 +161,25 @@ async fn restart(store: Arc<dyn Store>, peer: Arc<dyn Store>) -> anyhow::Result<
         rt.questions_for(&thread, &owner()).await?,
         std::slice::from_ref(second)
     );
+    // The first answer reserved a run, but the second is still open.
+    assert_eq!(
+        rt.run_progress(&run, &reader()).await?.current.run_ref(),
+        run
+    );
+    let reserved = rt
+        .run_progress(&RunRef::new(&thread, &candidate), &reader())
+        .await?;
+    assert_eq!(reserved.origin, run);
+    assert_eq!(reserved.current.run_ref(), run);
     let resumed = rt
         .answer_run(&run, [Answer::approve(&second.id)], &owner())
         .await?;
     assert_eq!(resumed.run_id, candidate);
     assert_eq!(resumed.wait().await?.text(), "One item released");
+    assert_eq!(
+        rt.run_progress(&run, &reader()).await?.current.run_id,
+        candidate
+    );
     assert_eq!(set.calls().len(), 1);
     assert_eq!(set.calls()[0].arguments, json!({"id":OPEN}));
     assert!(rt.withdraw_approval(&run, first).await?);

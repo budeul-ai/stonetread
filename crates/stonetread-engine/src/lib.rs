@@ -69,7 +69,7 @@ pub use body::{
     OutputSoFar, OwnedRun, Ownership, RunBody, RunEnd, RunLost, RunSignals, StoreReads,
 };
 pub use engine::{Engine, EngineBuilder};
-pub use handle::RunHandle;
+pub use handle::{RunHandle, RunProgress};
 pub use input::{AcceptedMessage, ExternalMessage, Incoming, Received};
 pub use run_loop::current_run_data;
 pub use settings::EngineSettings;

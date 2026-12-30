@@ -220,7 +220,7 @@ pub use stonetread_core::{
     UsageSource, load_skills_from_dir,
 };
 pub use stonetread_engine::{
-    AcceptedMessage, ExternalMessage, Received, RunHandle, current_run_data,
+    AcceptedMessage, ExternalMessage, Received, RunHandle, RunProgress, current_run_data,
 };
 pub use stonetread_macros::{job, tool, toolset};
 #[cfg(feature = "openai-responses")]

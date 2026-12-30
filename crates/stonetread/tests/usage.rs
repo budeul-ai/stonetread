@@ -93,6 +93,10 @@ async fn check(store: Arc<dyn Store>) {
     let direct = rt.thread_usage(&thread, &owner).await.unwrap();
     assert!(!direct.active);
     assert_eq!(direct.usage, tokens(6));
+    let parent = rt.run_progress(&handle.run_ref(), &owner).await.unwrap();
+    assert_eq!(parent.origin, handle.run_ref());
+    assert_ne!(parent.current.run_id, handle.run_id);
+    assert_eq!(parent.usage, tokens(4)); // the two parent runs only
     assert_eq!(direct.runs.len(), 3);
     assert_eq!(direct.runs[1].kind, RunKind::Subagent);
     assert_eq!(direct.runs[1].parent_run_id.as_ref(), Some(&handle.run_id));
