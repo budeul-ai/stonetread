@@ -163,7 +163,9 @@ pub use builder::RuntimeBuilder;
 pub use callbacks::{agent_resolver_fn, context_source_fn, run_observer_fn};
 pub use hooks::{GateOutput, MayAnswerOutput};
 pub use observer::{RunObserver, TaskObserver};
-pub use output::{MAX_OUTPUT_PAGE_SCAN, OutputCursor, OutputMessage, OutputPage};
+pub use output::{
+    MAX_OUTPUT_PAGE_SCAN, MessageCursor, MessagePage, OutputCursor, OutputMessage, OutputPage,
+};
 pub use runtime::Runtime;
 pub use signal::shutdown_signal;
 pub use stonetread_core::{CallOrigin, Collaboration, TaskSource, TeamLink};
@@ -175,7 +177,9 @@ pub use stonetread_engine::{
     DispatchHandle, RetryAccess, TaskHandle, TaskOptions, TaskSnapshot, TaskStatus,
 };
 pub use stonetread_engine::{FinishedTask, WaitingTask};
-pub use stonetread_engine::{RunRelations, RunToolOutcome, ToolResultRef, VerifiedToolResult};
+pub use stonetread_engine::{
+    RunRelations, RunToolOutcome, ToolDispatch, ToolResultRef, VerifiedToolResult,
+};
 pub use stonetread_engine::{
     TaskEvent, TaskInputKey, TaskInputObservation, TaskInputReceipt, TaskInputStatus,
 };

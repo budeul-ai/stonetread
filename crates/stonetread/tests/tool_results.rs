@@ -32,7 +32,8 @@ fn host(
     let missing = Tool::builder("notify")
         .description("Send the pickup notice")
         .effect(ToolEffect::ExternalChange)
-        .function(|_, _| async { Err::<String, _>(ToolError::unknown("no reply")) });
+        .function(|_, _| async { Err::<String, _>(ToolError::unknown("no reply")) })
+        .with_target(stonetread::ToolTarget::new("library", "north").unwrap());
     Runtime::builder()
         .store(store.clone())
         .model_provider(model.clone())
@@ -94,6 +95,7 @@ async fn restart(
     let pending_calls = task.tool_outcomes(&owner).await?;
     for candidate in &pending_calls {
         assert!(task.tool_result(&owner, candidate).await?.is_none());
+        assert!(task.tool_dispatch(&owner, candidate).await?.is_none());
     }
     let answers = pending
         .iter()
@@ -119,6 +121,8 @@ async fn restart(
         .unwrap();
     assert_eq!(no.reason, Some(ToolOutcomeReason::UserRejected));
     assert!(task.tool_result(&owner, no).await?.is_none());
+    assert!(task.tool_dispatch(&owner, no).await?.is_none());
+    assert!(task.tool_dispatch(&owner, &pending_calls[0]).await.is_err());
     assert!(task.tool_result(&owner, &pending_calls[0]).await?.is_none());
     assert!(task.tool_result(&Author::user("other"), yes).await.is_err());
     let mut wrong_origin = yes.clone();
@@ -129,6 +133,7 @@ async fn restart(
     wrong_effect.effect = ToolEffect::ReadOnly;
     for forged in [wrong_origin, wrong_tool, wrong_effect] {
         assert!(task.tool_result(&owner, &forged).await?.is_none());
+        assert!(task.tool_dispatch(&owner, &forged).await.is_err());
     }
     let result = task.tool_result(&owner, yes).await?.unwrap();
     assert_eq!(result.content, OUTPUT);
@@ -193,6 +198,13 @@ async fn check_recovered(
     );
     let again = restored.task_handle(thread, id).await?;
     assert_eq!(again.tool_result(owner, yes).await?.unwrap().reference, old);
+    let sent = again.tool_dispatch(owner, yes).await?.unwrap();
+    assert_eq!(sent.arguments, exact.arguments);
+    assert_eq!(sent.approved_by.as_ref(), Some(owner));
+    assert_eq!(sent.admission.allowed_by, stonetread::AllowedBy::Approval);
+    assert_eq!(sent.admission.retries, 0);
+    assert!(sent.connection.is_none() && sent.target.is_none());
+    assert_redacted(&format!("{sent:?}"));
     restored.archive_thread(thread).await?;
     assert_eq!(
         old.resolve(&original, Some(owner))
@@ -204,6 +216,7 @@ async fn check_recovered(
     let stranger = Author::user("another-reader");
     assert!(old.resolve(&original, Some(&stranger)).await.is_err());
     assert!(again.tool_result(&stranger, yes).await.is_err());
+    assert!(again.tool_dispatch(&stranger, yes).await.is_err());
     assert!(again.tool_outcomes(&stranger).await.is_err());
     let meta = original.tool_call(&yes.tool_call_id).await?.unwrap();
     assert_eq!(meta, exact.call);
@@ -230,6 +243,7 @@ async fn check_recovered(
         Ok(Some(_))
     ));
     assert!(original.relations().await.is_err());
+    assert!(again.tool_dispatch(owner, yes).await.is_err());
     Ok(())
 }
 
@@ -249,6 +263,13 @@ async fn unknown_is_not_a_successful_response() -> anyhow::Result<()> {
     let entry = task.tool_outcomes(&owner).await?.remove(0);
     assert_eq!(entry.reason, Some(ToolOutcomeReason::ResultUnknown));
     assert!(task.tool_result(&owner, &entry).await?.is_none());
+    let lost = task.tool_dispatch(&owner, &entry).await?.unwrap();
+    assert_eq!(lost.admission.allowed_by, stonetread::AllowedBy::Gate);
+    assert!(lost.approved_by.is_none());
+    assert_eq!(
+        lost.target,
+        Some(stonetread::ToolTarget::new("library", "north")?)
+    );
     let address = RunRef::standalone_child(task.snapshot().await?.instance_id, entry.run_id);
     let run = rt.run_handle(&address).await?;
     let metadata = run.tool_call(&entry.tool_call_id).await?.unwrap();
@@ -394,13 +415,18 @@ async fn toolset_membership_is_pinned_and_a_second_task_cannot_claim_the_call() 
     assert_eq!(verified.call.runs_on, RunsOn::Toolset);
     assert!(verified.content.contains(OUTPUT));
     assert!(!format!("{verified:?}").contains("private-account"));
+    let sent = first.tool_dispatch(&owner, &entry).await?.unwrap();
+    assert!(!format!("{sent:?}").contains("private-account"));
+    assert_eq!(sent.connection.unwrap().id(), "private-account");
     let second = rt
         .start_task(&thread, "desk", &owner, "two", "Other")
         .await?;
     second.wait().await?;
+    assert!(second.tool_dispatch(&owner, &entry).await.is_err());
     assert!(second.tool_result(&owner, &entry).await?.is_none());
     let mut wrong = entry.clone();
     wrong.toolset = None;
+    assert!(first.tool_dispatch(&owner, &wrong).await.is_err());
     assert!(first.tool_result(&owner, &wrong).await?.is_none());
     rt.delete_thread(&thread).await?;
     assert!(!matches!(

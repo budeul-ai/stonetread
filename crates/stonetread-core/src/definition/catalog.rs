@@ -192,7 +192,8 @@ impl AgentCatalogBuilder {
     /// Resolve a toolset per execution, including when resuming on another worker.
     /// Checking a definition does not call the provider. A skill can refer to individual
     /// `name__member` tools directly, without adding `name` to the agent's
-    /// ordinary toolsets. A definition cannot use the same source both ways.
+    /// ordinary toolsets. To also expose ordinary members of this provider,
+    /// explicitly select them in the toolset reference's `tools` list.
     pub fn toolset_provider<F, Fut, T>(self, name: impl Into<String>, f: F) -> Self
     where
         F: Fn(ToolsetRequest) -> Fut + Send + Sync + 'static,
@@ -437,7 +438,10 @@ impl AgentCatalog {
         b = self.bind_tools(s, b, &mut uses, runtime)?;
         b = self.bind_skills(s, b, &mut uses);
         for (i, r) in s.toolsets.iter().enumerate() {
-            if b.skill_sources().contains(r.name())
+            let mixed = b.skill_sources().contains_key(r.name());
+            let members = r.options().and_then(|v| v.tools.as_ref());
+            // Unbounded defaults would silently expose every skill-only member.
+            if (mixed && members.is_none())
                 || s.skills.iter().any(|skill| {
                     self.0.skills[skill.name()]
                         .toolset_names()
@@ -450,9 +454,13 @@ impl AgentCatalog {
                     r.name(),
                 ));
             }
-            if let Some(members) = r.options().and_then(|v| v.tools.as_ref()) {
+            if let Some(members) = members {
                 for member in members {
-                    if !uses.tools.insert(format!("{}__{member}", r.name())) {
+                    let name = format!("{}__{member}", r.name());
+                    if mixed {
+                        b.default_member(name.clone());
+                    }
+                    if !uses.tools.insert(name) && !mixed {
                         return Err(AgentSpecError::one(
                             format!("toolsets[{i}].tools"),
                             "DUPLICATE_TOOL",
@@ -477,7 +485,7 @@ impl AgentCatalog {
         }
         let agent = b.clone().build().map_err(AgentSpecError::invalid)?;
         for set in agent.toolsets() {
-            if b.skill_sources().contains(set.name()) && self.0.sets.contains_key(set.name()) {
+            if b.skill_sources().contains_key(set.name()) && self.0.sets.contains_key(set.name()) {
                 // A whole toolset bound to a skill must not supply a second
                 // implementation for another skill's dynamic member.
                 return Err(AgentSpecError::one(
@@ -567,12 +575,12 @@ impl AgentCatalog {
                     {
                         members.insert(member.into());
                     }
-                    if !b.skill_sources().contains(prefix) {
-                        if let Some(src) = self.0.sources.get(prefix) {
+                    if let Some(src) = self.0.sources.get(prefix) {
+                        if !b.skill_sources().contains_key(prefix) {
                             b = b.skill_toolset_source(src.clone());
-                        } else {
-                            b.reserve_skill_source(prefix);
                         }
+                    } else {
+                        b.reserve_skill_source(prefix).insert(member.to_owned());
                     }
                 }
             }
@@ -601,7 +609,11 @@ impl AgentCatalog {
         start: &RunStart,
     ) -> Result<AgentBuilder, ResolveError> {
         let ordinary = s.toolsets.iter().map(|r| (r.name(), Some(r)));
-        let scoped = b.skill_sources().iter().map(|name| (name.as_str(), None));
+        let scoped = b
+            .skill_sources()
+            .keys()
+            .filter(|name| !s.toolsets.iter().any(|r| r.name() == *name))
+            .map(|name| (name.as_str(), None));
         let pending = ordinary.chain(scoped).filter_map(|(name, reference)| {
             let Connection::Dynamic(f) = self.0.sets.get(name)? else {
                 return None;
@@ -640,7 +652,13 @@ impl AgentCatalog {
         });
         for (set, reference) in try_join_all(pending).await?.into_iter().flatten() {
             b = match reference {
-                Some(r) => b.toolset(narrow(set, r)),
+                Some(r) => {
+                    let mut bound = narrow(set, r);
+                    if let Some(members) = b.skill_sources().get(r.name()) {
+                        bound.additional.clone_from(members);
+                    }
+                    b.toolset(bound)
+                }
                 None => b.toolset(set),
             };
         }
@@ -654,6 +672,7 @@ fn narrow(inner: Set, r: &super::Reference<super::ToolsetRef>) -> Narrowed {
             .options()
             .and_then(|o| o.tools.as_ref())
             .map(|ts| ts.iter().cloned().collect()),
+        additional: BTreeSet::new(),
         approval: r.options().is_some_and(|o| o.approval),
     }
 }

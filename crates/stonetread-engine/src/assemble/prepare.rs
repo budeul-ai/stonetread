@@ -274,10 +274,11 @@ fn snapshot_tools(agent: &Agent, snapshot: &mut AgentSnapshot) {
         if agent.is_skill_candidate("", Some(&set.name)) {
             set.tools.retain(|tool| {
                 let name = format!("{}__{}", set.name, tool.name());
-                snapshot
-                    .skills
-                    .iter()
-                    .any(|skill| owns_tool(skill, &name, Some(&set.name)))
+                agent.is_default_member(&name)
+                    || snapshot
+                        .skills
+                        .iter()
+                        .any(|skill| owns_tool(skill, &name, Some(&set.name)))
             });
         }
     }

@@ -125,3 +125,153 @@ async fn durable_output_cursor_on_mysql() -> anyhow::Result<()> {
     };
     page_conversation(Runtime::builder().store(db.store())).await
 }
+
+async fn conversation_walk(builder: RuntimeBuilder) -> anyhow::Result<()> {
+    let runtime = builder
+        .model_provider(ScriptedProvider::new().then(
+            stonetread::testing::Reply::text("internal progress").and_call("lookup", json!({})),
+        ))
+        .agent(support::scripted_agent(
+            "guide",
+            vec![support::approval_tool("lookup")],
+        ))
+        .build()
+        .await?;
+    let by = Author::user("reader");
+    Box::pin(check_pages(&runtime, &by)).await?;
+    check_hidden_call(&runtime, &by).await?;
+    runtime.shutdown().await;
+    Ok(())
+}
+
+async fn check_pages(runtime: &Runtime, by: &Author) -> anyhow::Result<()> {
+    let thread = ThreadId::from("walk");
+    let first = runtime
+        .read_message_page(&thread, by, MessageCursor::after(0), 2)
+        .await?;
+    assert!(first.next.is_none() && first.messages.is_empty());
+    runtime
+        .append(
+            &thread,
+            [
+                Message::user("Q")
+                    .id("question")
+                    .metadata("ref", "map")
+                    .author("user:author"),
+                Message::assistant("A").in_context(false),
+                Message::user("private").for_agent("guide"),
+                Message::assistant("hidden").visible(false),
+                Message::assistant("partial").incomplete(true),
+                Message::reasoning("secret"),
+                Message::tool("id", "secret"),
+                Message::assistant("Z"),
+            ],
+        )
+        .await?;
+    let read = |cursor| runtime.read_message_page(&thread, by, cursor, 2);
+    let first = read(MessageCursor::after(0)).await?;
+    assert_eq!(first.messages.len(), 2);
+    assert_eq!(first.messages[0].metadata["ref"], "map");
+    assert_eq!(first.messages[0].seq, 1);
+    assert_eq!(first.messages[1].content, "A");
+    let latest = read(MessageCursor::before(u64::MAX)).await?;
+    assert_eq!(latest.messages.len(), 1);
+    assert_eq!(latest.messages[0].seq, 8);
+    let saved = serde_json::to_string(&latest.next.unwrap())?;
+    let cursor: MessageCursor = serde_json::from_str(&saved)?;
+    runtime.append(&thread, [Message::user("newer")]).await?;
+    for (tid, reader) in [
+        (ThreadId::from("other"), by.clone()),
+        (thread.clone(), Author::user("other")),
+    ] {
+        runtime.append(&tid, []).await?;
+        assert_eq!(
+            runtime
+                .read_message_page(&tid, &reader, cursor.clone(), 2)
+                .await
+                .unwrap_err()
+                .code(),
+            ErrorCode::InvalidArgument
+        );
+    }
+    let mut older = read(cursor.clone()).await?;
+    for _ in 0..2 {
+        assert!(older.messages.is_empty());
+        older = read(older.next.unwrap()).await?;
+    }
+    assert_eq!(older.messages, first.messages);
+    assert!(older.next.is_none());
+    let mut newer = read(first.next.unwrap()).await?;
+    for _ in 0..2 {
+        assert!(newer.messages.is_empty());
+        newer = read(newer.next.unwrap()).await?;
+    }
+    assert_eq!(newer.messages, latest.messages);
+    assert!(newer.next.is_none());
+    assert_eq!(read(MessageCursor::before(2)).await?.messages.len(), 1);
+    assert_eq!(
+        read(MessageCursor::after(8)).await?.messages[0].content,
+        "newer"
+    );
+    for bad in [MessageCursor::after(10), MessageCursor::before(0)] {
+        assert_eq!(
+            read(bad).await.unwrap_err().code(),
+            ErrorCode::InvalidArgument
+        );
+    }
+    for limit in [0, MAX_OUTPUT_PAGE_SCAN + 1] {
+        assert_eq!(
+            runtime
+                .read_message_page(&thread, by, cursor.clone(), limit)
+                .await
+                .unwrap_err()
+                .code(),
+            ErrorCode::InvalidArgument
+        );
+    }
+    runtime.delete_thread(&thread).await?;
+    assert_eq!(
+        read(cursor).await.unwrap_err().code(),
+        ErrorCode::ThreadDeleted
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn reader_bound_conversation_pages_on_memory() -> anyhow::Result<()> {
+    conversation_walk(Runtime::builder().store(MemoryStore::new())).await
+}
+
+#[cfg_attr(
+    not(stonetread_test_mysql),
+    ignore = "requires STONETREAD_TEST_MYSQL_URL"
+)]
+#[tokio::test]
+async fn reader_bound_conversation_pages_on_mysql() -> anyhow::Result<()> {
+    let Some(db) = stonetread_store::testing::TestDatabase::create("st_msg_paging").await else {
+        return Ok(());
+    };
+    conversation_walk(Runtime::builder().store(db.store())).await
+}
+
+async fn check_hidden_call(runtime: &Runtime, by: &Author) -> anyhow::Result<()> {
+    let thread = ThreadId::generate();
+    let request = RunRequest::new(&thread, "guide")
+        .requested_by(by)
+        .message(Message::user("help"));
+    let paused = runtime.run(request).await?.wait().await?;
+    assert_eq!(paused.pending_questions.len(), 1);
+    assert!(
+        runtime
+            .stored_messages(&thread)
+            .await?
+            .iter()
+            .any(|row| !row.tool_calls.is_empty())
+    );
+    let turns = runtime
+        .read_message_page(&thread, by, MessageCursor::after(0), 100)
+        .await?;
+    assert_eq!(turns.messages.len(), 1);
+    assert_eq!(turns.messages[0].content, "help");
+    Ok(())
+}

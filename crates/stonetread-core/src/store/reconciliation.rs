@@ -91,6 +91,25 @@ fn related_runs(first: &RunRecord, second: &RunRecord) -> bool {
         && second.request.subagent_parent.is_none()
 }
 
+impl QuestionRecord {
+    /// Bind an explicit approval to its original invocation. The reader
+    /// checks the requester's authority and the expected actor separately.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn approves_call(&self, original: &RunRecord, call: &ToolCallRecord) -> bool {
+        describes(self, original, call)
+            && call.run_id == original.run_id
+            && self.kind == QuestionKind::Approval
+            && self.question_id == QuestionId::for_call(&call.tool_call_id)
+            && self.status == QuestionStatus::Answered
+            && self.answered_at.is_some()
+            && self.answered_by.is_some()
+            && self.answer.as_ref().is_some_and(|a| {
+                Answer::from_stored(self.question_id.clone(), a.clone()).is_ok_and(|a| a.approves())
+            })
+    }
+}
+
 fn approved_once(
     original: &RunRecord,
     execution: &RunRecord,
@@ -113,14 +132,9 @@ fn approved_once(
     {
         return false;
     }
-    describes(approval, original, call)
-        && approval.kind == QuestionKind::Approval
-        && approval.question_id == QuestionId::for_call(&call.tool_call_id)
-        && approval.status == QuestionStatus::Answered
-        && approval.answered_at.is_some()
+    approval.approves_call(original, call)
         && approval.answer.as_ref() == Some(&Answer::approve(&approval.question_id).to_stored())
         && approval.body.account_owner.as_ref().unwrap_or(requester) == by
-        && call.run_id == original.run_id
         && call.retries == 0
         && call.grant_id.is_none()
         && ((!observation_only && by == requester)

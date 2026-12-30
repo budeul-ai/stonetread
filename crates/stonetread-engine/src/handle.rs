@@ -17,8 +17,8 @@ use crate::wait::Waiter;
 mod progress;
 pub use progress::RunProgress;
 mod results;
-pub use results::{RunToolOutcome, ToolResultRef, VerifiedToolResult};
-pub(crate) use results::{invocation_result, matches_call, task_result};
+pub use results::{RunToolOutcome, ToolDispatch, ToolResultRef, VerifiedToolResult};
+pub(crate) use results::{invocation_result, matches_call, task_dispatch, task_result};
 
 /// A run that exists. The run goes on whether or not this is kept.
 #[derive(Clone)]

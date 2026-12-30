@@ -2,8 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 use stonetread_core::{
-    Error, ErrorCode, ExecutionScope, MessageId, MessageQuery, Result, Role, Store, StoredMessage,
-    ThreadId,
+    Author, Error, ErrorCode, ExecutionScope, MessageId, MessageQuery, Result, Role, Store,
+    StoredMessage, ThreadId,
 };
 
 /// Maximum number of message sequence positions inspected in one output page.
@@ -112,11 +112,7 @@ pub(crate) async fn read_page(
     scan_limit: u32,
 ) -> Result<OutputPage> {
     thread_id.validate()?;
-    if !(1..=MAX_OUTPUT_PAGE_SCAN).contains(&scan_limit) {
-        return Err(Error::invalid_argument(format!(
-            "output page scan limit must be between 1 and {MAX_OUTPUT_PAGE_SCAN}"
-        )));
-    }
+    validate_limit(scan_limit)?;
     if let Some(cursor) = cursor
         && (&cursor.thread_id != thread_id || cursor.after_seq > cursor.through_seq)
     {
@@ -138,28 +134,15 @@ pub(crate) async fn read_page(
     // Conversation message sequences are gap-free and retained until thread deletion.
     // Restrict the source range before filtering, so a hidden-only page still advances.
     let end = after.saturating_add(u64::from(scan_limit)).min(through);
-    let messages = if after == end {
-        Vec::new()
-    } else {
-        let query = MessageQuery::new(&scope)
-            .after_seq(after)
-            .through_seq(end)
-            .visible_only()
-            .roles([Role::Assistant]);
-        let records = store.messages(&query).await?;
-        // Deletion can purge this range between the head read and the message read.
-        // Losing the source must not look like a successfully scanned empty page.
-        message_head(store, &scope).await?;
-        records
-            .into_iter()
-            .filter(|row| !row.message.incomplete && !row.message.content.trim().is_empty())
-            .map(|row| OutputMessage {
-                seq: row.seq,
-                id: row.message.id,
-                text: row.message.content,
-            })
-            .collect()
-    };
+    let messages = visible_records(store, &scope, after, end, [Role::Assistant])
+        .await?
+        .into_iter()
+        .map(|row| OutputMessage {
+            seq: row.seq,
+            id: row.message.id,
+            text: row.message.content,
+        })
+        .collect();
     Ok(OutputPage {
         messages,
         cursor: OutputCursor {
@@ -182,4 +165,160 @@ async fn message_head(store: &dyn Store, scope: &ExecutionScope) -> Result<u64> 
         ));
     }
     Ok(thread.last_message_seq)
+}
+
+fn validate_limit(scan_limit: u32) -> Result<()> {
+    if !(1..=MAX_OUTPUT_PAGE_SCAN).contains(&scan_limit) {
+        return Err(Error::invalid_argument(format!(
+            "output page scan limit must be between 1 and {MAX_OUTPUT_PAGE_SCAN}"
+        )));
+    }
+    Ok(())
+}
+
+async fn visible_records(
+    store: &dyn Store,
+    scope: &ExecutionScope,
+    after: u64,
+    end: u64,
+    roles: impl IntoIterator<Item = Role>,
+) -> Result<Vec<StoredMessage>> {
+    if after >= end {
+        return Ok(Vec::new());
+    }
+    let query = MessageQuery::new(scope)
+        .after_seq(after)
+        .through_seq(end)
+        .visible_only()
+        .roles(roles);
+    let mut records = store.messages(&query).await?;
+    // Deletion can purge this range between the head read and the message read.
+    // Losing the source must not look like a successfully scanned empty page.
+    message_head(store, scope).await?;
+    let mut previous = after;
+    for row in &records {
+        if row.seq <= previous || row.seq > end {
+            return Err(Error::store("unexpected conversation message position"));
+        }
+        previous = row.seq;
+    }
+    records.retain(|row| {
+        row.visible
+            && row.for_agent.is_none()
+            && query.roles.contains(&row.role)
+            && !row.incomplete
+            && !row.content.trim().is_empty()
+    });
+    Ok(records)
+}
+
+/// A forward or backward walk over one conversation. Persist only on the host.
+/// Continuing a page checks the thread and reader and keeps the original upper bound.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct MessageCursor {
+    position: Position,
+    snapshot: Option<Snapshot>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+enum Position {
+    After(u64),
+    Before(u64),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+struct Snapshot {
+    thread: ThreadId,
+    reader: String,
+    head: u64,
+}
+
+impl MessageCursor {
+    /// Walk toward newer messages, excluding `seq`. Start at zero for the oldest page.
+    #[must_use]
+    pub fn after(seq: u64) -> Self {
+        Self {
+            position: Position::After(seq),
+            snapshot: None,
+        }
+    }
+
+    /// Walk toward older messages, excluding `seq`. Use `u64::MAX` for the newest page.
+    #[must_use]
+    pub fn before(seq: u64) -> Self {
+        Self {
+            position: Position::Before(seq),
+            snapshot: None,
+        }
+    }
+}
+
+/// A page of completed user and assistant messages for the trusted host.
+/// Host metadata can be private. Project only authorized fields to a client.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MessagePage {
+    /// Ascending source order even when walking backward.
+    pub messages: Vec<StoredMessage>,
+    /// The next source range, including when this page contains no readable messages.
+    pub next: Option<MessageCursor>,
+}
+
+pub(crate) async fn message_page(
+    store: &dyn Store,
+    thread: &ThreadId,
+    by: &Author,
+    cursor: MessageCursor,
+    scan_limit: u32,
+) -> Result<MessagePage> {
+    thread.validate()?;
+    by.validate()?;
+    validate_limit(scan_limit)?;
+    let scope = ExecutionScope::from(thread);
+    let head = match message_head(store, &scope).await {
+        Err(e) if e.code() == ErrorCode::ThreadNotFound && cursor.snapshot.is_none() => 0,
+        result => result?,
+    };
+    let snapshot = cursor.snapshot.unwrap_or_else(|| Snapshot {
+        thread: thread.clone(),
+        reader: by.id().to_owned(),
+        head,
+    });
+    if snapshot.thread != *thread || snapshot.reader != by.id() || snapshot.head > head {
+        return Err(Error::invalid_argument("invalid conversation page cursor"));
+    }
+    let size = u64::from(scan_limit);
+    let (after, end, next) = match cursor.position {
+        Position::After(seq) if seq <= snapshot.head => {
+            let end = seq.saturating_add(size).min(snapshot.head);
+            (
+                seq,
+                end,
+                (end < snapshot.head).then_some(Position::After(end)),
+            )
+        }
+        Position::Before(seq) if seq > 0 => {
+            let end = (seq - 1).min(snapshot.head);
+            let after = end.saturating_sub(size);
+            (
+                after,
+                end,
+                (after > 0).then_some(Position::Before(after + 1)),
+            )
+        }
+        _ => {
+            return Err(Error::invalid_argument(
+                "invalid conversation page boundary",
+            ));
+        }
+    };
+    let mut messages =
+        visible_records(store, &scope, after, end, [Role::User, Role::Assistant]).await?;
+    messages.retain(|row| row.tool_calls.is_empty());
+    Ok(MessagePage {
+        messages,
+        next: next.map(|position| MessageCursor {
+            position,
+            snapshot: Some(snapshot),
+        }),
+    })
 }

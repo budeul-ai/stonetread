@@ -62,7 +62,7 @@ metadata:
 ---
 ```
 
-사용자마다 다른 연결을 써야 한다면 [`AgentCatalog`에 등록한 동적 공급자](../design/agent-definitions.md#skill에서-실행별-도구를-직접-참조하기)를 사용할 수 있다. Agent는 해당 Skill을 선택하고, Skill은 `calendar__next_slot`처럼 필요한 멤버를 참조한다. 같은 공급자를 Agent의 기본 `toolsets`나 고정 후보 목록에 중복 등록하지 않는다.
+사용자마다 다른 연결을 써야 한다면 [`AgentCatalog`에 등록한 동적 공급자](../design/agent-definitions.md#skill에서-실행별-도구를-직접-참조하기)를 사용할 수 있다. Agent는 해당 Skill을 선택하고, Skill은 `calendar__next_slot`처럼 필요한 멤버를 참조한다. 같은 공급자의 일부 도구를 상시 제공하려면 Agent의 `toolsets`에서 `tools`로 기본 멤버를 지정한다. 기본 목록과 활성 Skill에 모두 들어 있는 멤버는 한 번만 노출된다.
 
 ## SkillToolset에 회의록 양식 Tool 연결하기
 

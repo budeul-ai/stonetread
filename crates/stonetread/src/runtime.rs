@@ -1167,6 +1167,27 @@ impl Runtime {
         crate::output::public_message(self.inner.store.as_ref(), thread_id, id.into()).await
     }
 
+    /// Read visible user and assistant text, with source metadata, for a trusted host.
+    /// The application must authorize `by` for this thread on every read, then apply
+    /// its disclosure policy. The reader ID scopes continuation cursors only. Neither a
+    /// cursor nor a thread ID establishes membership in the application.
+    ///
+    /// Use [`crate::MessageCursor::after`] or [`crate::MessageCursor::before`] to start.
+    /// Each page scans 1 to [`crate::MAX_OUTPUT_PAGE_SCAN`] source positions, omitting
+    /// incomplete, empty, agent-only and tool-call messages. Follow `next` even after
+    /// an empty page. Both directions return messages in ascending order. A new
+    /// conversation is empty, and deleting one invalidates reads.
+    pub async fn read_message_page(
+        &self,
+        thread: &ThreadId,
+        by: &Author,
+        cursor: crate::MessageCursor,
+        scan_limit: u32,
+    ) -> Result<crate::MessagePage> {
+        self.open()?;
+        crate::output::message_page(self.inner.store.as_ref(), thread, by, cursor, scan_limit).await
+    }
+
     /// Reads committed public assistant text in a conversation the application has authorized.
     ///
     /// Start with `None`. Pass the returned cursor to continue through the same snapshot;
