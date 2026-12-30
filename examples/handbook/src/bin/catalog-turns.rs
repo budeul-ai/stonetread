@@ -104,6 +104,13 @@ impl Desk {
             .roles
             .update(update, &original.revision, &editor)
             .await?;
+        // The editor can inspect the original role without changing the next reader's role.
+        let edition = self
+            .roles
+            .get_revision(&original.spec.key, &original.revision)
+            .await?
+            .context("initial revision")?;
+        ensure!(edition.spec == Some(original.spec) && edition.changed_by == editor.id());
         let second = rt
             .start_task_with(
                 &east,

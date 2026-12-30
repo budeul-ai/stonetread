@@ -83,6 +83,55 @@ async fn test_runtime(
     Ok((rt, runtime_store, model))
 }
 
+async fn check_revision(store: &dyn AgentStore, version: &StoredAgent) -> anyhow::Result<()> {
+    let row = store
+        .get_revision(&version.spec.key, &version.revision)
+        .await?
+        .expect("edition");
+    assert_eq!(row.revision, version.revision);
+    assert_eq!(row.spec.as_ref(), Some(&version.spec));
+    Ok(())
+}
+
+async fn check_retired(
+    store: &dyn AgentStore,
+    key: &AgentKey,
+    editor: &Author,
+) -> anyhow::Result<()> {
+    let history = store.history(key, None, 10).await?;
+    assert_eq!(history.len(), 3);
+    assert!(history[0].spec.is_none());
+    assert_eq!(history[1].changed_by, editor.id());
+    assert_eq!(store.history(key, Some("2"), 10).await?[0].revision, "1");
+    for row in history {
+        let found = store
+            .get_revision(key, &row.revision)
+            .await?
+            .expect("stored revision");
+        assert_eq!(found.key, *key);
+        assert_eq!(found.revision, row.revision);
+        assert_eq!(found.spec, row.spec);
+        assert_eq!(found.changed_by, row.changed_by);
+        assert_eq!(found.changed_at, row.changed_at);
+    }
+    assert!(store.get_revision(&"another".into(), "1").await?.is_none());
+    assert!(store.get_revision(key, "4").await?.is_none());
+    assert!(
+        store
+            .get_revision(key, &u64::MAX.to_string())
+            .await?
+            .is_none()
+    );
+    for invalid in ["", "0", "01", "-1", "v1", "18446744073709551616"] {
+        let error = store
+            .get_revision(key, invalid)
+            .await
+            .expect_err("invalid revision");
+        assert_eq!(error.code(), ErrorCode::InvalidArgument);
+    }
+    Ok(())
+}
+
 async fn lifecycle(store: impl AgentStore, reader: impl AgentSource) -> anyhow::Result<()> {
     let (rt, runtime_store, model) = test_runtime(reader).await?;
     let key = AgentKey::from("devops");
@@ -143,6 +192,8 @@ async fn lifecycle(store: impl AgentStore, reader: impl AgentSource) -> anyhow::
     };
     assert_eq!(stale.code(), ErrorCode::AgentRevisionConflict);
     assert_eq!(next.revision, "2");
+    check_revision(mounted.as_ref(), &one).await?;
+    check_revision(mounted.as_ref(), &next).await?;
     assert_eq!(store.list(None, 1).await?, [next]);
     assert_eq!(
         store.list(Some(&key), 5).await?,
@@ -168,11 +219,7 @@ async fn lifecycle(store: impl AgentStore, reader: impl AgentSource) -> anyhow::
             .map_err(stonetread::Error::from)?
             .is_none()
     );
-    let history = store.history(&key, None, 10).await?;
-    assert_eq!(history.len(), 3);
-    assert!(history[0].spec.is_none());
-    assert_eq!(history[1].changed_by, editor.id());
-    assert_eq!(store.history(&key, Some("2"), 10).await?[0].revision, "1");
+    check_retired(mounted.as_ref(), &key, &editor).await?;
     assert_eq!(
         store.create(v1, &editor).await.expect_err("retired").code(),
         ErrorCode::AgentAlreadyExists
@@ -442,7 +489,7 @@ fn toolset_inventory_applies_the_approval_override_only_to_open_rules() -> anyho
 
 #[tokio::test]
 async fn toolset_providers_preserve_identity_and_recheck_approval() -> anyhow::Result<()> {
-    for change in ["none", "account", "remove", "delete"] {
+    for change in ["none", "instructions", "account", "remove", "delete"] {
         let calls = Arc::new(AtomicUsize::new(0));
         let connects = Arc::new(AtomicUsize::new(0));
         let c = calls.clone();
@@ -477,7 +524,7 @@ async fn toolset_providers_preserve_identity_and_recheck_approval() -> anyhow::R
             "key: devops\nmodel: balanced\ninstructions: hello\ntoolsets: [{use: github, tools: [search], approval: true}]",
         )?;
         let me = Author::user("me");
-        agents.create(rt.check_agent(draft).await?, &me).await?;
+        let initial = agents.create(rt.check_agent(draft).await?, &me).await?;
         assert_eq!(connects.load(Ordering::SeqCst), 0);
         let t = ThreadId::from("approval");
         let run = rt
@@ -494,14 +541,21 @@ async fn toolset_providers_preserve_identity_and_recheck_approval() -> anyhow::R
         };
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         assert_eq!(model.requests()[0].tool_names(), ["github__search"]);
-        if change == "remove" {
+        if matches!(change, "instructions" | "remove") {
+            let mut revised = spec("updated instructions");
+            if change == "instructions" {
+                revised.toolsets.clone_from(&initial.spec.toolsets);
+            }
             agents
-                .update(rt.check_agent(spec("changed")).await?, "1", &me)
+                .update(rt.check_agent(revised).await?, "1", &me)
                 .await?;
         }
         if change == "delete" {
             agents.delete(&AgentKey::from("devops"), "1", &me).await?;
         }
+        // Inspecting the original edition cannot reinstate a retired tool or agent.
+        check_revision(&agents, &initial).await?;
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
         let result = rt
             .answer(
                 &t,
@@ -518,7 +572,17 @@ async fn toolset_providers_preserve_identity_and_recheck_approval() -> anyhow::R
         } else {
             assert_eq!(result.text(), "finished");
         }
-        assert_eq!(calls.load(Ordering::SeqCst), usize::from(change == "none"));
+        if change == "instructions" {
+            assert!(
+                model.requests()[1]
+                    .instructions()
+                    .contains("updated instructions")
+            );
+        }
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            usize::from(matches!(change, "none" | "instructions"))
+        );
         rt.shutdown().await;
     }
     Ok(())

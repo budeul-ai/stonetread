@@ -265,6 +265,7 @@ pub trait AgentStore: AgentSource {
     fn delete(&self, key: &AgentKey, expected: &str, by: &Author) -> …<()>;
     fn list(&self, after: Option<&AgentKey>, limit: u32) -> …<Vec<StoredAgent>>;
     fn history(&self, key: &AgentKey, before: Option<&str>, limit: u32) -> …<Vec<AgentRevision>>;
+    fn get_revision(&self, key: &AgentKey, revision: &str) -> …<Option<AgentRevision>>;
 }
 ```
 
@@ -273,6 +274,18 @@ pub trait AgentStore: AgentSource {
 - 이미 사용한 키는 삭제 후에도 `AGENT_ALREADY_EXISTS`를 돌려준다. 기억한 승인이 다른 Agent에 이전되는 일을 막는다. 파일과 앱 저장소에서도 같은 실행 키를 다른 주체에게 재할당하지 않는다. `list`와 `history`는 1~100건을 받는다. 목록은 키 오름차순, 이력은 버전 내림차순이다.
 - `Store`와 별도의 트레이트로 둔다. `Store`를 직접 구현한 앱이 이 기능 때문에 코드를 고칠 필요가 없다.
 - 소유자나 조직은 저장하지 않는다. 여러 조직이 쓰는 앱은 키에 조직을 포함하거나(`acme.devops`) 앱의 테이블로 `AgentSource`를 구현한다.
+
+변경 이력에서 특정 판본 하나를 읽으려면 앱이 먼저 이력 열람 권한을 확인한다. Rust에서는 `agents.get_revision(&key, "2").await?`, Python에서는 `await agents.get_revision(key, "2")`를 사용한다.
+
+| 조회 결과 | 의미 |
+|---|---|
+| `AgentRevision`에 `spec`이 있다 | 그때 발행한 정의, 변경자와 변경 시각 |
+| `AgentRevision`의 `spec`이 `None`이다 | 해당 판본에서 정의를 삭제했다 |
+| 결과가 `None`이다 | 해당 키 또는 판본이 없다 |
+
+메모리와 MySQL은 양의 십진수 형식의 판본을 직접 조회한다. 예를 들어 `"01"`은 입력 오류다. 사용자 저장소의 기본 구현은 `history`를 넘겨 가며 판본 문자열이 정확히 일치하는 행을 찾는다. 저장소가 단건 조회를 지원하면 `get_revision`을 재정의할 수 있다.
+
+이전 판본을 읽어도 현재 정의와 승인 규칙은 바뀌지 않는다. 삭제 전 정의도 이력에서 열람할 수 있다. 실행에는 [정의 변경과 재검사 규칙](#changes)이 적용된다. [자료실 예제](https://github.com/budeul-ai/stonetread/blob/main/examples/handbook/src/bin/catalog-turns.rs)는 편집자가 이전 판본을 조회한 뒤 독자의 다음 작업에 새 판본이 쓰이는지 확인한다.
 
 MySQL은 `0010_agents.sql`에 표 두 개를 추가한다. 키와 문자 집합은 `0009_agent_teams.sql`의 방식을 따른다.
 

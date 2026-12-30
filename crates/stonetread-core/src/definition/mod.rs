@@ -1,6 +1,8 @@
 //! Serializable agent definitions and storage contracts. No credentials or executable code.
 mod catalog;
 mod narrow;
+#[cfg(test)]
+mod revision_tests;
 mod spec;
 use crate::{AgentKey, Author, ResolveError, Result};
 pub use catalog::*;
@@ -109,4 +111,43 @@ pub trait AgentStore: AgentSource {
         before: Option<&'a str>,
         limit: u32,
     ) -> BoxFuture<'a, Result<Vec<AgentRevision>>>;
+
+    /// Read one historical revision by its exact key and revision ID, including
+    /// retired definitions. A deletion has no spec. A missing revision returns
+    /// `None`. The host authorizes history access separately from execution.
+    ///
+    /// Custom stores can override this lookup. The default walks [`Self::history`]
+    /// with exclusive cursors, treating each revision ID as an opaque string.
+    fn get_revision<'a>(
+        &'a self,
+        key: &'a AgentKey,
+        revision: &'a str,
+    ) -> BoxFuture<'a, Result<Option<AgentRevision>>> {
+        Box::pin(async move {
+            key.validate()?;
+            if revision.is_empty() {
+                return Err(crate::Error::invalid_argument("empty agent revision"));
+            }
+            let mut seen = std::collections::BTreeSet::new();
+            let mut before = None;
+            loop {
+                let page = self.history(key, before.as_deref(), 100).await?;
+                let Some(last) = page.last() else {
+                    return Ok(None);
+                };
+                before = Some(last.revision.clone());
+                if last.revision.is_empty() || !seen.insert(last.revision.clone()) {
+                    return Err(crate::Error::store("invalid agent history cursor"));
+                }
+                for row in page {
+                    if row.key != *key || row.spec.as_ref().is_some_and(|s| s.key != *key) {
+                        return Err(crate::Error::store("agent history key mismatch"));
+                    }
+                    if row.revision == revision {
+                        return Ok(Some(row));
+                    }
+                }
+            }
+        })
+    }
 }

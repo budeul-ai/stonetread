@@ -141,6 +141,20 @@ impl AgentSource for MysqlAgents {
     }
 }
 type Row = (u64, Option<Json<AgentSpec>>, Vec<u8>, time::OffsetDateTime);
+
+fn decode_revision(key: &AgentKey, (n, spec, by, at): Row) -> Result<AgentRevision> {
+    if spec.as_ref().is_some_and(|value| value.key != *key) {
+        return Err(Error::store("agent history key mismatch"));
+    }
+    Ok(AgentRevision {
+        key: key.clone(),
+        revision: n.to_string(),
+        spec: spec.map(|v| v.0),
+        changed_by: String::from_utf8(by).map_err(|_| Error::store("invalid definition author"))?,
+        changed_at: at.into(),
+    })
+}
+
 impl AgentStore for MysqlAgents {
     fn create<'a>(&'a self, agent: CheckedAgent, by: &'a Author) -> StoreFuture<'a, StoredAgent> {
         Box::pin(async move { self.save(agent, None, by).await })
@@ -211,17 +225,46 @@ impl AgentStore for MysqlAgents {
             .await
             .map_err(store_failed)?;
             rows.into_iter()
-                .map(|(n, spec, by, at)| {
-                    Ok(AgentRevision {
-                        key: key.clone(),
-                        revision: n.to_string(),
-                        spec: spec.map(|v| v.0),
-                        changed_by: String::from_utf8(by)
-                            .map_err(|_| Error::store("invalid definition author"))?,
-                        changed_at: at.into(),
-                    })
-                })
+                .map(|row| decode_revision(key, row))
                 .collect()
         })
+    }
+    fn get_revision<'a>(
+        &'a self,
+        key: &'a AgentKey,
+        id: &'a str,
+    ) -> StoreFuture<'a, Option<AgentRevision>> {
+        Box::pin(async move {
+            key.validate()?;
+            let row: Option<Row> = sqlx::query_as(
+                "SELECT revision,spec,changed_by,changed_at FROM st_agent_revisions
+                 WHERE agent_key=? AND revision=?",
+            )
+            .bind(key.as_str().as_bytes())
+            .bind(revision(id)?)
+            .fetch_optional(&self.0.pool)
+            .await
+            .map_err(store_failed)?;
+            row.map(|r| decode_revision(key, r)).transpose()
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AgentSpec, Json, decode_revision};
+
+    #[test]
+    fn imported_history_must_match_the_record_key() {
+        let spec = AgentSpec::from_yaml("key: wrong\nmodel: local\ninstructions: help")
+            .expect("valid definition");
+        let row = (
+            1,
+            Some(Json(spec)),
+            b"editor".to_vec(),
+            time::OffsetDateTime::UNIX_EPOCH,
+        );
+        let err = decode_revision(&"guide".into(), row).expect_err("wrong key");
+        assert_eq!(err.code(), stonetread_core::ErrorCode::StoreFailed);
     }
 }
