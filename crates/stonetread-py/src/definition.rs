@@ -216,7 +216,7 @@ struct Candidate {
     description: Option<String>,
 }
 
-fn run_definition(value: Bound<'_, PyAny>) -> PyResult<Option<RunDefinition>> {
+fn run_definition(value: &Bound<'_, PyAny>) -> PyResult<Option<RunDefinition>> {
     if value.is_none() {
         return Ok(None);
     }
@@ -248,7 +248,7 @@ impl AgentSource for Source {
                 move |py| PyTuple::new(py, [convert::run_start_to_py(py, &start)?]),
                 |_, result| {
                     result
-                        .and_then(run_definition)
+                        .and_then(|value| run_definition(&value))
                         .map_err(|_| ResolveError::new("invalid run definition"))
                 },
             )
