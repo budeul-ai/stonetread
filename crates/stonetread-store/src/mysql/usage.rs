@@ -55,7 +55,7 @@ async fn tasks(
 ) -> Res<()> {
     let root = task_id.map(TeamLink::root_of);
     let tasks = sqlx::query(
-        "SELECT t.active, j.task_id, j.root_id, j.parent_id, j.instance_id, j.agent, j.task_status \
+        "SELECT (t.active AND t.state->'$.settled_at_ms' IS NULL) AS active, j.task_id, j.root_id, j.parent_id, j.instance_id, j.agent, j.task_status \
          FROM st_agent_teams t JOIN JSON_TABLE(t.state, '$.jobs.*.view' COLUMNS ( \
              task_id VARCHAR(128) PATH '$.id', root_id VARCHAR(128) PATH '$.root_id', \
              parent_id VARCHAR(128) PATH '$.parent_id', instance_id VARCHAR(128) PATH '$.instance_id', \

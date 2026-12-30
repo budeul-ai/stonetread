@@ -237,9 +237,14 @@ pub struct StoredAgent {
 }
 
 pub trait AgentSource: Send + Sync + 'static {
-    /// 실행을 시작, 재개, 인계할 때마다 호출한다. 없으면 `None`.
+    /// 발행 검사와 단건 조회에 쓴다. 없으면 `None`.
     fn get<'a>(&'a self, key: &'a AgentKey)
         -> BoxFuture<'a, Result<Option<StoredAgent>, ResolveError>>;
+
+    /// 실행할 정의와 그 정의가 직접 위임할 수 있는 후보를 함께 읽는다.
+    fn get_for_run<'a>(&'a self, start: &'a RunStart) -> RunDefinitionRead<'a> {
+        Box::pin(async move { Ok(self.get(start.agent()).await?.map(Into::into)) })
+    }
 
     /// `RuntimeBuilder::build()`가 미리 검사할 정의. DB 저장소는 빈 목록을 돌려준다.
     fn preloaded(&self) -> Vec<StoredAgent> { Vec::new() }
@@ -250,9 +255,18 @@ pub trait AgentSource: Send + Sync + 'static {
 | --- | --- |
 | `AgentDir::open(path)` | 정의를 저장소에서 관리하고 앱과 함께 배포한다. 폴더 바로 아래의 `.yaml`, `.yml`, `.json`을 읽는다. 하나라도 틀리면 앱이 시작되지 않는다. Rust는 `dir.reload(&runtime).await?`, Python은 `await directory.reload(runtime)`으로 교체한다. 새 집합 전체의 검사에 실패하면 기존 집합을 유지한다. |
 | `MysqlStore::agents()`, `MemoryStore::agents()`, `MemoryAgents` | 실행 중에 사용자가 정의를 만들고 고친다. |
-| 앱의 구현 | 조직별 테이블이나 게시 절차가 이미 있다. `get` 하나만 구현한다. |
+| 앱의 구현 | 조직별 테이블이나 게시 절차가 이미 있다. `get` 하나로 시작할 수 있다. |
 
-실행할 때마다 `get`을 호출하고 프레임워크는 결과를 캐시하지 않는다. 그래서 정의를 바꾸면 다음 실행부터 적용된다. 읽기가 부담되는 앱은 자신의 `AgentSource`에서 캐시한다.
+실행을 시작하거나 재개할 때 `get_for_run`을 호출한다. 기본 구현은 `get`으로 실행할 정의를 읽고, 런타임이 동적 후보를 하나씩 조회한다. `check_agent`와 `lookup_agent`는 실행용 콜백을 부르지 않는다.
+
+#### 직접 위임 후보를 함께 읽기 {#candidate-batch}
+
+이미 허용한 후보 목록이 있는 소스는 `get_for_run`에서 `RunDefinition { agent, candidates: Some(rows) }`를 반환한다. 해안 안내소의 [실행 예제](https://github.com/budeul-ai/stonetread/blob/main/examples/handbook/src/bin/candidate-roster.rs)는 두 후보의 설명을 제공한 뒤 실제로 선택한 담당자만 실행한다.
+
+- `rows`에는 동적 직접 후보마다 `CandidateRef { key, revision, description }`을 하나씩 넣는다. 정적으로 등록한 Agent와 손자는 제외한다. 부모에 위임 설명이 있으면 `CandidateRef::new(key, revision)`으로 충분하다.
+- 결과 순서와 관계없이 부모가 정한 순서·설명·문맥·시간 제한을 사용한다. 부모가 생략한 설명만 후보에서 가져온다. 키 누락·중복·추가, 잘못된 판본, 오류, 시간 초과가 발생하면 실행 준비를 중단한다. `candidates: None`만 기존 개별 조회를 요청한다.
+- 후보 판본은 원본에서 확인한 참조다. 다음 실행의 권한이나 판본을 고정하지 않는다. 자식 실행과 재개 때 다시 `get_for_run`으로 정의를 읽고 정책과 연결을 검사한다. 고정 판본을 요구하는 앱은 호스트가 결정한 실행 키와 승인 범위를 자식 실행에서도 확인한다.
+- 내장 MySQL 소스는 실행할 정의를 읽고, 후보가 있으면 키·판본·설명만 한 번에 추가로 읽는다. 메모리와 파일 소스는 한 번의 읽기에서 직접 후보 요약을 얻는다. 런타임은 다른 실행과 후보 캐시를 공유하지 않는다.
 
 `AgentDir`의 버전은 JSON으로 바꾼 정의의 SHA-256이고, DB 저장소의 버전은 1부터 늘어나는 정수다.
 
@@ -266,6 +280,7 @@ pub trait AgentStore: AgentSource {
     fn list(&self, after: Option<&AgentKey>, limit: u32) -> …<Vec<StoredAgent>>;
     fn history(&self, key: &AgentKey, before: Option<&str>, limit: u32) -> …<Vec<AgentRevision>>;
     fn get_revision(&self, key: &AgentKey, revision: &str) -> …<Option<AgentRevision>>;
+    fn active_revisions(&self, pins: &[(AgentKey, String)]) -> …<Vec<Option<StoredAgent>>>;
 }
 ```
 
@@ -274,6 +289,8 @@ pub trait AgentStore: AgentSource {
 - 이미 사용한 키는 삭제 후에도 `AGENT_ALREADY_EXISTS`를 돌려준다. 기억한 승인이 다른 Agent에 이전되는 일을 막는다. 파일과 앱 저장소에서도 같은 실행 키를 다른 주체에게 재할당하지 않는다. `list`와 `history`는 1~100건을 받는다. 목록은 키 오름차순, 이력은 버전 내림차순이다.
 - `Store`와 별도의 트레이트로 둔다. `Store`를 직접 구현한 앱이 이 기능 때문에 코드를 고칠 필요가 없다.
 - 소유자나 조직은 저장하지 않는다. 여러 조직이 쓰는 앱은 키에 조직을 포함하거나(`acme.devops`) 앱의 테이블로 `AgentSource`를 구현한다.
+
+활성 상태인 여러 키의 지정 판본 본문이 필요하면 Rust의 `agents.active_revisions(&pins).await?` 또는 Python의 `await agents.active_revisions([("desk", "2"), ("guide", "1")])`를 쓴다. 각 입력 쌍에 같은 순서로 답하며, 반복한 입력도 유지한다. 키가 삭제됐거나 해당 판본이 없으면 그 자리는 `None`이다. 내장 MySQL은 한 문장에서 활성 상태와 정확한 판본을 함께 조회한다. 사용자 저장소의 기본 구현은 키별로 `get`과 필요할 때 `get_revision`을 호출하므로 여러 키가 같은 시점의 상태라는 보장은 없다.
 
 변경 이력에서 특정 판본 하나를 읽으려면 앱이 먼저 이력 열람 권한을 확인한다. Rust에서는 `agents.get_revision(&key, "2").await?`, Python에서는 `await agents.get_revision(key, "2")`를 사용한다.
 
@@ -346,7 +363,7 @@ async def add_project(start: RunStart, agent: StoredAgent) -> AgentLayer:
 실행을 시작하면 아래 순서로 Agent를 만든다.
 
 1. 코드로 등록한 Agent 중에 키가 같은 것이 있으면 그것을 쓴다.
-2. `AgentSource::get`을 부른다. 없으면 `AGENT_NOT_FOUND`다.
+2. `AgentSource::get_for_run`을 부른다. 없으면 `AGENT_NOT_FOUND`다.
 3. 도구, Skill, 모델 별칭과 하위 Agent를 확인한다. 앱의 `agent_policy(start, uses)`가 있으면 현재 실행 권한을 확인한다.
 4. `agent_layer`를 적용한다. 사용 대상이 바뀌면 권한을 다시 확인한다. 연결 함수를 동시에 호출하고 `AgentBuilder::build()`를 부른다.
 5. 이후 과정은 지금과 같다. 실행 기록의 `AgentSnapshot`에 `definition_revision`을 남긴다.
@@ -439,7 +456,7 @@ runtime = Runtime(
 ```
 
 - `connect_github`과 `agent_layer`는 일반 함수와 `async` 함수를 모두 받는다. 앱의 이벤트 루프에서 실행하는 기존 `agent_resolver`의 방식을 쓴다.
-- 앱이 만드는 `AgentSource`는 `async def get(self, key: str) -> StoredAgent | None`만 구현한다.
+- 앱이 만드는 `AgentSource`는 `async def get(self, key: str) -> StoredAgent | None`을 구현한다. `async def get_for_run(self, start: RunStart) -> RunDefinition | None`을 추가하면 직접 후보를 함께 제공할 수 있다. 예를 들어 `RunDefinition(desk, [CandidateRef("guide", "1", "안내")])`를 반환한다.
 - 검사 오류는 `AgentSpecError`로 나오고 `issues` 목록을 가진다.
 
 ## 구현 범위와 검증 기준 {#phases}

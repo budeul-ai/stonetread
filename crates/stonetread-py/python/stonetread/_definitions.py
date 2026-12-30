@@ -14,6 +14,23 @@ from ._records import Author, Instruction, RunStart
 MemoryAgents = AgentStore
 
 
+@dataclass(frozen=True, slots=True)
+class CandidateRef:
+    """Direct candidate for this assembly. Its revision does not pin a later run."""
+
+    key: str
+    revision: str
+    description: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class RunDefinition:
+    """Return from an optional async get_for_run(start: RunStart) method."""
+
+    agent: StoredAgent
+    candidates: Sequence[CandidateRef] | None = None
+
+
 class AgentSource(Protocol):
     async def get(self, key: str) -> StoredAgent | None: ...
 

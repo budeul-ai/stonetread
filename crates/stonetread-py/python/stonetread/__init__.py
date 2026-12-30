@@ -5,7 +5,7 @@ the background. It starts runs, answers questions, and streams each thread's eve
 """
 
 from . import tools, a2ui
-from ._definitions import AgentLayer, AgentSource, AgentRevision, ToolsetRequest, MemoryAgents, AgentSpecError
+from ._definitions import AgentLayer, AgentSource, AgentRevision, CandidateRef, RunDefinition, ToolsetRequest, MemoryAgents, AgentSpecError
 from ._native import AgentSpec, AgentStore, StoredAgent, CheckedAgent, AgentDir, AgentCatalog
 from ._errors import (
     AgentNotFoundError,
@@ -148,6 +148,8 @@ from ._tool import tool
 __all__ = [
     "AgentLayer",
     "AgentSource",
+    "CandidateRef",
+    "RunDefinition",
     "AgentRevision",
     "ToolsetRequest",
     "MemoryAgents",

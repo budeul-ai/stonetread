@@ -318,11 +318,13 @@ pub(super) async fn observer_failed(
 }
 
 pub(super) async fn undelivered_observers(store: &MysqlStore) -> Res<u64> {
-    let count: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM st_observer_outbox WHERE abandoned_at IS NULL")
-            .fetch_one(&store.pool)
-            .await?;
-    Ok(u64::try_from(count).unwrap_or_default())
+    Ok(sqlx::query_scalar(
+        "SELECT CAST((SELECT COUNT(*) FROM st_observer_outbox WHERE abandoned_at IS NULL) + \
+         COALESCE((SELECT SUM(JSON_LENGTH(state, '$.observers')) FROM st_agent_teams \
+         WHERE active=1 AND state->'$.settled_at_ms' IS NOT NULL),0) AS UNSIGNED)",
+    )
+    .fetch_one(&store.pool)
+    .await?)
 }
 
 /// The conditions of an idle thread, in one read (V2 for the third, V4 for the fourth).

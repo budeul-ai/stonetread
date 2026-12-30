@@ -53,7 +53,10 @@ pub(super) fn thread_usage(
             }
             let task = Task::deserialize(view)
                 .map_err(|_| Error::store("invalid stored task metadata"))?;
-            report.task(task, team.active);
+            report.task(
+                task,
+                team.active && team.state.get("settled_at_ms").is_none(),
+            );
         }
     }
     let scopes = if let Some(id) = task_id {

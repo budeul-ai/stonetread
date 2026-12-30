@@ -24,8 +24,8 @@ pub use crate::{
 };
 pub use crate::{
     AgentCatalog, AgentCatalogBuilder, AgentDir, AgentLayer, AgentRead, AgentRevision, AgentSource,
-    AgentSpec, AgentSpecError, AgentStore, AgentUses, CheckedAgent, MemoryAgents, StoredAgent,
-    ToolsetRequest,
+    AgentSpec, AgentSpecError, AgentStore, AgentUses, CandidateRef, CheckedAgent, MemoryAgents,
+    RunDefinition, RunDefinitionRead, StoredAgent, ToolsetRequest,
 };
 pub use crate::{
     Collaboration, TaskAction, TaskDecision, TaskEvent, TaskGraph, TaskHandle, TaskInputKey,
@@ -36,6 +36,7 @@ pub use crate::{
 pub use crate::{
     DispatchHandle, DispatchPlan, DispatchSnapshot, DispatchStatus, DispatchStep, StepStatus,
 };
+pub use crate::{FinishedTask, TaskObserver, WaitingTask};
 pub use crate::{
     JobContext, JobError, JobId, JobQueue, JobResult, JobState, JobStatus, Jobs, MemoryJobs, job,
 };

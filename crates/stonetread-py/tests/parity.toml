@@ -1327,6 +1327,10 @@ python = "crates/stonetread-py/tests/test_skill_toolset.py::test_packaged_and_py
 why = "Combines keyword arguments for Python tools and a package's front matter with a scripted toolset."
 
 [[pair]]
+python = "crates/stonetread-py/tests/test_definitions.py::test_only_an_absent_batch_falls_back_to_get"
+rust = "crates/stonetread/tests/definition_batch.rs::only_an_absent_batch_falls_back_to_get"
+
+[[pair]]
 python = "crates/stonetread-py/tests/test_definitions.py::test_strict_input_and_errors"
 rust = "crates/stonetread/tests/definitions.rs::strict_input_and_errors"
 

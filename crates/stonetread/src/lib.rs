@@ -50,8 +50,8 @@ pub mod definition;
 pub use definition::MysqlAgents;
 pub use definition::{
     AgentCatalog, AgentCatalogBuilder, AgentDir, AgentLayer, AgentRead, AgentRevision, AgentSource,
-    AgentSpec, AgentSpecError, AgentStore, AgentUses, CheckedAgent, MemoryAgents, StoredAgent,
-    ToolsetRequest,
+    AgentSpec, AgentSpecError, AgentStore, AgentUses, CandidateRef, CheckedAgent, MemoryAgents,
+    RunDefinition, RunDefinitionRead, StoredAgent, ToolsetRequest,
 };
 mod hooks;
 mod observer;
@@ -162,7 +162,7 @@ pub mod sentences {
 pub use builder::RuntimeBuilder;
 pub use callbacks::{agent_resolver_fn, context_source_fn, run_observer_fn};
 pub use hooks::{GateOutput, MayAnswerOutput};
-pub use observer::RunObserver;
+pub use observer::{RunObserver, TaskObserver};
 pub use output::{MAX_OUTPUT_PAGE_SCAN, OutputCursor, OutputMessage, OutputPage};
 pub use runtime::Runtime;
 pub use signal::shutdown_signal;
@@ -174,6 +174,7 @@ pub use stonetread_core::{RunKind, RunUsage, TaskUsage, ThreadUsage};
 pub use stonetread_engine::{
     DispatchHandle, RetryAccess, TaskHandle, TaskOptions, TaskSnapshot, TaskStatus,
 };
+pub use stonetread_engine::{FinishedTask, WaitingTask};
 pub use stonetread_engine::{RunRelations, RunToolOutcome, ToolResultRef, VerifiedToolResult};
 pub use stonetread_engine::{
     TaskEvent, TaskInputKey, TaskInputObservation, TaskInputReceipt, TaskInputStatus,

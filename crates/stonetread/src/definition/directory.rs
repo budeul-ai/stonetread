@@ -1,5 +1,8 @@
 //! Local files are trusted deployment inputs. API and database input cannot read files.
-use super::{AgentRead, AgentSource, AgentSpec, AgentSpecError, Runtime, SpecResult, StoredAgent};
+use super::{
+    AgentRead, AgentSource, AgentSpec, AgentSpecError, CandidateRef, RunDefinition,
+    RunDefinitionRead, Runtime, SpecResult, StoredAgent,
+};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -9,7 +12,7 @@ use std::{
     sync::{Arc, PoisonError, RwLock},
 };
 use stonetread_core::{
-    AgentKey,
+    AgentKey, RunStart,
     definition::{MAX_DEFINITION_BYTES, parse_value},
 };
 
@@ -113,6 +116,31 @@ impl AgentDir {
 impl AgentSource for AgentDir {
     fn get<'a>(&'a self, key: &'a AgentKey) -> AgentRead<'a> {
         Box::pin(async move { Ok(self.snapshot().live.get(key).cloned()) })
+    }
+    fn get_for_run<'a>(&'a self, start: &'a RunStart) -> RunDefinitionRead<'a> {
+        Box::pin(async move {
+            let snapshot = self.snapshot();
+            let Some(agent) = snapshot.live.get(start.agent()).cloned() else {
+                return Ok(None);
+            };
+            let candidates = agent
+                .spec
+                .subagents
+                .iter()
+                .filter_map(|child| {
+                    let row = snapshot.live.get(&child.key)?;
+                    Some(CandidateRef {
+                        key: row.spec.key.clone(),
+                        revision: row.revision.clone(),
+                        description: row.spec.description.clone(),
+                    })
+                })
+                .collect();
+            Ok(Some(RunDefinition {
+                agent,
+                candidates: Some(candidates),
+            }))
+        })
     }
     fn preloaded(&self) -> Vec<StoredAgent> {
         self.snapshot().live.values().cloned().collect()

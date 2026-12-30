@@ -1,4 +1,4 @@
-//! Adapts the public `RunObserver` to the engine’s `RunFinishedHandler`.
+//! Adapt run and task observers to the engine, sharing the runtime lifetime and error handling.
 
 use std::any::Any;
 use std::panic::AssertUnwindSafe;
@@ -115,33 +115,9 @@ impl RunFinishedHandler for ObserverAdapter {
         &'a self,
         run: &'a FinishedRun,
     ) -> BoxFuture<'a, std::result::Result<(), ObserverError>> {
-        Box::pin(async move {
-            // A delivery can start while `build()` is still running, from a row an earlier
-            // process left: it waits for the Runtime to exist.
-            let weak = self.cell.runtime.wait().await;
-            let Some(inner) = weak.upgrade() else {
-                // The engine's outbox keeps the row for another process (storage.md "observer").
-                return Err(ObserverError::new("the Runtime was dropped"));
-            };
-            let runtime = Runtime::from_inner(inner.clone());
-            // A panic is a failed delivery like an error (the engine tries it again); it is
-            // caught here so `testing::observers_delivered` can name it.
-            let delivered =
-                AssertUnwindSafe(async { self.observer.run_finished(&runtime, run).await })
-                    .catch_unwind()
-                    .await
-                    .unwrap_or_else(|panic| {
-                        Err(ObserverError::new(format!(
-                            "the observer panicked: {}",
-                            panic_text(panic.as_ref())
-                        )))
-                    });
-            match &delivered {
-                Ok(()) => inner.observer_delivered(&self.name),
-                Err(error) => inner.observer_failed(&self.name, error.message()),
-            }
-            delivered
-        })
+        Box::pin(self.cell.invoke(Some(&self.name), async move |runtime| {
+            self.observer.run_finished(&runtime, run).await
+        }))
     }
 }
 
@@ -152,4 +128,87 @@ fn panic_text(panic: &(dyn Any + Send)) -> &str {
         .copied()
         .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
         .unwrap_or("no message")
+}
+
+/// Observe durable task state. Register with [`crate::RuntimeBuilder::task_observer`].
+/// The observer is trusted server code. Recheck access before releasing results.
+/// Never shut down the Runtime from a callback. Keep each attempt under 30 seconds.
+pub trait TaskObserver: Send + Sync + 'static {
+    /// Called after the root and all its turns have settled. Deliveries may
+    /// repeat, including after a restart. Deduplicate by thread and root ID.
+    /// Returning an error retries with the run observer backoff and retry period.
+    fn task_finished<'a>(
+        &'a self,
+        runtime: &'a Runtime,
+        event: &'a crate::FinishedTask,
+    ) -> BoxFuture<'a, Result<(), ObserverError>>;
+
+    /// Optional, repeatable prompt to inspect an input wait. This is a level,
+    /// not a log of transitions. A short wait may already have ended. Active
+    /// workers revisit ongoing waits after restart and on
+    /// [`Runtime::recheck_waiting_tasks`]. Recheck the task and question first.
+    fn task_waiting_input<'a>(
+        &'a self,
+        _runtime: &'a Runtime,
+        _event: &'a crate::WaitingTask,
+    ) -> BoxFuture<'a, Result<(), ObserverError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+impl RuntimeCell {
+    // A delivery can start before build() returns. Wait for that Runtime,
+    // keeping only a weak reference between deliveries. Convert a panic to
+    // an observer error so testing::observers_delivered can report its name.
+    async fn invoke(
+        &self,
+        name: Option<&str>,
+        callback: impl AsyncFnOnce(Runtime) -> Result<(), ObserverError>,
+    ) -> Result<(), ObserverError> {
+        let inner = self
+            .runtime
+            .wait()
+            .await
+            .upgrade()
+            .ok_or_else(|| ObserverError::new("the Runtime was dropped"))?;
+        let runtime = Runtime::from_inner(inner.clone());
+        let result = AssertUnwindSafe(async { callback(runtime).await })
+            .catch_unwind()
+            .await
+            .unwrap_or_else(|panic| {
+                Err(ObserverError::new(format!(
+                    "the observer panicked: {}",
+                    panic_text(panic.as_ref())
+                )))
+            });
+        if let Some(name) = name {
+            match &result {
+                Ok(()) => inner.observer_delivered(name),
+                Err(error) => inner.observer_failed(name, error.message()),
+            }
+        }
+        result
+    }
+
+    pub(crate) fn task_handler(
+        &self,
+        name: String,
+        observer: Arc<dyn TaskObserver>,
+    ) -> Arc<stonetread_engine::TaskObserverFn> {
+        use stonetread_engine::TaskNotice;
+        let cell = self.clone();
+        Arc::new(move |notice| {
+            let (cell, observer, name) = (cell.clone(), observer.clone(), name.clone());
+            Box::pin(async move {
+                let track = matches!(notice, TaskNotice::Finished(_)).then_some(name.as_str());
+                cell.invoke(track, async move |runtime| match &notice {
+                    TaskNotice::Finished(event) => observer.task_finished(&runtime, event).await,
+                    TaskNotice::Waiting(event) => {
+                        observer.task_waiting_input(&runtime, event).await
+                    }
+                })
+                .await
+            })
+        })
+    }
 }

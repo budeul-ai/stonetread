@@ -24,6 +24,7 @@ pub(crate) struct Scheduler {
     active: Mutex<HashMap<String, Worker>>,
     // Suppress redundant private-run reads only for the exact quiet revision.
     idle: Mutex<HashMap<String, (u64, Instant)>>,
+    pub(super) waiting: super::observer::Waiting,
     tasks: TaskTracker,
 }
 
@@ -75,7 +76,7 @@ pub(crate) fn kick(inner: &Arc<Inner>, root: &str) {
     let key = root.to_owned();
     let task = scheduler.tasks.spawn(async move {
         loop {
-            if let Err(error) = reconcile(&engine, &key).await {
+            if let Err(error) = reconcile(&engine, &key, true).await {
                 tracing::warn!(%error, root = %key, "task tree will be retried on the next sweep");
             }
             // Check and remove under the same lock as kick, so a concurrent
@@ -118,6 +119,7 @@ pub(crate) async fn sweep(inner: &Arc<Inner>) {
                 String::new()
             };
             let now = inner.clock.now();
+            inner.team_scheduler.waiting.expire(now);
             let mut sleeping = inner.team_scheduler.idle();
             sleeping.retain(|_, (_, until)| *until > now);
             for row in rows {
@@ -362,7 +364,7 @@ pub(super) async fn current(
         }
         // This revision contains only transitions proven by committed run
         // records. Reload on either success or conflict before applying edits.
-        save(inner, row, &team, None, None, None).await?;
+        save(inner, row, &mut team, None, None, None).await?;
     }
     Err(Error::store("too much contention while settling a task"))
 }
@@ -458,20 +460,32 @@ async fn advance(inner: &Arc<Inner>, row: &TeamRecord, team: &mut Team, now: i64
     Ok(true)
 }
 
-pub(super) async fn reconcile(inner: &Arc<Inner>, root: &str) -> Result<()> {
+pub(super) async fn reconcile(inner: &Arc<Inner>, root: &str, background: bool) -> Result<()> {
     for _ in 0..32 {
         inner.open()?;
         let row = inner.health.with_deadline(load(inner, root)).await?;
         if !row.active {
+            inner.team_scheduler.waiting.forget(root);
             return Ok(());
         }
         let mut team = decode(&row)?;
+        if !team.active() {
+            inner.team_scheduler.waiting.forget(root);
+            // Foreground cancellation must not wait for or re-enter a host callback.
+            if background {
+                super::observer::finished(inner, &row, &team).await?;
+            }
+            return Ok(());
+        }
         let now = inner.health.with_deadline(now_ms(inner)).await?;
         if !advance(inner, &row, &mut team, now).await? {
             // A stale admission can leave our copy unchanged while a task is still queued.
             continue;
         }
         if serde_json::to_value(&team).map_err(|e| Error::store(e.to_string()))? == row.state {
+            if background && !inner.task_observers.is_empty() {
+                super::observer::waiting(inner, &row, &team).await;
+            }
             if team.idle_on_questions(now) {
                 inner.team_scheduler.idle().insert(
                     row.root,
@@ -492,10 +506,12 @@ pub(super) async fn reconcile(inner: &Arc<Inner>, root: &str) -> Result<()> {
         }
         if inner
             .health
-            .with_deadline(save(inner, row, &team, None, None, None))
+            .with_deadline(save(inner, row, &mut team, None, None, None))
             .await?
             && !team.active()
+            && team.observers.is_empty()
         {
+            inner.team_scheduler.waiting.forget(root);
             return Ok(());
         }
     }

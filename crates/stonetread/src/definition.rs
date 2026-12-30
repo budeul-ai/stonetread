@@ -3,9 +3,9 @@ mod directory;
 pub use directory::AgentDir;
 pub use stonetread_core::definition::{
     AgentCatalog, AgentCatalogBuilder, AgentIssue, AgentLayer, AgentRead, AgentRevision,
-    AgentSource, AgentSpec, AgentSpecError, AgentStore, AgentUses, CheckedAgent, ModelRef,
-    Reference, SkillRef, SpecParams, SpecResult, StoredAgent, SubagentRef, ToolRef, ToolsetRef,
-    ToolsetRequest,
+    AgentSource, AgentSpec, AgentSpecError, AgentStore, AgentUses, CandidateRef, CheckedAgent,
+    ModelRef, Reference, RunDefinition, RunDefinitionRead, SkillRef, SpecParams, SpecResult,
+    StoredAgent, SubagentRef, ToolRef, ToolsetRef, ToolsetRequest,
 };
 pub use stonetread_store::MemoryAgents;
 #[cfg(feature = "mysql")]
@@ -13,7 +13,12 @@ pub use stonetread_store::MysqlAgents;
 
 use crate::Runtime;
 use futures::{FutureExt, future::BoxFuture};
-use std::{collections::BTreeSet, panic::AssertUnwindSafe, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    panic::AssertUnwindSafe,
+    sync::Arc,
+    time::Duration,
+};
 use stonetread_core::{
     Agent, AgentBuilder, AgentKey, AgentResolver, DataMap, ModelRegistry, ResolveError, RunStart,
 };
@@ -103,7 +108,18 @@ impl Definitions {
         source: &dyn AgentSource,
         key: &AgentKey,
     ) -> SpecResult<Option<StoredAgent>> {
-        let call = AssertUnwindSafe(async { source.get(key).await }).catch_unwind();
+        Ok(self
+            .read(key, async { Ok(source.get(key).await?.map(Into::into)) })
+            .await?
+            .map(|r| r.agent))
+    }
+
+    async fn read(
+        &self,
+        key: &AgentKey,
+        call: impl Future<Output = Result<Option<RunDefinition>, ResolveError>>,
+    ) -> SpecResult<Option<RunDefinition>> {
+        let call = AssertUnwindSafe(call).catch_unwind();
         let result = if let Some(limit) = self.timeout {
             tokio::time::timeout(limit, call)
                 .await
@@ -115,7 +131,7 @@ impl Definitions {
             .map_err(|_| AgentSpecError::invalid("agent source panicked"))?
             .map_err(|_| AgentSpecError::invalid("agent source failed"))?;
         if let Some(row) = &found
-            && (&row.spec.key != key || row.revision.is_empty() || row.revision.len() > 256)
+            && (&row.agent.spec.key != key || !valid_revision(&row.agent.revision))
         {
             return Err(AgentSpecError::invalid(
                 "agent source returned a mismatched key or invalid revision",
@@ -129,7 +145,7 @@ impl Definitions {
             if !keys.insert(item.spec.key.clone()) {
                 return Err(AgentSpecError::one("key", "DUPLICATE_AGENT", item.spec.key));
             }
-            self.prepare(item.spec, Some(source)).await?;
+            self.prepare(item.spec, Some(source), None).await?;
         }
         Ok(())
     }
@@ -148,6 +164,7 @@ impl Definitions {
         &self,
         spec: AgentSpec,
         source: Option<&dyn AgentSource>,
+        candidates: Option<Vec<CandidateRef>>,
     ) -> SpecResult<(CheckedAgent, AgentBuilder)> {
         spec.validate()?;
         if self.keys.contains(&spec.key) {
@@ -175,15 +192,21 @@ impl Definitions {
         {
             errors.extend(e.issues);
         }
+        let mut batch = candidates.map(candidate_descriptions).transpose()?;
         for (i, child) in effective.subagents.iter_mut().enumerate() {
             if !self.keys.contains(&child.key) {
-                let row = match source {
-                    Some(src) => self.lookup(src, &child.key).await?,
-                    None => None,
+                let description = if let Some(rows) = &mut batch {
+                    rows.remove(&child.key)
+                } else if let Some(src) = source {
+                    self.lookup(src, &child.key)
+                        .await?
+                        .map(|r| r.spec.description)
+                } else {
+                    None
                 };
-                if let Some(row) = row {
+                if let Some(description) = description {
                     if child.description.is_none() {
-                        child.description = row.spec.description;
+                        child.description = description;
                     }
                 } else {
                     errors.push(AgentIssue {
@@ -206,6 +229,9 @@ impl Definitions {
                 });
             }
         }
+        if batch.is_some_and(|rows| !rows.is_empty()) {
+            return Err(AgentSpecError::invalid("unexpected dynamic candidate"));
+        }
         if !errors.is_empty() {
             return Err(AgentSpecError { issues: errors });
         }
@@ -222,11 +248,16 @@ impl Definitions {
             .source
             .as_deref()
             .ok_or_else(|| ResolveError::not_found(start.agent()))?;
-        let row = self
-            .lookup(source, start.agent())
+        let RunDefinition {
+            agent: row,
+            candidates,
+        } = self
+            .read(start.agent(), async { source.get_for_run(start).await })
             .await?
             .ok_or_else(|| ResolveError::not_found(start.agent()))?;
-        let (checked, mut builder) = self.prepare(row.spec.clone(), Some(source)).await?;
+        let (checked, mut builder) = self
+            .prepare(row.spec.clone(), Some(source), candidates)
+            .await?;
         let mut uses = checked.uses().clone();
         if let Some(authorize) = &self.config.authorize {
             // Definitions can change between attempts. Check the actual model receiving
@@ -306,6 +337,30 @@ impl Definitions {
         Ok(agent)
     }
 }
+fn valid_revision(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 256
+}
+
+fn candidate_descriptions(
+    candidates: Vec<CandidateRef>,
+) -> SpecResult<BTreeMap<AgentKey, Option<String>>> {
+    let mut rows = BTreeMap::new();
+    for row in candidates {
+        if !valid_revision(&row.revision)
+            || row
+                .description
+                .as_ref()
+                .is_some_and(|s| s.chars().count() > 1024)
+            || rows.insert(row.key, row.description).is_some()
+        {
+            return Err(AgentSpecError::invalid(
+                "invalid or duplicate dynamic candidate",
+            ));
+        }
+    }
+    Ok(rows)
+}
+
 impl AgentResolver for Definitions {
     fn resolve<'a>(&'a self, start: &'a RunStart) -> BoxFuture<'a, Result<Agent, ResolveError>> {
         Box::pin(self.assemble(start))
@@ -335,7 +390,7 @@ impl Runtime {
         let defs = self
             .definitions()
             .ok_or_else(|| AgentSpecError::invalid("configure catalog or agent_source first"))?;
-        defs.prepare(spec, defs.config.source.as_deref())
+        defs.prepare(spec, defs.config.source.as_deref(), None)
             .await
             .map(|(checked, _)| checked)
     }

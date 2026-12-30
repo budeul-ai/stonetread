@@ -1284,6 +1284,13 @@ impl Runtime {
         )
     }
 
+    /// Prompt the local worker to revisit known waits after application access changes.
+    /// This schedules checks, without granting or cancelling anything. Other workers
+    /// independently rediscover waits from durable task state.
+    pub fn recheck_waiting_tasks(&self) {
+        self.inner.engine.recheck_waiting_tasks();
+    }
+
     /// For `stonetread::testing::observers_delivered`:
     /// the engine's `observers_delivered` (no observer row left undelivered), raced with the
     /// failures this Runtime's observers met. While rows are left and an observer's last

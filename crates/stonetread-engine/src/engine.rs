@@ -51,6 +51,7 @@ impl std::fmt::Debug for Engine {
 pub(crate) struct Inner {
     pub(crate) delegated_approvals: bool,
     pub(crate) collaborators: crate::team::Leads,
+    pub(crate) task_observers: Vec<(String, Arc<crate::TaskObserverFn>)>,
     pub(crate) team_scheduler: crate::team::Scheduler,
     pub(crate) store: Arc<dyn Store>,
     pub(crate) translator: Arc<dyn EventTranslator>,
@@ -144,6 +145,7 @@ pub struct EngineBuilder {
     clock: ClockOffset,
     translator: Option<Arc<dyn EventTranslator>>,
     observers: Vec<(String, Arc<dyn RunFinishedHandler>)>,
+    task_observers: Vec<(String, Arc<crate::TaskObserverFn>)>,
     may_answer: Option<Arc<MayAnswerFn>>,
     may_view_question: Option<Arc<stonetread_core::MayViewQuestionFn>>,
     delegated_approvals: bool,
@@ -190,6 +192,12 @@ impl EngineBuilder {
         handler: Arc<dyn RunFinishedHandler>,
     ) -> Self {
         self.observers.push((name.into(), handler));
+        self
+    }
+
+    /// Register a root-task observer. Names are shared with run observers.
+    pub fn task_observer(mut self, name: String, handler: Arc<crate::TaskObserverFn>) -> Self {
+        self.task_observers.push((name, handler));
         self
     }
 
@@ -437,6 +445,7 @@ impl EngineBuilder {
             self.observers
                 .iter()
                 .map(|(name, _)| name.as_str())
+                .chain(self.task_observers.iter().map(|(name, _)| name.as_str()))
                 .chain(self.settings.retired_observers.iter().map(String::as_str)),
         )
     }
@@ -503,6 +512,7 @@ impl EngineBuilder {
         // The engine's own observer reaches the engine through a weak handle.
         let inner = Arc::new_cyclic(|engine| Inner {
             collaborators,
+            task_observers: self.task_observers,
             team_scheduler: crate::team::Scheduler::default(),
             delegated_approvals: self.delegated_approvals,
             questions: Questions::new(
@@ -700,6 +710,7 @@ impl Engine {
             clock: ClockOffset::new(),
             translator: None,
             observers: Vec::new(),
+            task_observers: Vec::new(),
             may_answer: None,
             may_view_question: None,
             delegated_approvals: false,

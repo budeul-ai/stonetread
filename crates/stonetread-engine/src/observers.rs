@@ -400,7 +400,7 @@ async fn deliver(
 
 /// When to try again after `failures` failed deliveries: 1, 2, 4, .. seconds, at most 300
 /// (runtime.md "끝난 run 알리기").
-fn retry_in(failures: u32) -> Duration {
+pub(crate) fn retry_in(failures: u32) -> Duration {
     let seconds = 1u64 << failures.saturating_sub(1).min(16);
     Duration::from_secs(seconds).min(OBSERVER_MAX_RETRY)
 }

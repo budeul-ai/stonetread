@@ -246,7 +246,14 @@ pub(super) fn undelivered_observers(world: &World) -> u64 {
         .flat_map(|thread| &thread.rows.outbox)
         .filter(|row| row.abandoned_at.is_none())
         .count();
-    u64::try_from(count).unwrap_or(u64::MAX)
+    let tasks: usize = world
+        .teams
+        .values()
+        .filter(|team| team.active && team.state.get("settled_at_ms").is_some())
+        .filter_map(|team| team.state["observers"].as_object())
+        .map(serde_json::Map::len)
+        .sum();
+    u64::try_from(count.saturating_add(tasks)).unwrap_or(u64::MAX)
 }
 
 fn outbox_row<'w>(
