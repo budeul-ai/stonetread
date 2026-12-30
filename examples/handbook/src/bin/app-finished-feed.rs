@@ -82,7 +82,7 @@ async fn main() -> stonetread::Result<()> {
                 agent: "aa".into(),
                 requested_by: Some(Author::new("user:minsu")),
                 messages: vec![],
-                request: Default::default(),
+                request: stonetread::StoredRunRequest::default(),
                 starts_after: None,
             },
             &|_| vec![],

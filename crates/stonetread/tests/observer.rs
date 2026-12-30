@@ -464,7 +464,7 @@ async fn cancelled_before_start_retries_after_restart() -> stonetread::Result<()
                 agent: "reader".into(),
                 requested_by: Some(Author::new("user:1")),
                 messages: vec![],
-                request: Default::default(),
+                request: stonetread::StoredRunRequest::default(),
                 starts_after: None,
             },
             &|_| vec![],

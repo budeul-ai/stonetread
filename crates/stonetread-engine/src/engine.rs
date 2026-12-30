@@ -480,7 +480,7 @@ impl EngineBuilder {
         let translator = self
             .translator
             .ok_or_else(|| Error::invalid_argument("an engine needs a translator"))?;
-        let settings = self.settings;
+        let settings = Arc::new(self.settings);
         let visibility = QuestionVisibility {
             check: self.may_view_question,
             hook_timeout: settings.hook_timeout,
@@ -507,7 +507,6 @@ impl EngineBuilder {
         };
         settings.validate()?;
 
-        let settings = Arc::new(settings);
         let clock = LocalClock::new(self.clock);
         let freeze = Freeze::default();
         let health = Arc::new(Health::new(clock.clone(), settings.store_write_timeout));
