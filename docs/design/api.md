@@ -66,6 +66,7 @@
 | 다른 Toolset 소유자가 승인한 Task 원본 확인 | 앞의 세 메서드에서 `&user` 대신 [`RetryAccess::delegated(&requester, &owner, connection_id)`](delegated-approvals.md#retry-observation)를 사용한다. 고정 대상이 있는 호출에는 본인 승인과 위임 승인 모두 `.target(&target)`을 붙인다 | Rust 전용 |
 | [실행 관계](delegated-approvals.md#result-references) 조회 | `run.relations()` | `run.relations()` |
 | 원래 실행의 호출 상태 조회 | `run.tool_call(&id)` | `run.tool_call(id)` |
+| [Task의 서버 도구 실행 확인](delegated-approvals.md#tool-dispatch) | `task.tool_dispatch(&user, &entry)` | `task.tool_dispatch(entry, by=user)` |
 | 승인된 범위에서 저장된 원문 대조 | `task.tool_result(&user, &entry)`, `run.tool_result(&id, Some(&user))` | `task.tool_result(entry, by=user)`, `run.tool_result(id, by=user)` |
 | 저장한 판본만 다시 읽기 | `pointer.resolve(&run, Some(&user))` | `pointer.resolve(run, by=user)` |
 | 작업과 그 하위 작업 중지 | `task.cancel()` | `task.cancel()` |

@@ -101,6 +101,42 @@ pub(crate) fn reference(obj: &Bound<'_, PyAny>) -> PyResult<Option<ToolResultRef
         .map_err(|_| PyTypeError::new_err("invalid ToolResultRef"))
 }
 
+/// Host-only, like the private result view. The default repr omits all fields.
+#[pyclass(frozen, module = "stonetread", name = "ToolDispatch")]
+pub(crate) struct PyToolDispatch(pub(crate) stonetread::ToolDispatch);
+
+#[pymethods]
+impl PyToolDispatch {
+    #[getter]
+    fn arguments(&self) -> &str {
+        &self.0.arguments
+    }
+    #[getter]
+    fn connection(&self) -> Option<crate::tool::PyToolConnection> {
+        self.0.connection.clone().map(crate::tool::PyToolConnection)
+    }
+    #[getter]
+    fn target(&self) -> Option<crate::tool::PyToolTarget> {
+        self.0.target.clone().map(crate::tool::PyToolTarget)
+    }
+    #[getter]
+    fn allowed_by(&self) -> &'static str {
+        self.0.admission.allowed_by.as_str()
+    }
+    #[getter]
+    fn grant_id(&self) -> Option<u64> {
+        self.0.admission.grant_id.map(|id| id.0)
+    }
+    #[getter]
+    fn retries(&self) -> u8 {
+        self.0.admission.retries
+    }
+    #[getter]
+    fn approved_by<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        convert::opt_author_to_py(py, self.0.approved_by.as_ref())
+    }
+}
+
 /// Explicit application read. No implicit conversion to dictionaries or a
 /// representation containing the arguments and response.
 #[pyclass(frozen, module = "stonetread", name = "VerifiedToolResult")]
@@ -162,5 +198,6 @@ pub(crate) fn optional_result(
 
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyRunRelations>()?;
+    m.add_class::<PyToolDispatch>()?;
     m.add_class::<PyVerifiedToolResult>()
 }

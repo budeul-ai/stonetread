@@ -168,7 +168,18 @@ subagents:
 
 ### Skill에서 실행별 도구를 직접 참조하기
 
-`calendar`를 동적 공급자로 등록했다면 회의실 조회 Skill은 `calendar__free`를, 예약 Skill은 `calendar__free`와 `calendar__book`을 참조할 수 있다. `AgentSpec.skills`에서 원하는 Skill을 고른다. 같은 제공자를 이 정의의 기본 `toolsets`에도 선언하면 검증 오류다. 다른 Agent는 해당 공급자를 일반 Toolset으로 쓸 수 있다.
+`calendar`를 동적 공급자로 등록했다면 회의실 조회 Skill은 `calendar__free`를, 예약 Skill은 `calendar__free`와 `calendar__book`을 참조할 수 있다. `AgentSpec.skills`에서 원하는 Skill을 고른다. 기본 도구가 없다면 `toolsets`에 이 공급자를 추가하지 않아도 된다.
+
+조회는 항상 허용하고 예약은 예약 Skill을 읽은 뒤에만 제공하려면 다음처럼 기본 멤버를 명시한다.
+
+```yaml
+toolsets:
+  - use: calendar
+    tools: [free]
+skills: [booking]
+```
+
+기본 목록과 Skill에서 함께 참조한 `calendar__free`는 처음부터 한 번만 표시된다. `calendar__book`은 Skill이 활성화된 후에만 표시되고 호출 승인은 별도로 확인한다. 이 공급자의 다른 멤버는 공개하지 않는다. `tools` 없이 공급자 전체를 동시에 선언하면 실수로 범위가 넓어지므로 검증을 거절한다. 같은 공급자의 모든 멤버에는 하나의 연결과 실행 대상, 같은 공급자 정책을 적용한다.
 
 정의를 검사할 때는 등록과 참조 범위만 확인한다. `AgentUses.members`에 공급자별 멤버가 모이며 자격을 조회하지 않는다. 실행 준비 때는 해당 공급자를 한 번 호출해 요청자에게 허용된 연결을 받는다. 같은 멤버를 참조하는 Skill이 둘 이상 활성화돼도 모델에는 한 번 제공한다. 선택하지 않은 전용 도구를 직접 호출하면 거절한다.
 

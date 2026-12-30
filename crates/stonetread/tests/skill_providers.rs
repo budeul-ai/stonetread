@@ -17,6 +17,12 @@ instructions: Check or reserve a meeting room.
 skills: [lookup, booking]
 ";
 
+fn mixed() -> anyhow::Result<AgentSpec> {
+    Ok(AgentSpec::from_yaml(format!(
+        "{SPEC}toolsets: [{{use: calendar, tools: [free]}}]"
+    ))?)
+}
+
 fn desk(revision: &str) -> AgentCatalogBuilder {
     let skill = |name, members: &[&str]| {
         Skill::builder(name)
@@ -71,6 +77,12 @@ fn references_reserve_one_skill_namespace_without_connecting() -> anyhow::Result
         registry.check(&both).expect_err("mixed source").issues[0].code,
         "DUPLICATE_TOOLSET"
     );
+    let mixed = mixed()?;
+    assert_eq!(registry.check(&mixed)?.members, uses.members);
+    let unbounded = AgentSpec::from_yaml(format!(
+        "{SPEC}toolsets: [{{use: calendar, account: first}}]"
+    ))?;
+    assert!(registry.check(&unbounded).is_err());
     assert!(desk("v1").build()?.check(&spec).is_err());
     assert!(provider().skill_toolset_source(calendar()).build().is_err());
     let legacy = Skill::builder("all")
@@ -91,7 +103,11 @@ fn references_reserve_one_skill_namespace_without_connecting() -> anyhow::Result
 #[tokio::test]
 async fn an_unavailable_source_cannot_fall_back_to_a_client_or_another_layer() -> anyhow::Result<()>
 {
-    for add_layer in [false, true] {
+    for (spec, add_layer) in [
+        (AgentSpec::from_yaml(SPEC)?, false),
+        (mixed()?, false),
+        (mixed()?, true),
+    ] {
         let registry = desk("v1")
             .toolset_provider("calendar", |_| async { Ok(None::<ScriptedToolset>) })
             .build()?;
@@ -117,12 +133,9 @@ async fn an_unavailable_source_cannot_fall_back_to_a_client_or_another_layer() -
             .build()
             .await?;
         roles
-            .create(
-                runtime.check_agent(AgentSpec::from_yaml(SPEC)?).await?,
-                &Author::user("sam"),
-            )
+            .create(runtime.check_agent(spec).await?, &Author::user("sam"))
             .await?;
-        let proposed = stonetread::model::ToolSpec::builder("calendar__book")
+        let proposed = stonetread::model::ToolSpec::builder("calendar__free")
             .parameters(json!({"type":"object"}))
             .build();
         let done = runtime
@@ -139,7 +152,7 @@ async fn an_unavailable_source_cannot_fall_back_to_a_client_or_another_layer() -
             assert_eq!(model.requests().len(), 0);
         } else {
             assert_eq!(done.text(), "unavailable");
-            assert!(!model.requests()[0].tool_names().contains(&"calendar__book"));
+            assert!(!model.requests()[0].tool_names().contains(&"calendar__free"));
         }
         model.assert_done();
         runtime.shutdown().await;
@@ -215,6 +228,75 @@ async fn inactive_calls_are_blocked_and_two_active_skills_share_a_single_member(
 }
 
 #[tokio::test]
+async fn explicit_defaults_and_skill_members_share_one_scoped_connection() -> anyhow::Result<()> {
+    let by = Author::user("sam");
+    let roles = MemoryAgents::new();
+    let service =
+        calendar().policy(ToolsetPolicy::closed("blocked").open(["free", "book", "remove"]));
+    let source = service.clone();
+    let count = Arc::new(AtomicUsize::new(0));
+    let seen = count.clone();
+    let registry = desk("v1")
+        .toolset_provider("calendar", move |request| {
+            assert_eq!(request.account(), Some("first"));
+            seen.fetch_add(1, Ordering::SeqCst);
+            let set = source.clone();
+            async move { Ok(Some(set)) }
+        })
+        .build()?;
+    let model = ScriptedProvider::new()
+        .then_call("calendar__free", json!({}))
+        .then(Reply::call("calendar__book", json!({})).allow_unoffered())
+        .then_call("read_skill", json!({"name":"booking"}))
+        .then(Reply::call("calendar__remove", json!({})).allow_unoffered())
+        .then_call("calendar__book", json!({}))
+        .then_text("reserved");
+    let runtime = Runtime::builder()
+        .model_provider(model.clone())
+        .store(MemoryStore::new())
+        .catalog(registry)
+        .agent_source(roles.clone())
+        .build()
+        .await?;
+    let spec = AgentSpec::from_yaml(format!(
+        "{SPEC}toolsets: [{{use: calendar, account: first, tools: [free]}}]"
+    ))?;
+    roles.create(runtime.check_agent(spec).await?, &by).await?;
+    assert_eq!(count.load(Ordering::SeqCst), 0);
+    let result = runtime
+        .run(RunRequest::new("room", "desk").requested_by(&by))
+        .await?
+        .wait()
+        .await?;
+    assert_eq!(result.text(), "reserved");
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        service
+            .calls()
+            .iter()
+            .map(|c| c.tool.as_str())
+            .collect::<Vec<_>>(),
+        ["free", "book"]
+    );
+    for (step, request) in model.requests().iter().enumerate() {
+        let mut names = request
+            .tool_names()
+            .into_iter()
+            .filter(|n| n.starts_with("calendar__"))
+            .collect::<Vec<_>>();
+        names.sort_unstable();
+        if step < 3 {
+            assert_eq!(names, ["calendar__free"]);
+        } else {
+            assert_eq!(names, ["calendar__book", "calendar__free"]);
+        }
+    }
+    model.assert_done();
+    runtime.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn an_implicit_connection_is_authorized_before_the_model_request() -> anyhow::Result<()> {
     let roles = MemoryAgents::new();
     let registry = desk("v1")
@@ -255,9 +337,17 @@ async fn an_implicit_connection_is_authorized_before_the_model_request() -> anyh
 #[tokio::test]
 async fn an_approval_is_bound_to_the_original_account_owner_scope_and_revision()
 -> anyhow::Result<()> {
+    for variant in [AgentSpec::from_yaml(SPEC)?, mixed()?] {
+        Box::pin(check_approval(variant)).await?;
+    }
+    Ok(())
+}
+
+async fn check_approval(variant: AgentSpec) -> anyhow::Result<()> {
     for change in [
         "unchanged",
         "account",
+        "target",
         "owner",
         "missing",
         "policy",
@@ -289,7 +379,7 @@ async fn an_approval_is_bound_to_the_original_account_owner_scope_and_revision()
         let thread = ThreadId::generate();
         let rt = runtime(registry).await?;
         roles
-            .create(rt.check_agent(AgentSpec::from_yaml(SPEC)?).await?, &by)
+            .create(rt.check_agent(variant.clone()).await?, &by)
             .await?;
         let result = rt
             .run(
@@ -311,6 +401,9 @@ async fn an_approval_is_bound_to_the_original_account_owner_scope_and_revision()
         let current = match change {
             "account" => before.clone().account("second"),
             "owner" => before.clone().account_owner(Author::user("new")),
+            "target" => before
+                .clone()
+                .target(stonetread::ToolTarget::new("calendar", "other")?),
             "policy" => before
                 .clone()
                 .policy(ToolsetPolicy::closed("blocked").open(["book"])),

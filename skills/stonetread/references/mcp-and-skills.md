@@ -31,7 +31,7 @@ For several existing HTTP servers use the Rust `mcp` feature. `McpServer::new(na
 
 For a callback called `calendar_for_user`, use `AgentCatalog::builder().toolset_provider("calendar", calendar_for_user)` in Rust or `AgentCatalog(toolset_providers={"calendar": calendar_for_user})` in Python. Authenticate against the original requester. Treat a selector on the definition as an untrusted hint. A denied or absent connection must not switch to a shared account.
 
-With the 0.4 SDK a Skill may refer to a registered dynamic provider's member directly. Declare the role's ordinary resources in `tools` and `toolsets` and its additional capabilities on the Skill. A single role cannot also declare that same provider in its ordinary toolsets. On 0.3.17, dynamic providers cannot serve these direct references. Use a fixed authorized source when possible. Keep unavailable operations disabled.
+With the 0.4 SDK a Skill may refer to a registered dynamic provider's member directly. Declare the role's ordinary resources in `tools` and `toolsets` and its additional capabilities on the Skill. On SDKs with mixed provider support, select ordinary members explicitly, e.g. `toolsets: [{use: calendar, tools: [free]}]`. A Skill can additionally name `calendar__book`. A whole-provider default is rejected. Versions through 0.4.3 require separate providers for default and Skill members. On 0.3.17, dynamic providers cannot serve these direct references. Use a fixed authorized source when possible. Keep unavailable operations disabled.
 
 ## Runtime skills
 

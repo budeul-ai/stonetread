@@ -32,6 +32,7 @@ pub(super) fn snapshot_skill(
         tools: binding
             .into_iter()
             .flat_map(SkillToolset::tool_names)
+            .filter(|name| !agent.is_default_member(name))
             .map(str::to_owned)
             .collect(),
         toolsets: binding

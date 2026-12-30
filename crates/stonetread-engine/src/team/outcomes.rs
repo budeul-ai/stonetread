@@ -3,12 +3,12 @@
 use serde::{Deserialize, Serialize};
 use stonetread_core::{
     Author, CallOrigin, ExecutionScope, MessageQuery, QuestionId, QuestionKind, QuestionQuery,
-    Result, Role, RunId, RunRef, Store, ToolCallId, ToolCallQuery, ToolCallRecord, ToolCallStatus,
-    ToolEffect,
+    Result, Role, RunId, RunRef, Store, TeamLink, ToolCallId, ToolCallQuery, ToolCallRecord,
+    ToolCallStatus, ToolEffect,
 };
 
 use super::{TaskHandle, Team, decode, invalid, load, root_of};
-use crate::VerifiedToolResult;
+use crate::{ToolDispatch, VerifiedToolResult};
 
 /// Why a tool call did not succeed. A missing reason is also valid for old records.
 #[non_exhaustive]
@@ -91,6 +91,43 @@ impl TaskHandle {
         by: &Author,
         outcome: &TaskToolOutcome,
     ) -> Result<Option<VerifiedToolResult>> {
+        let Some(link) = self.outcome_link(by, outcome).await? else {
+            return Ok(None);
+        };
+        if outcome.status != ToolCallStatus::Succeeded || outcome.reason.is_some() {
+            return Ok(None);
+        }
+        crate::handle::task_result(self.inner.store.as_ref(), &link, by, outcome).await
+    }
+
+    /// Inspect a server-side dispatch, even when its reply was lost. Use a
+    /// fresh entry from [`Self::tool_outcomes`]. Authenticate the requester and
+    /// authorize the private read in the host before calling this method.
+    ///
+    /// Only a checked, unstarted call returns `Ok(None)`. A stale selector,
+    /// different owner, unrelated task or unverifiable record is an error.
+    /// Neither case authorizes a retry. This is a point-in-time read, not a
+    /// reservation against concurrent calls or proof of an external effect.
+    pub async fn tool_dispatch(
+        &self,
+        by: &Author,
+        outcome: &TaskToolOutcome,
+    ) -> Result<Option<ToolDispatch>> {
+        let link = self
+            .outcome_link(by, outcome)
+            .await?
+            .ok_or_else(|| invalid("unknown task tool call"))?;
+        let store = self.inner.store.as_ref();
+        let result = crate::handle::task_dispatch(store, &link, by, outcome).await;
+        crate::visibility::ensure_thread(store, &self.thread).await?;
+        result
+    }
+
+    async fn outcome_link(
+        &self,
+        by: &Author,
+        outcome: &TaskToolOutcome,
+    ) -> Result<Option<TeamLink>> {
         let team = self.outcome_team(by).await?;
         let Some(id) = outcome.origin.task.as_deref() else {
             return Ok(None);
@@ -98,10 +135,7 @@ impl TaskHandle {
         let Some(job) = team.jobs.get(id) else {
             return Ok(None);
         };
-        if outcome.status != ToolCallStatus::Succeeded
-            || outcome.reason.is_some()
-            || team.call_origin(&self.thread, id)? != outcome.origin
-        {
+        if team.call_origin(&self.thread, id)? != outcome.origin {
             return Ok(None);
         }
         // A handle for one child cannot select its parent or a sibling, even
@@ -113,13 +147,12 @@ impl TaskHandle {
             };
             parent = &team.job(key)?.view;
         }
-        let link = stonetread_core::TeamLink {
+        Ok(Some(TeamLink {
             thread: self.thread.clone(),
             root: job.view.root_id.clone(),
             task: id.to_owned(),
             instance: job.view.instance_id.clone(),
-        };
-        crate::handle::task_result(self.inner.store.as_ref(), &link, by, outcome).await
+        }))
     }
 
     /// Read this requester's task and descendants in call creation order.

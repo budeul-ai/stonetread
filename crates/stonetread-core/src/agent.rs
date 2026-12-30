@@ -65,7 +65,8 @@ pub struct Agent {
     skill_toolsets: Vec<SkillToolset>,
     toolsets: Vec<Arc<dyn Toolset>>,
     skill_tool_names: HashSet<String>,
-    skill_toolset_sources: BTreeSet<String>,
+    skill_toolset_sources: BTreeMap<String, BTreeSet<String>>,
+    default_members: HashSet<String>,
     context_sources: Vec<Arc<dyn ContextSource>>,
     policy: Option<ContextPolicy>,
     speed: Option<OutputSpeed>,
@@ -111,7 +112,8 @@ impl Agent {
                 skill_toolsets: Vec::new(),
                 toolsets: Vec::new(),
                 skill_tool_names: HashSet::new(),
-                skill_toolset_sources: BTreeSet::new(),
+                skill_toolset_sources: BTreeMap::new(),
+                default_members: HashSet::new(),
                 context_sources: Vec::new(),
                 policy: None,
                 speed: None,
@@ -192,12 +194,21 @@ impl Agent {
         &self.toolsets
     }
 
+    /// Whether an ordinary member also comes from a source used by skills.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn is_default_member(&self, name: &str) -> bool {
+        self.default_members.contains(name)
+    }
+
     /// Whether this implementation was registered solely as a candidate for named skill refs.
     /// For a remote member, `toolset` is the source namespace. For a local tool, pass `None`.
     #[must_use]
     pub fn is_skill_candidate(&self, name: &str, toolset: Option<&str>) -> bool {
         match toolset {
-            Some(source) => self.skill_toolset_sources.contains(source),
+            Some(source) => {
+                self.skill_toolset_sources.contains_key(source) && !self.is_default_member(name)
+            }
             None => self.skill_tool_names.contains(name),
         }
     }
@@ -508,12 +519,19 @@ impl AgentBuilder {
 
     // A catalog validates references before it may select an account. Keep
     // the namespace reserved even if the provider returns no connection.
-    pub(crate) fn reserve_skill_source(&mut self, name: &str) {
-        self.agent.skill_toolset_sources.insert(name.to_owned());
+    pub(crate) fn reserve_skill_source(&mut self, name: &str) -> &mut BTreeSet<String> {
+        self.agent
+            .skill_toolset_sources
+            .entry(name.to_owned())
+            .or_default()
     }
 
-    pub(crate) fn skill_sources(&self) -> &BTreeSet<String> {
+    pub(crate) fn skill_sources(&self) -> &BTreeMap<String, BTreeSet<String>> {
         &self.agent.skill_toolset_sources
+    }
+
+    pub(crate) fn default_member(&mut self, name: String) {
+        self.agent.default_members.insert(name);
     }
 
     pub(crate) fn has_toolset(&self, name: &str) -> bool {
@@ -688,7 +706,7 @@ impl AgentBuilder {
                     tool.name()
                 )));
             }
-            if !tool_names.insert(tool.name()) {
+            if agent.is_default_member(tool.name()) || !tool_names.insert(tool.name()) {
                 return Err(Error::invalid_argument(format!(
                     "agent `{}` has two tools named `{}`",
                     agent.key,
@@ -732,7 +750,11 @@ impl AgentBuilder {
                 let source = split_toolset_tool(name)
                     .filter(|_| !tool_names.contains(name.as_str()))
                     .map(|(source, _)| source);
-                if !agent.is_skill_candidate(name, source) {
+                let registered = match source {
+                    Some(set) => agent.skill_toolset_sources.contains_key(set),
+                    None => agent.skill_tool_names.contains(name),
+                };
+                if !registered {
                     return Err(Error::invalid_argument(format!(
                         "skill `{}` references `{name}`, which is not registered as a skill tool or skill toolset source",
                         skill.name(),

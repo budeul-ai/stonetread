@@ -8,6 +8,7 @@ const DESK: &str = r"
 key: desk
 model: daily
 instructions: Help the requester find or book a room.
+toolsets: [{use: calendar, tools: [free]}]
 skills: [lookup, booking]
 ";
 
@@ -74,7 +75,7 @@ async fn main() -> Result<()> {
     let checked = rt.check_agent(AgentSpec::from_yaml(DESK)?).await?;
     roles.create(checked, &Author::user("editor")).await?;
 
-    // The host checks each user's skill choices. No reservation is offered here.
+    // Free rooms are visible without a skill. Booking still needs the booking skill.
     let query = rt
         .start_task_with(
             &ThreadId::from("east-desk"),
@@ -82,7 +83,7 @@ async fn main() -> Result<()> {
             &sam,
             "q1",
             "Which rooms are free?",
-            TaskOptions::new().skill("lookup"),
+            TaskOptions::new(),
         )
         .await?;
     ensure!(query.wait().await?.status == TaskStatus::Completed);
