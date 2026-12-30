@@ -114,6 +114,43 @@ async def test_a_hook_without_a_home_loop_says_to_start_a_runtime() -> None:
     )
 
 
+def test_sync_hook_completion_races_loop_close(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    from concurrent.futures import Future
+    from unittest.mock import Mock
+
+    from stonetread import _invoke
+
+    worker: Future[str] = Future()
+    assert worker.set_running_or_notify_cancel()
+    monkeypatch.setattr(_invoke._workers, "submit", lambda *args: worker)
+
+    async def cancel_waiter() -> None:
+        task = asyncio.create_task(_invoke._call_worker(lambda: "late", Mock()))
+        await asyncio.sleep(0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    loop = asyncio.new_event_loop()
+    try:
+        loop.run_until_complete(cancel_waiter())
+        post = loop.call_soon_threadsafe
+
+        def close_at_post(*args: Any, **kwargs: Any) -> None:
+            # Close after any is_closed() check and before delivery.
+            loop.close()
+            post(*args, **kwargs)
+
+        monkeypatch.setattr(loop, "call_soon_threadsafe", close_at_post)
+        worker.set_result("late")
+        assert loop.is_closed()
+        assert not [r for r in caplog.records if r.name == "concurrent.futures" and r.exc_info]
+    finally:
+        loop.close()
+
+
 @pytest.mark.asyncio
 async def test_cancelling_before_first_poll_does_not_call_the_tool(monkeypatch: pytest.MonkeyPatch) -> None:
     from stonetread import _invoke

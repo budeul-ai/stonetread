@@ -54,14 +54,25 @@ async def replay(writer: MemoryStore | MysqlStore, reader: MemoryStore | MysqlSt
         finally:
             pause.release()
         tail = [item async for item in resume]
-        assert [item.kind for item in tail] == ["delta", "end", "finished"]
-        assert tail[0].delta == "aft" and tail[1].incomplete is False
-        assert tail[-1] == RunTextEvent("finished", status="succeeded")
+        # A flush between "af" and "t" creates two durable deltas. Check the exact
+        # text and replay from every saved position, including that boundary.
+        *pieces, end, finished = tail
+        assert all(item.kind == "delta" and item.delta for item in pieces)
+        assert "".join(item.delta or "" for item in pieces) == "aft"
+        assert end.kind == "end" and end.incomplete is False
+        assert finished == RunTextEvent("finished", status="succeeded")
         assert (await run.wait()).text == "Draft"
         complete = [item async for item in rt.subscribe_run_text("room", run.run_id, by="ann")]
         assert complete == [start, first, *tail]
         assert all(item.message_id == start.message_id and item.cursor is not None for item in complete[:-1])
-        assert [item async for item in rt.subscribe_run_text("room", run.run_id, by="ann", after=tail[1].cursor)] == [tail[-1]]
+        positions = [item.cursor.seq for item in complete if item.cursor is not None]
+        assert positions == sorted(set(positions))
+        for i, piece in enumerate(pieces):
+            rest = rt.subscribe_run_text("room", run.run_id, by="ann", after=piece.cursor)
+            assert [item async for item in rest] == [
+                RunTextEvent("start", message_id=start.message_id), *tail[i + 1:]
+            ]
+        assert [item async for item in rt.subscribe_run_text("room", run.run_id, by="ann", after=end.cursor)] == [finished]
         for bad in (replace(cursor, thread_id="other"), replace(cursor, run_id=previous.run_id),
                     replace(cursor, seq=0), replace(cursor, seq=2**64 - 1)):
             with pytest.raises(InvalidArgumentError):

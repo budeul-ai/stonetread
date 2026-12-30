@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.3
+
+- Rust and Python can subscribe to the text of one existing conversation run with `Runtime::subscribe_run_text` or `Runtime.subscribe_run_text`. Resume after the last applied text event without submitting input again. The subscription stays on that run through worker handoff and stops at its terminal status, including interruption. A host must authenticate the requester and recheck access before displaying drafts.
+- `AgentStore::get_revision` in Rust and `AgentStore.get_revision` in Python read one exact revision or deletion record without changing the active definition. Memory and MySQL perform a direct lookup. Custom stores inherit a default implementation over their revision history.
+- Python delivers synchronous hook completions through the existing event loop bridge. A late worker can now finish while a cancelled waiter’s event loop closes without posting an unhandled callback error.
+- No store schema changes are required.
+
 ## 0.4.2
 
 - When the HTTP MCP transport refreshes its tool list, it checks that the selected member still matches the accepted definition before sending. An expired listing cannot authorize another call.
