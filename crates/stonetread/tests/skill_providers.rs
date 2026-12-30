@@ -338,7 +338,7 @@ async fn an_implicit_connection_is_authorized_before_the_model_request() -> anyh
 async fn an_approval_is_bound_to_the_original_account_owner_scope_and_revision()
 -> anyhow::Result<()> {
     for variant in [AgentSpec::from_yaml(SPEC)?, mixed()?] {
-        check_approval(variant).await?;
+        Box::pin(check_approval(variant)).await?;
     }
     Ok(())
 }

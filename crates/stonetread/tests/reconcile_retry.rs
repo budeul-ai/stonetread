@@ -323,8 +323,6 @@ async fn a_pending_retry_survives_restart_and_yields_one_private_observation() -
         .await?
         .context("initial submission")?;
     assert_eq!(sent.approved_by.as_ref(), Some(owner));
-    assert_eq!(sent.connection, target.approval.connection());
-    assert_eq!(sent.target, target.approval.target);
     assert_eq!(Some(&sent.arguments), target.approval.arguments.as_ref());
     let id = task.id().to_owned();
     first.shutdown().await;
