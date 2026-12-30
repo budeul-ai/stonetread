@@ -23,6 +23,7 @@ use stonetread_core::{
 use crate::limits;
 
 pub(crate) struct Questions {
+    stop_observers: Vec<String>,
     store: Arc<dyn Store>,
     translator: Arc<dyn EventTranslator>,
     may_answer: Option<Arc<MayAnswerFn>>,
@@ -129,6 +130,7 @@ impl Questions {
         may_answer: Option<Arc<MayAnswerFn>>,
         visibility: QuestionVisibility,
         settings: &crate::EngineSettings,
+        stop_observers: Vec<String>,
     ) -> Self {
         Self {
             store,
@@ -137,6 +139,7 @@ impl Questions {
             visibility,
             client_tool_timeout: settings.client_tool_timeout,
             hook_timeout: settings.hook_timeout,
+            stop_observers,
         }
     }
 
@@ -376,9 +379,20 @@ impl Questions {
     /// the client tool clock (core F5).
     pub(crate) async fn cancel(&self, target: CancelTarget) -> Result<CancelOutcome> {
         let plan = |moment: &ThreadMoment| self.translator.news(moment);
-        self.store
-            .cancel(target, self.client_tool_timeout, &plan)
-            .await
+        if self.stop_observers.is_empty() {
+            self.store
+                .cancel(target, self.client_tool_timeout, &plan)
+                .await
+        } else {
+            self.store
+                .cancel_observed(
+                    target,
+                    self.client_tool_timeout,
+                    &plan,
+                    &self.stop_observers,
+                )
+                .await
+        }
     }
 
     /// `expire_question` with the news plan.

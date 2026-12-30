@@ -401,6 +401,7 @@ macro_rules! contract_tests {
                 withdrawal_cannot_replace_a_decision_or_an_overdue_approval,
                 x1_cancelling_a_running_run_asks_its_owner_to_stop,
                 x1_cancelling_a_queued_run_cancels_it,
+                observed_stop_survives_an_earlier_ack,
                 x1_a_finished_run_keeps_its_status_and_its_questions_are_cancelled,
                 x1_an_approved_call_never_runs_after_a_stop,
                 x1_cancelling_a_thread_stops_every_run,

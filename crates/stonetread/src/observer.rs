@@ -65,6 +65,16 @@ use crate::runtime::{Inner, Runtime};
 /// }
 /// ```
 pub trait RunObserver: Send + Sync + 'static {
+    /// Also receive explicit stops before a run starts or while it waits on a
+    /// blocking question. The cancellation has no messages and may arrive before
+    /// the interruption notification. Deduplicate by run and outcome. Opt-in
+    /// observer names, including the reserved `stonetread.stop.` prefix, must fit
+    /// the store's 64-byte observer name limit. Requires a store that supports
+    /// transactional cancellation delivery.
+    fn observe_stops(&self) -> bool {
+        false
+    }
+
     /// After the run finished. An error is tried again later (storage.md "observer").
     fn run_finished<'a>(
         &'a self,
@@ -111,6 +121,10 @@ impl ObserverAdapter {
 }
 
 impl RunFinishedHandler for ObserverAdapter {
+    fn observe_stops(&self) -> bool {
+        self.observer.observe_stops()
+    }
+
     fn run_finished<'a>(
         &'a self,
         run: &'a FinishedRun,

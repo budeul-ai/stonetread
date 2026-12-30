@@ -376,9 +376,15 @@ async fn child_questions(
 }
 
 /// What an observer is given about a finished run.
-pub(crate) async fn finished_run(store: &dyn Store, record: &RunRecord) -> Result<FinishedRun> {
+pub(crate) async fn finished_run(
+    store: &dyn Store,
+    record: &RunRecord,
+    stopped: bool,
+) -> Result<FinishedRun> {
     // A shared observer has no authenticated viewer either.
-    let (outcome, summary, messages) = if crate::invocation::private_scope(&record.scope) {
+    let (outcome, summary, messages) = if stopped {
+        (Outcome::Cancelled, None, Vec::new())
+    } else if crate::invocation::private_scope(&record.scope) {
         (invocation_outcome(record), None, Vec::new())
     } else {
         let pending = if record.status == RunStatus::Interrupted {

@@ -1041,6 +1041,10 @@ pub struct InputOutcome {
 /// A queued child has no normal finish, so X1 writes its delivery while cancelling the run.
 pub const SUBAGENT_OBSERVER: &str = "stonetread.subagent";
 
+/// Reserved outbox prefix for opt-in explicit stops, separate from a run's
+/// original interruption delivery.
+pub const STOP_OBSERVER_PREFIX: &str = "stonetread.stop.";
+
 /// X1: follow only the first carrier of each run that delegated a task. Input pairs
 /// (delegating run, carrier) are ordered by creation of the carrier, as in RD3.
 /// Taking each edge once bounds the walk even on malformed historical data.
@@ -1916,6 +1920,34 @@ pub trait Store: Send + Sync + 'static {
         plan: EventPlan<'a>,
     ) -> StoreFuture<'a, CancelOutcome>;
 
+    /// Whether explicit cancellation and its timestamped observer rows are
+    /// committed together. Wrappers must opt in only if they forward both
+    /// [`cancel_observed`](Self::cancel_observed) and [`due_observer_times`](Self::due_observer_times).
+    fn supports_stop_observers(&self) -> bool { false }
+
+    /// Like [`cancel`](Self::cancel), also scheduling the selected observers for
+    /// each newly stopped queued run and each interrupted run whose blocking
+    /// question the stop closes. Outbox rows are immediately due in the same
+    /// transaction. Ordinary running runs notify via their eventual finish.
+    /// Each key must already include [`STOP_OBSERVER_PREFIX`]. An unprefixed
+    /// application key is invalid even if no row would be written.
+    fn cancel_observed<'a>(
+        &'a self,
+        target: CancelTarget,
+        client_tool_timeout: Duration,
+        plan: EventPlan<'a>,
+        observers: &'a [String],
+    ) -> StoreFuture<'a, CancelOutcome> {
+        if observers.is_empty() {
+            return self.cancel(target, client_tool_timeout, plan);
+        }
+        Box::pin(async {
+            Err(Error::invalid_argument(
+                "this store does not support stop observers",
+            ))
+        })
+    }
+
     /// Of the given runs, those whose stop was asked for. A plain read: the owner calls it
     /// every write cycle, so a stop asked on another process is seen within one cycle
     /// (runtime.md "중지").
@@ -2429,6 +2461,24 @@ pub trait Store: Send + Sync + 'static {
         names: &'a [String],
         limit: u32,
     ) -> StoreFuture<'a, Vec<ObserverRow>>;
+
+    /// Like [`due_observers_for`](Self::due_observers_for), with the original
+    /// scheduling time for stores implementing [`cancel_observed`](Self::cancel_observed).
+    /// This lets a stop after a long pause start its own retry period.
+    fn due_observer_times<'a>(
+        &'a self,
+        names: &'a [String],
+        limit: u32,
+    ) -> StoreFuture<'a, Vec<(ObserverRow, Option<UtcDateTime>)>> {
+        Box::pin(async move {
+            Ok(self
+                .due_observers_for(names, limit)
+                .await?
+                .into_iter()
+                .map(|row| (row, None))
+                .collect())
+        })
+    }
 
     /// Moves a due row's `next_attempt_at` to now + `hold_for`. False: it was not due (someone
     /// else has it).

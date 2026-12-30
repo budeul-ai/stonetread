@@ -1,21 +1,30 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use stonetread::Store;
 use stonetread::prelude::*;
 use stonetread::testing::{ScriptedProvider, observers_delivered};
 
 #[derive(Clone, Default)]
 struct Feed {
+    cancelled: Arc<Mutex<Option<RunRef>>>,
     entries: Arc<Mutex<HashMap<RunRef, (Author, String)>>>,
     delivered: Arc<Mutex<Option<FinishedRun>>>,
 }
 
 impl RunObserver for Feed {
+    fn observe_stops(&self) -> bool {
+        true
+    }
+
     fn run_finished<'a>(
         &'a self,
         _rt: &'a Runtime,
         run: &'a FinishedRun,
     ) -> BoxFuture<'a, Result<(), ObserverError>> {
         Box::pin(async move {
+            if run.outcome == Outcome::Cancelled {
+                *self.cancelled.lock().unwrap() = Some(RunRef::new(&run.scope, &run.run_id));
+            }
             if run.outcome == Outcome::Succeeded
                 && run.scope.conversation_id().is_some()
                 && let (Some(user), Some(summary)) = (&run.requested_by, &run.run_summary)
@@ -37,8 +46,10 @@ impl RunObserver for Feed {
 async fn main() -> stonetread::Result<()> {
     let feed = Feed::default();
     let provider = ScriptedProvider::new().then_text("예산표를 기록했습니다.");
+    let store = MemoryStore::new();
     let runtime = Runtime::builder()
-        .store(MemoryStore::new())
+        .store(store.clone())
+        .manual_ticks()
         .model_provider(provider.clone())
         .agent(Agent::builder("aa").model("scripted").build()?)
         .observer("feed", feed.clone())
@@ -60,6 +71,26 @@ async fn main() -> stonetread::Result<()> {
         assert_eq!(to.id(), "user:minsu");
         println!("{}: {response}", to.id());
     }
+    // A queue producer and the cancelling client share the durable store.
+    let queued = RunRef::new("t-b", "queued");
+    store
+        .request_run(
+            stonetread::store::NewRun {
+                scope: queued.scope.clone(),
+                run_id: queued.run_id.clone(),
+                run_id_given: true,
+                agent: "aa".into(),
+                requested_by: Some(Author::new("user:minsu")),
+                messages: vec![],
+                request: Default::default(),
+                starts_after: None,
+            },
+            &|_| vec![],
+        )
+        .await?;
+    runtime.cancel(&queued).await?;
+    runtime.test_control().tick_sweep().await;
+    assert_eq!(feed.cancelled.lock().unwrap().as_ref(), Some(&queued));
     provider.assert_done();
     runtime.shutdown().await;
     Ok(())

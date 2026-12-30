@@ -799,3 +799,23 @@ pub(crate) fn reconciliation_news(retry: &stonetread_core::PendingQuestion) -> V
         status: QuestionStatus::Cancelled,
     }]
 }
+
+// A stop may close several blocking questions on one run. Its earlier
+// interruption stays immutable. Only a new transition can add a delivery.
+pub(crate) fn stopped_runs<'a>(
+    outcome: &'a stonetread_core::CancelOutcome,
+    news: &'a [ThreadNews],
+) -> std::collections::BTreeSet<&'a RunId> {
+    outcome
+        .cancelled
+        .iter()
+        .map(|run| &run.run_id)
+        .chain(news.iter().filter_map(|item| match item {
+            ThreadNews::Closed {
+                question,
+                status: QuestionStatus::Cancelled,
+            } if question.blocking => Some(&question.run_id),
+            _ => None,
+        }))
+        .collect()
+}

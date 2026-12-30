@@ -166,8 +166,8 @@ pub(super) fn due_observers(
     now: UtcDateTime,
     names: Option<&[String]>,
     limit: u32,
-) -> Vec<ObserverRow> {
-    let mut found: Vec<(UtcDateTime, ObserverRow)> = Vec::new();
+) -> Vec<(ObserverRow, Option<UtcDateTime>)> {
+    let mut found = Vec::new();
     for (scope, thread) in &world.scopes {
         for row in &thread.rows.outbox {
             if row.abandoned_at.is_none()
@@ -176,11 +176,14 @@ pub(super) fn due_observers(
             {
                 found.push((
                     row.next_attempt_at,
-                    ObserverRow {
-                        run: RunRef::new(scope.clone(), row.run_id.clone()),
-                        observer: row.observer.clone(),
-                        attempt: row.attempt,
-                    },
+                    (
+                        ObserverRow {
+                            run: RunRef::new(scope.clone(), row.run_id.clone()),
+                            observer: row.observer.clone(),
+                            attempt: row.attempt,
+                        },
+                        Some(row.created_at),
+                    ),
                 ));
             }
         }

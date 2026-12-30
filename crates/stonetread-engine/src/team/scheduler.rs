@@ -243,7 +243,7 @@ async fn settle(inner: &Inner, team: &mut Team, id: &str, run: &RunRecord, now: 
     if run.status == RunStatus::Succeeded {
         let result = inner
             .health
-            .with_deadline(crate::handle::finished_run(&*inner.store, run))
+            .with_deadline(crate::handle::finished_run(&*inner.store, run, false))
             .await?;
         team.finish_turn(id, result.text(), now)
     } else {

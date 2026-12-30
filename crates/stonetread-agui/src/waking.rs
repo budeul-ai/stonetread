@@ -326,6 +326,18 @@ impl Store for Waking {
         client_tool_timeout: Duration,
         plan: EventPlan<'a>,
     ) -> StoreFuture<'a, CancelOutcome> {
+        self.cancel_observed(target, client_tool_timeout, plan, &[])
+    }
+
+    fn supports_stop_observers(&self) -> bool {self.inner.supports_stop_observers()}
+
+    fn cancel_observed<'a>(
+        &'a self,
+        target: CancelTarget,
+        client_tool_timeout: Duration,
+        plan: EventPlan<'a>,
+        observers: &'a [String],
+    ) -> StoreFuture<'a, CancelOutcome> {
         let thread_id = match &target {
             CancelTarget::Run(run) => run.scope.clone(),
             CancelTarget::Dispatch(thread_id, _) | CancelTarget::Thread(thread_id) => {
@@ -333,7 +345,10 @@ impl Store for Waking {
             }
         };
         Box::pin(async move {
-            let result = self.inner.cancel(target, client_tool_timeout, plan).await;
+            let result = self
+                .inner
+                .cancel_observed(target, client_tool_timeout, plan, observers)
+                .await;
             self.woke(&thread_id, result)
         })
     }
