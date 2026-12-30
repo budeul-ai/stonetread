@@ -51,6 +51,8 @@ uv run --locked --project examples/handbook python examples/handbook/python/quic
 
 `cargo run --locked --manifest-path examples/handbook/Cargo.toml --bin catalog-turns`는 모의 모델과 메모리 저장소만 쓴다. 서로 다른 독자의 공개 답변을 구분하고, 한 독자에게도 비공개 초안이 다음 독립 Task로 전달되지 않는지 확인한다. 같은 메시지를 재전송하면 원래 Task를 돌려준다.
 
+등록된 Skill을 교체한 뒤 편집자는 `AgentStore::get_revision`으로 이전 역할 정의와 변경자를 확인한다. 다음 독자 요청에는 현재 정의가 적용된다.
+
 프로세스 재시작까지 확인하려면 비어 있는 전용 MySQL 데이터베이스를 준비하고 `DESK_MYSQL_URL`을 설정한다. `publish`가 테이블을 만들고 예제 자료를 쓴다. `reopen`은 같은 DB를 다시 열고 새 Skill을 등록한 뒤 첫 답변과 새 지침을 확인한다. 기존 앱의 DB에 실행하지 않는다.
 
 ```sh

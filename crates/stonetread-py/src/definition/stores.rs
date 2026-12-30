@@ -2,7 +2,24 @@ use super::{PyChecked, PyStored, optional, stored};
 use crate::{errors, store::PyMysqlStore};
 use pyo3::{prelude::*, types::PyList};
 use std::sync::Arc;
-use stonetread::{AgentKey, AgentRead, AgentSource, AgentStore, Author, MemoryAgents, MysqlStore};
+use stonetread::{
+    AgentKey, AgentRead, AgentRevision, AgentSource, AgentStore, Author, MemoryAgents, MysqlStore,
+};
+
+fn revision_type(py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
+    py.import("stonetread._definitions")?
+        .getattr("AgentRevision")
+}
+
+fn as_revision<'py>(class: &Bound<'py, PyAny>, row: AgentRevision) -> PyResult<Bound<'py, PyAny>> {
+    class.call1((
+        row.key.as_str(),
+        row.revision,
+        row.spec.map(super::PySpec),
+        row.changed_by,
+        time::OffsetDateTime::from(row.changed_at),
+    ))
+}
 
 #[derive(Clone)]
 enum Backend {
@@ -140,6 +157,29 @@ impl PyAgents {
             },
         )
     }
+    /// Read the exact revision. A missing revision returns None. A deletion has spec=None.
+    fn get_revision<'py>(
+        &self,
+        py: Python<'py>,
+        key: String,
+        revision: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let this = self.clone();
+        errors::coroutine(
+            py,
+            async move {
+                Ok(this
+                    .store()
+                    .await?
+                    .get_revision(&key.into(), &revision)
+                    .await?)
+            },
+            |py, row| match row {
+                Some(r) => as_revision(&revision_type(py)?, r),
+                None => Ok(py.None().into_bound(py)),
+            },
+        )
+    }
     #[pyo3(signature=(key,before=None,limit=50))]
     fn history<'py>(
         &self,
@@ -160,17 +200,9 @@ impl PyAgents {
             },
             |py, rows| {
                 let out = PyList::empty(py);
-                let revision = py
-                    .import("stonetread._definitions")?
-                    .getattr("AgentRevision")?;
+                let revision = revision_type(py)?;
                 for row in rows {
-                    out.append(revision.call1((
-                        row.key.as_str(),
-                        row.revision,
-                        row.spec.map(super::PySpec),
-                        row.changed_by,
-                        time::OffsetDateTime::from(row.changed_at),
-                    ))?)?;
+                    out.append(as_revision(&revision, row)?)?;
                 }
                 Ok(out.into_any())
             },

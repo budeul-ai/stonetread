@@ -1351,6 +1351,10 @@ python = "crates/stonetread-py/tests/test_definitions.py::test_toolset_providers
 rust = "crates/stonetread/tests/definitions.rs::toolset_providers_preserve_identity_and_recheck_approval"
 
 [[pair]]
+python = "crates/stonetread-py/tests/test_definitions.py::test_lookup_during_approval_does_not_restore_old_tools"
+rust = "crates/stonetread/tests/definitions.rs::toolset_providers_preserve_identity_and_recheck_approval"
+
+[[pair]]
 python = "crates/stonetread-py/tests/test_definitions.py::test_unknown_frame_preserves_extensions_and_continues"
 rust = "crates/stonetread-agui/tests/tail.rs::future_event_survives_live_after_and_join"
 

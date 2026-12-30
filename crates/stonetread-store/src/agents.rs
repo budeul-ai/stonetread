@@ -168,4 +168,22 @@ impl AgentStore for MemoryAgents {
                 .collect())
         })
     }
+    fn get_revision<'a>(
+        &'a self,
+        key: &'a AgentKey,
+        id: &'a str,
+    ) -> StoreFuture<'a, Option<AgentRevision>> {
+        Box::pin(async move {
+            key.validate()?;
+            // Writes append a single entry for each revision, including deletion.
+            let Ok(index) = usize::try_from(revision(id)? - 1) else {
+                return Ok(None);
+            };
+            Ok(self
+                .read()
+                .get(key)
+                .and_then(|rows| rows.get(index))
+                .cloned())
+        })
+    }
 }

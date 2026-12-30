@@ -6,6 +6,7 @@ import pytest
 from stonetread import (
     AgentSpec,
     AgentSpecError,
+    AgentRevision,
     AgentRevisionConflictError,
     AgentAlreadyExistsError,
     AgentSetupFailedError,
@@ -86,10 +87,22 @@ async def lifecycle(store: MemoryStore | MysqlStore) -> None:
         first = await rt.run("t", "devops", messages=[Message.user("go")])
         assert (await first.wait()).text == "one"
         view = await rt.run_snapshot("t", first.run_id)
-        assert view["definitionRevision"] == "1"
+        first_revision = view["definitionRevision"]
+        assert first_revision == "1"
         assert view["text"] == "one"
         two = await rt.check_agent(AgentSpec.from_yaml(BASE.replace("original", "updated")))
         await agents.update(two, expected="1", by="editor")
+        original = await agents.get_revision("devops", first_revision)
+        assert isinstance(original, AgentRevision) and original.spec
+        assert original.revision == one.revision and original.spec.instructions == "original"
+        assert original.key == "devops" and original.changed_by == "editor"
+        current = await agents.get_revision("devops", "2")
+        assert current and current.spec and current.spec.instructions == "updated"
+        assert await agents.get_revision("other", "1") is None
+        assert await agents.get_revision("devops", "3") is None
+        for invalid in ["", "0", "01", "-1", "v1", "18446744073709551616"]:
+            with pytest.raises(InvalidArgumentError):
+                await agents.get_revision("devops", invalid)
         with pytest.raises(AgentRevisionConflictError):
             await agents.update(two, expected="1", by="editor")
         follow = await rt.run(agent="devops", threadless=True, messages=[Message.user("go")])
@@ -99,7 +112,13 @@ async def lifecycle(store: MemoryStore | MysqlStore) -> None:
         assert (await agents.list())[0].revision == "2"
         await agents.delete("devops", "2", by="editor")
         assert await agents.get("devops") is None
-        assert [r.revision for r in await agents.history("devops")] == ["3", "2", "1"]
+        history = await agents.history("devops")
+        assert [r.revision for r in history] == ["3", "2", "1"]
+        assert history[0] == await agents.get_revision("devops", "3")
+        assert history[0].spec is None
+        assert history[2].changed_at == original.changed_at
+        old = await agents.get_revision("devops", "1")
+        assert old and old.spec and old.spec.to_dict() == one.spec.to_dict()
         with pytest.raises(AgentAlreadyExistsError):
             await agents.create(checked, by="editor")
 
@@ -406,6 +425,37 @@ async def test_toolset_providers_and_custom_source() -> None:
     linked = RunStart(None, "turn", "devops", Author("me"), 1, root_run_id="root.1", team=team)
     await custom.assemble(AgentSpec.from_yaml(BASE + "toolsets: [github]"), linked)
     assert seen[-1].team == team and seen[-1].subagent_parent is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("remove", [False, True])
+async def test_lookup_during_approval_does_not_restore_old_tools(remove: bool) -> None:
+    store = MemoryStore()
+    agents = store.agents()
+    toolset = ScriptedToolset(
+        "museum",
+        tools={"find": "find an exhibit"},
+        account="desk",
+        policy={"open": ["find"], "default": {"closed": "unavailable"}},
+    )
+    registry = AgentCatalog(models={"balanced": ("scripted", "local")}, toolsets=[toolset])
+    model = ScriptedProvider([Call("museum__find", {}), Text("done")])
+    async with Runtime(store=store, agent_source=agents, model_providers=[model], catalog=registry) as rt:
+        tools = "toolsets: [{use: museum, approval: true}]"
+        first = await rt.check_agent(AgentSpec.from_yaml(BASE + tools))
+        await agents.create(first, by="editor")
+        run = await rt.run("t", "devops", requested_by="me", messages=[Message.user("find")])
+        question = (await run.wait()).interrupts[0]
+        updated = BASE.replace("original", "updated") + ("" if remove else tools)
+        second = await rt.check_agent(AgentSpec.from_yaml(updated))
+        await agents.update(second, expected="1", by="editor")
+        row = await agents.get_revision("devops", "1")
+        assert row and row.spec and row.spec.instructions == "original"
+        assert not toolset.calls
+        resumed = await rt.answer("t", [Answer.approve(question.id)], by="me")
+        assert (await resumed.wait()).text == "done"
+        assert "updated" in model.requests[-1].instructions
+        assert len(toolset.calls) == (0 if remove else 1)
 
 
 @pytest.mark.mysql
