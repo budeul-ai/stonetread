@@ -3,6 +3,9 @@
 
 #[path = "response.rs"]
 mod response;
+#[path = "run_text.rs"]
+mod run_text;
+pub use run_text::{RunTextCursor, RunTextEvent, RunTextStream};
 #[path = "task_events.rs"]
 mod task_events;
 

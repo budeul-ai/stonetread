@@ -857,6 +857,38 @@ impl Runtime {
         self.inner.subscriptions.subscribe(&scope, at).await
     }
 
+    /// Read the current requester's text from exactly one run in a conversation.
+    ///
+    /// Authenticate `by` and check access to the conversation first. Recheck access
+    /// before disclosure. This can include drafts produced before tools or approvals.
+    /// The stream omits tool payloads, reasoning, raw errors, and other runs' events.
+    /// It never submits input, starts work or follows a merge or continuation.
+    /// Local deletion stops buffered output. A different worker's deletion is
+    /// observed on a page read or the tailer's next update.
+    ///
+    /// Pass `None` to read from the start or the last applied text event's
+    /// [cursor](crate::RunTextEvent::cursor) to resume. A message open there starts
+    /// with a synthetic Start without a cursor. Use [`Self::run_snapshot`] for
+    /// committed output when history has expired. Dropping a stream leaves the run alone.
+    ///
+    /// # Errors
+    /// Unknown runs and wrong or absent requesters return `INVALID_ARGUMENT`, as do
+    /// stale or mismatched cursors. Deletion and shutdown end an open stream with
+    /// `THREAD_DELETED` and `SHUT_DOWN` respectively. A gap while reading is `STORE_FAILED`.
+    pub async fn subscribe_run_text(
+        &self,
+        thread: &ThreadId,
+        run_id: &crate::RunId,
+        by: &Author,
+        after: Option<&crate::RunTextCursor>,
+    ) -> Result<crate::RunTextStream> {
+        self.open()?;
+        self.inner
+            .subscriptions
+            .subscribe_run_text(thread, run_id, by, after)
+            .await
+    }
+
     /// Follow the private events of **one** independent task across turns. The application
     /// authenticates `by` and checks access to the conversation. Unknown tasks and tasks of
     /// another requester both give `INVALID_ARGUMENT`. Requires requester-scoped usage reads.

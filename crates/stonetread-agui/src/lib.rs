@@ -43,7 +43,10 @@ pub use request::{
 };
 pub use snapshot::{RunSnapshot, RunToolCall, ThreadSnapshot, run_snapshot, snapshot};
 pub use sse::{Sse, frame, last_event_id, sse};
-pub use subscribe::{Frame, Subscription, Subscriptions, ThreadUpdated, ThreadWatch};
+pub use subscribe::{
+    Frame, RunTextCursor, RunTextEvent, RunTextStream, Subscription, Subscriptions, ThreadUpdated,
+    ThreadWatch,
+};
 pub use tail::{EventTailer, TailerSettings};
 pub use translate::Translator;
 pub use waking::Waking;

@@ -8,7 +8,10 @@ use http::{HeaderMap, HeaderValue};
 use pyo3::exceptions::{PyStopAsyncIteration, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyString};
-use stonetread::{Author, Subscribe, Subscription, TaskWatch, ThreadId, ThreadWatch, agui};
+use stonetread::{
+    Author, RunId, RunTextCursor, RunTextEvent, RunTextStream, Subscribe, Subscription, TaskWatch,
+    ThreadId, ThreadWatch, agui,
+};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
@@ -206,6 +209,84 @@ impl ResponseSubscription {
     }
 }
 
+fn run_text_event_to_py(py: Python<'_>, event: RunTextEvent) -> PyResult<Bound<'_, PyAny>> {
+    let mut record = Record::new(py);
+    if let Some(cursor) = event.cursor() {
+        let value = Record::new(py)
+            .set("thread_id", cursor.thread_id.as_str())?
+            .set("run_id", cursor.run_id.as_str())?
+            .set("seq", cursor.seq)?
+            .build("RunTextCursor")?;
+        record = record.set("cursor", value)?;
+    }
+    match event {
+        RunTextEvent::Start { message_id, .. } => record
+            .set("kind", "start")?
+            .set("message_id", message_id.as_str())?,
+        RunTextEvent::Delta {
+            message_id, delta, ..
+        } => record
+            .set("kind", "delta")?
+            .set("message_id", message_id.as_str())?
+            .set("delta", delta)?,
+        RunTextEvent::End {
+            message_id,
+            incomplete,
+            ..
+        } => record
+            .set("kind", "end")?
+            .set("message_id", message_id.as_str())?
+            .set("incomplete", incomplete)?,
+        RunTextEvent::Finished { status } => record
+            .set("kind", "finished")?
+            .set("status", status.as_str())?,
+    }
+    .build("RunTextEvent")
+}
+
+#[pyclass(frozen, module = "stonetread._native")]
+pub(crate) struct RunTextSubscription {
+    state: Arc<StreamState<RunTextStream>>,
+}
+
+impl RunTextSubscription {
+    pub(crate) fn open(
+        py: Python<'_>,
+        facade: Arc<Facade>,
+        thread: ThreadId,
+        run_id: RunId,
+        by: Author,
+        after: Option<RunTextCursor>,
+    ) -> PyResult<Opening<'_, Self>> {
+        let state = StreamState::new(None);
+        let opening = state.open(py, async move {
+            facade
+                .get()?
+                .subscribe_run_text(&thread, &run_id, &by, after.as_ref())
+                .await
+        })?;
+        Ok((Self { state }, opening))
+    }
+}
+
+impl Drop for RunTextSubscription {
+    fn drop(&mut self) {
+        self.state.abandon();
+    }
+}
+
+#[pymethods]
+impl RunTextSubscription {
+    fn next_event<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let state = self.state.clone();
+        errors::awaitable(py, async move { state.next().await }, run_text_event_to_py)
+    }
+
+    fn close<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        self.state.close(py)
+    }
+}
+
 #[pyclass(frozen, module = "stonetread._native")]
 pub(crate) struct WatchSubscription {
     state: Arc<StreamState<ThreadWatch>>,
@@ -324,6 +405,7 @@ fn last_event_id(header: Option<&Bound<'_, PyAny>>) -> PyResult<Option<u64>> {
 
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<ResponseSubscription>()?;
+    m.add_class::<RunTextSubscription>()?;
     m.add_class::<WatchSubscription>()?;
     m.add_class::<TaskSubscription>()?;
     m.add_function(wrap_pyfunction!(last_event_id, m)?)?;
