@@ -101,7 +101,7 @@ impl TaskHandle {
     }
 
     /// Inspect a server-side dispatch, even when its reply was lost. Use a
-    /// fresh entry from [Self::tool_outcomes]. Authenticate the requester and
+    /// fresh entry from [`Self::tool_outcomes`]. Authenticate the requester and
     /// authorize the private read in the host before calling this method.
     ///
     /// Only a checked, unstarted call returns `Ok(None)`. A stale selector,
