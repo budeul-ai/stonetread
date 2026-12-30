@@ -92,7 +92,10 @@ pub(super) fn cancel(
         if !observers.is_empty() {
             for id in crate::rules::stopped_runs(&outcome, &news) {
                 if tx.rows.run(id).is_some_and(|row| {
-                    matches!(row.status, RunStatus::Cancelled | RunStatus::Interrupted)
+                    matches!(
+                        row.status,
+                        RunStatus::Interrupted | RunStatus::Cancelled | RunStatus::Succeeded
+                    )
                 }) {
                     super::writes::add_outbox_rows(tx, id, observers.to_vec(), Duration::ZERO)?;
                 }

@@ -96,7 +96,7 @@ async fn cancel_in(
             if let Some(row) = tx.run(id).await?
                 && matches!(
                     row.run.status,
-                    RunStatus::Interrupted | RunStatus::Cancelled
+                    RunStatus::Interrupted | RunStatus::Cancelled | RunStatus::Succeeded
                 )
             {
                 super::writes::outbox_rows(tx, row.id, observers, Duration::ZERO).await?;

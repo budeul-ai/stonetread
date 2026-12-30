@@ -2,9 +2,13 @@
 mod support;
 
 use serde_json::json;
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 use std::time::Duration;
 use stonetread::testing::{Pause, Reply, ScriptedProvider};
-use stonetread::{RuntimeBuilder, Usage, prelude::*};
+use stonetread::{ClockOffset, RuntimeBuilder, Usage, prelude::*};
 
 async fn resume(rt: &Runtime, request: RunRequest, by: &Author) -> anyhow::Result<()> {
     let first = rt
@@ -201,4 +205,126 @@ async fn nonblocking_reply_is_its_own_request() -> anyhow::Result<()> {
     assert_eq!(reader.usage, Usage::new(8, 3));
     rt.shutdown().await;
     Ok(())
+}
+
+#[derive(Clone, Default)]
+struct ParentStops(Arc<AtomicUsize>);
+
+impl RunObserver for ParentStops {
+    fn observe_stops(&self) -> bool {
+        true
+    }
+
+    fn run_finished<'a>(
+        &'a self,
+        _: &'a Runtime,
+        run: &'a FinishedRun,
+    ) -> BoxFuture<'a, Result<(), ObserverError>> {
+        Box::pin(async move {
+            if run.agent == "lead" && matches!(run.outcome, Outcome::Cancelled) {
+                assert_eq!(run.messages().len(), 0);
+                assert_eq!(run.requested_by, Some(Author::user("sam")));
+                if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return Err(ObserverError::new("try once more"));
+                }
+            }
+            Ok(())
+        })
+    }
+}
+
+async fn parked_parent(builder: RuntimeBuilder, clock: ClockOffset) -> anyhow::Result<()> {
+    let hold = Pause::new();
+    let model = ScriptedProvider::new()
+        .script(
+            "lead",
+            [
+                Reply::call("delegate_task", json!({"agent":"child", "task":"read"}))
+                    .usage(Usage::new(5, 2)),
+            ],
+        )
+        .script(
+            "child",
+            [Reply::text("private").pause_after(0, hold.clone())],
+        );
+    let stops = ParentStops::default();
+    let rt = builder
+        .model_provider(model.clone())
+        .clock(clock.clone())
+        .observer("desk", stops.clone())
+        .manual_ticks()
+        .flush_interval(Duration::from_millis(2))
+        .agent(
+            Agent::builder("lead")
+                .model("scripted:lead")
+                .subagent(Subagent::new("child").description("Read books"))
+                .build()?,
+        )
+        .agent(Agent::builder("child").model("scripted:child").build()?)
+        .build()
+        .await?;
+    let owner = Author::user("sam");
+    let thread = ThreadId::generate();
+    let first = rt
+        .run(
+            RunRequest::new(&thread, "lead")
+                .requested_by(&owner)
+                .message(Message::user("read")),
+        )
+        .await?;
+    tokio::time::timeout(Duration::from_secs(10), hold.entered()).await?;
+    support::wait_until("parent parked", || async {
+        first
+            .current_status()
+            .await
+            .is_ok_and(|s| s == RunStatus::Succeeded)
+    })
+    .await;
+    let at = first.run_ref();
+    let pending = rt.run_progress(&at, &owner).await?;
+    assert_eq!(pending.usage, Usage::new(5, 2));
+    rt.cancel(&at).await?;
+    rt.cancel(&at).await?;
+    hold.release();
+    let end = rt.run_progress(&at, &owner).await?;
+    assert_eq!(end.usage, pending.usage);
+    for _ in 0..3 {
+        clock.advance(Duration::from_secs(2));
+        rt.test_control().tick_sweep().await;
+    }
+    rt.shutdown().await;
+    assert_eq!(
+        (
+            pending.current.status,
+            end.current.status,
+            stops.0.load(Ordering::SeqCst)
+        ),
+        (RunStatus::Running, RunStatus::Cancelled, 2)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn parent_waiting_on_delegation_stops_once_and_retries() -> anyhow::Result<()> {
+    let clock = ClockOffset::new();
+    Box::pin(parked_parent(
+        Runtime::builder().store(MemoryStore::with_clock(clock.clone())),
+        clock,
+    ))
+    .await
+}
+
+#[cfg_attr(
+    not(stonetread_test_mysql),
+    ignore = "requires STONETREAD_TEST_MYSQL_URL"
+)]
+#[tokio::test]
+async fn mysql_parent_waiting_on_delegation_stops_once_and_retries() -> anyhow::Result<()> {
+    let clock = ClockOffset::new();
+    let Some(db) =
+        stonetread_store::testing::TestDatabase::create_with_clock("st_wait", clock.clone()).await
+    else {
+        return Ok(());
+    };
+    Box::pin(parked_parent(Runtime::builder().store(db.store()), clock)).await
 }

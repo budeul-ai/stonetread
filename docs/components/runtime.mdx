@@ -116,7 +116,7 @@ let status = progress.current.status;
 let tokens = progress.usage.input_tokens;
 ```
 
-`origin`은 병합된 별칭을 해석한 뒤 실제 첫 실행을 가리킨다. `current`는 차단 질문이 남아 있으면 그 실행을, 응답이 모두 접수되면 멈춘 단계를 이어받은 첫 후속 실행을 따른다. 대기가 취소되면 화면용 상태가 `Cancelled`가 될 수 있다. 원래 상태는 `current.current_status()`로 읽는다.
+`origin`은 병합된 별칭을 해석한 뒤 실제 첫 실행을 가리킨다. `current`는 차단 질문이 남아 있으면 그 실행을, 응답이 모두 접수되면 멈춘 단계를 이어받은 첫 후속 실행을 따른다. 위임한 자식의 작업을 기다리는 동안 부모의 실행이 이미 끝났어도 진행 상태는 `Running`이다. 답변을 기다리는 경우에는 `Interrupted`로 표시한다. 대기가 취소되면 화면용 상태가 `Cancelled`가 될 수 있다. 원래 상태는 `current.current_status()`로 읽는다.
 
 `usage`는 같은 요청의 각 실행이 저장한 최종 사용량을 한 번만 더한다. 별도 자식 호출, 같은 계획의 다른 단계, 차단하지 않는 질문의 늦은 응답은 제외한다. 한 요청이 다른 요청과 병합됐다면 각 별칭의 사용량을 다시 합산하지 않는다. [도예 공방의 가마 예약 예제](../../examples/handbook/src/bin/studio-progress.rs)
 

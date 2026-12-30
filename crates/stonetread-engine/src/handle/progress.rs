@@ -8,6 +8,7 @@ use stonetread_core::{
     RunRef, RunStatus, Store, Usage,
 };
 
+use super::{Followed, carried_on_by};
 use crate::{Engine, RunHandle, visibility};
 
 /// A view of one request, without waiting for the active run.
@@ -18,7 +19,9 @@ pub struct RunProgress {
     pub origin: RunRef,
     /// Agent shared by every run in this chain.
     pub agent: AgentKey,
-    /// Current run. A stopped interruption with no carrier projects as cancelled.
+    /// Current run. Waiting on a delegate projects as running, or interrupted
+    /// if an answer is needed. Stopping the wait without a carrier projects
+    /// as cancelled.
     /// The original stored status is available via [`RunHandle::current_status`].
     pub current: RunHandle,
     /// Sum of committed totals for these runs only, once per run. No child usage.
@@ -32,7 +35,7 @@ enum Step {
     Next(RunId),
 }
 
-async fn step(store: &dyn Store, record: &RunRecord) -> Result<Step> {
+async fn step(store: &dyn Store, record: &mut RunRecord) -> Result<Step> {
     if !matches!(record.status, RunStatus::Succeeded | RunStatus::Interrupted) {
         return Ok(Step::End);
     }
@@ -49,6 +52,15 @@ async fn step(store: &dyn Store, record: &RunRecord) -> Result<Step> {
         .iter()
         .filter(|q| q.status == QuestionStatus::Pending)
         .count();
+    if open > 0 {
+        // A parent can finish its turn while the request still waits for
+        // delegates. Match wait() without exposing any child questions.
+        record.status = match carried_on_by(store, record, &questions).await? {
+            Followed::Wait => RunStatus::Running,
+            Followed::Interrupted(_) => RunStatus::Interrupted,
+            _ => record.status,
+        };
+    }
     if open != questions.len()
         && let Some(next) = store
             .first_continuation(&record.scope, &record.agent, &record.run_id)
@@ -130,7 +142,7 @@ impl Engine {
             if row.agent != parent.agent || row.request.dispatch_id != parent.request.dispatch_id {
                 break;
             }
-            let reserved = match step(store, &parent).await? {
+            let reserved = match step(store, &mut parent).await? {
                 Step::Next(id) if id == origin.run_id => false,
                 Step::Reserved(id) if id == row.run_id && row.status == RunStatus::Queued => true,
                 _ => break,
@@ -151,7 +163,7 @@ impl Engine {
                 break;
             }
             usage.add(row.totals.map_or_default(|t| t.usage));
-            match step(store, &row).await? {
+            match step(store, &mut row).await? {
                 Step::End | Step::Reserved(_) => break,
                 Step::Stopped => {
                     row.status = RunStatus::Cancelled;

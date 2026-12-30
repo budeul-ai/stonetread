@@ -802,6 +802,8 @@ pub(crate) fn reconciliation_news(retry: &stonetread_core::PendingQuestion) -> V
 
 // A stop may close several blocking questions on one run. Its earlier
 // interruption stays immutable. Only a new transition can add a delivery.
+// Closing a parked subagent question also stops a parent whose own turn
+// already succeeded. A repeated stop has no newly closed question.
 pub(crate) fn stopped_runs<'a>(
     outcome: &'a stonetread_core::CancelOutcome,
     news: &'a [ThreadNews],

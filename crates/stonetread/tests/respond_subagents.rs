@@ -711,6 +711,9 @@ async fn an_approval_beside_the_delegate(store: Arc<dyn Store>) {
         &["STARTED", "FINISHED:suspended"]
     );
 
+    let parent = runs(&store, &thread).await[0].run_ref();
+    let waiting = rt.run_progress(&parent, &sam()).await.unwrap();
+    assert_eq!(waiting.current.status, RunStatus::Interrupted);
     let history = held(&rt, &thread).await;
     let second = post(
         &thread,
@@ -724,7 +727,17 @@ async fn an_approval_beside_the_delegate(store: Arc<dyn Store>) {
             .await
             .unwrap(),
     );
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    support::wait_until("the partial answer reserved a carrier", || async {
+        runs(&store, &thread).await.len() == 2
+    })
+    .await;
+    let queued = runs(&store, &thread).await[1].run_ref();
+    for handle in [&parent, &queued] {
+        let progress = rt.run_progress(handle, &sam()).await.unwrap();
+        assert_eq!(progress.current.run_ref(), parent);
+        assert_eq!(progress.current.status, RunStatus::Running);
+        assert_eq!(progress.usage, waiting.usage);
+    }
     assert!(!reader.is_finished(), "the carrier waits for the sub-agent");
     pause.release();
     let rest = reader.await.unwrap();
@@ -738,6 +751,9 @@ async fn an_approval_beside_the_delegate(store: Arc<dyn Store>) {
     let call = delegate_calls(&store, &thread).await.remove(0);
     assert_eq!(results(&rest)[&call], (1, "found".to_owned()));
     assert_eq!(text(&rest), "Published and found.");
+    let done = rt.run_progress(&parent, &sam()).await.unwrap();
+    assert_eq!(done.current.run_ref(), queued);
+    assert_eq!(done.current.status, RunStatus::Succeeded);
     model.assert_done();
     rt.shutdown().await;
 }
