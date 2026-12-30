@@ -32,7 +32,7 @@ const sidebars = {
         'design/overview', 'design/runtime', 'design/task-and-run', 'design/scheduling', 'design/multi-agent',
         'design/subagents', 'design/collaboration', 'design/open-source', 'design/output', 'design/storage',
         'design/memory', 'design/jobs', 'design/permissions', 'design/declarative-permissions', 'design/delegated-approvals',
-        'design/skills-and-toolsets', 'design/agent-definitions', 'design/stonetread-admin', 'design/ag-ui-a2ui-upgrade',
+        'design/skills-and-toolsets', 'design/agent-definitions', 'design/ag-ui-a2ui-upgrade',
         'design/python-bindings', 'design/timestamps', 'design/decisions',
       ],
     },

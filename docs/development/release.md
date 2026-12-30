@@ -22,8 +22,6 @@
 
 [API 검사](../../.github/workflows/compatibility.yml)는 현재 버전 계열의 첫 태그를 기준으로 Rust 공개 항목과 Python 공개 모듈·재노출 이름·네이티브 스텁을 대조한다. 새 계열의 첫 태그가 없을 때는 PR의 공통 조상 또는 직전 커밋을 사용한다. 0.2.x에서 0.3.0으로 전환할 때는 [위임 승인에 필요한 공개 타입 변경](../design/delegated-approvals.md#upgrade)이 있는 `stonetread-core`와 `stonetread-agui`에 실제 버전 차이를 적용한다. 다른 크레이트와 이후 0.3.x 변경은 패치 호환성을 검사한다.
 
-`admin/`은 별도 Cargo 작업 공간이자 Python 패키지다. SDK 게시 작업에 포함되지 않으며 현재는 소스 체크아웃으로 연결한다.
-
 - 패치 릴리스에서는 공개 Rust API, Python import와 스텁, 기본 기능, 최소 도구 버전과 지원 플랫폼의 호환성을 확인한다.
   호환성을 깨는 변경은 영향과 전환 방법을 정리하고 다음 마이너 버전에서 검토한다.
 - 질문 지문과 승인 키를 바꿀 때 기존 미결 질문의 재개, 동의 범위와 철회를 검사한다.
@@ -35,8 +33,8 @@
 ## 릴리스 후보 준비
 
 1. 새 버전이 필요하면 워크스페이스 버전과 내부 의존성 8개의 `=X.Y.Z`를 함께 바꾸고
-   `cargo update --workspace`를 실행한다. `admin/Cargo.toml`의 SDK 버전도 같은 값으로 맞춘다.
-   별도 워크스페이스인 `admin`, `examples/deskhand`, `examples/handbook`, `examples/museum`,
+   `cargo update --workspace`를 실행한다.
+   별도 워크스페이스인 `examples/deskhand`, `examples/handbook`, `examples/museum`,
    `examples/team-interop`의 Cargo.lock도 갱신한다. Python 의존성이 바뀌면 바인딩과 예제의 `uv lock`을 실행한다.
 2. [변경 기록](../../CHANGELOG.md)과 설치 예제를 검토한다. Rust 최소 버전은 1.100이고
    개발·릴리스 도구는 [rust-toolchain.toml](../../rust-toolchain.toml)에 고정한다.
