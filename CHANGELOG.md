@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.4.4
+
+- Applications can return direct candidate summaries with the selected agent. Active pinned revisions can be read together. The selected child still resolves against current authority at execution.
+- A dynamic toolset can serve explicit default members and additional members referenced by active Skills. Hosts can load a Skill document with text attachments in memory.
+- Rust hosts can page conversation messages in either direction and follow the original run through continuations with cumulative usage. The host must recheck access before displaying messages.
+- Task tool dispatch facts can be checked independently of a final response. Apps remain responsible for reconciling uncertain external effects.
+- Root task observers can receive retried completion notifications. Run observers can opt into explicit queued and interrupted stops. Drain older workers before switching a persistent worker pool to the new observer configuration. The new notifications are not backfilled for already admitted tasks.
+- Existing applications keep the default observer behavior. No new SQL migration is required.
+
 ## 0.4.3
 
 - Rust and Python can subscribe to the text of one existing conversation run with `Runtime::subscribe_run_text` or `Runtime.subscribe_run_text`. Resume after the last applied text event without submitting input again. The subscription stays on that run through worker handoff and stops at its terminal status, including interruption. A host must authenticate the requester and recheck access before displaying drafts.
