@@ -164,7 +164,7 @@ impl PySkill {
     #[pyo3(signature = (markdown, files=None, *, approval=None, pin_content=false))]
     fn from_document(
         py: Python<'_>,
-        markdown: String,
+        markdown: &str,
         files: Option<BTreeMap<String, String>>,
         approval: Option<&tool::PyApproval>,
         pin_content: bool,
@@ -175,7 +175,7 @@ impl PySkill {
                     .into_iter()
                     .flatten()
                     .map(|(path, text)| SkillFile { path, text });
-                Skill::from_document(&markdown, files)
+                Skill::from_document(markdown, files)
             })
             .map_err(|error| errors::to_py(py, &error))?;
         Ok(Self::with_access(skill, approval, pin_content))
