@@ -138,10 +138,11 @@ async fn save(
         .collect();
     // The final revision also makes all pending notices recoverable. The existing
     // active index keeps a settled record until every named observer is done.
-    if !team.active() && !team.observers.is_empty() && team.settled_at_ms.is_none() {
+    let active = team.active();
+    if !active && !team.observers.is_empty() && team.settled_at_ms.is_none() {
         team.settled_at_ms = Some(now_ms(inner).await?);
     }
-    record.active = team.active() || !team.observers.is_empty();
+    record.active = active || !team.observers.is_empty();
     record.state = serde_json::to_value(&*team).map_err(|e| Error::store(e.to_string()))?;
     let result = conversation::publication(team, previous.as_ref())?;
     let store = storage(inner)?;

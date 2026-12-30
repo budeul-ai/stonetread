@@ -53,6 +53,9 @@ impl TaskObserver for Receipt {
                         && q.origin.task.as_ref() == Some(&wait.task.id))
             );
             self.received.send(wait.task.clone()).unwrap();
+            if matches!(self.action, Action::Fail) {
+                return Err(ObserverError::new("verify again"));
+            }
             Ok(())
         })
     }
@@ -115,10 +118,10 @@ async fn crash_before_ack(app: App) {
 
 async fn resume_wait_and_cancel(app: App) {
     app.script("mail", [send("owner")]);
-    let (observer, mut notices) = channel(Action::Ack);
+    let (observer, mut notices) = channel(Action::Fail);
     let rt = app
         .builder(&app.store)
-        .task_observer("verify", observer.clone())
+        .task_observer("verify", observer)
         .build()
         .await
         .unwrap();
@@ -126,8 +129,12 @@ async fn resume_wait_and_cancel(app: App) {
     let waiting = notices.recv().await.unwrap();
     assert_eq!(waiting.status, TaskStatus::WaitingInput);
     assert_eq!(waiting.id, task.id());
+    // A transient error must not park the failed check in the idle cache.
+    rt.test_control().tick_sweep().await;
+    assert_eq!(notices.recv().await.unwrap(), waiting);
     rt.test_control().kill().await;
     drop(rt);
+    let (observer, mut notices) = channel(Action::Ack);
     let rt = app
         .builder(&app.peer)
         .task_observer("verify", observer)
@@ -167,8 +174,12 @@ async fn retry_only_missing_observer(app: App) {
     rt.shutdown().await;
     app.clock.advance(Duration::from_secs(5));
     let (ok, mut received) = channel(Action::Ack);
-    let peer = app
-        .builder(&app.peer)
+    // A reporting worker with no registered task lead can recover deliveries.
+    let peer = Runtime::builder()
+        .store(app.peer.clone())
+        .clock(app.clock.clone())
+        .model_provider(app.model.clone())
+        .agent(agent("monitor").build().unwrap())
         .task_observer("a", ok.clone())
         .task_observer("b", ok.clone())
         .task_observer("c", ok)

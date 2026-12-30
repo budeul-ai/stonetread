@@ -102,7 +102,11 @@ pub(crate) fn kick(inner: &Arc<Inner>, root: &str) {
 }
 
 pub(crate) async fn sweep(inner: &Arc<Inner>) {
-    if inner.collaborators.is_empty() {
+    let observe_only = inner.collaborators.is_empty();
+    if observe_only
+        && inner.task_observers.is_empty()
+        && inner.settings.retired_observers.is_empty()
+    {
         return;
     }
     let Ok(store) = storage(inner) else { return };
@@ -123,6 +127,11 @@ pub(crate) async fn sweep(inner: &Arc<Inner>) {
             let mut sleeping = inner.team_scheduler.idle();
             sleeping.retain(|_, (_, until)| *until > now);
             for row in rows {
+                // A delivery-only host cannot execute a turn. Only wake it for
+                // trees which have already committed the settlement marker.
+                if observe_only && row.state.get("settled_at_ms").is_none() {
+                    continue;
+                }
                 if sleeping
                     .get(&row.root)
                     .is_none_or(|(version, _)| *version != row.version)
@@ -483,10 +492,13 @@ pub(super) async fn reconcile(inner: &Arc<Inner>, root: &str, background: bool) 
             continue;
         }
         if serde_json::to_value(&team).map_err(|e| Error::store(e.to_string()))? == row.state {
-            if background && !inner.task_observers.is_empty() {
-                super::observer::waiting(inner, &row, &team).await;
-            }
-            if team.idle_on_questions(now) {
+            if background
+                && !inner.task_observers.is_empty()
+                && !super::observer::waiting(inner, &row, &team).await
+            {
+                // A transient app error should retry on the next sweep.
+                inner.team_scheduler.idle().remove(root);
+            } else if team.idle_on_questions(now) {
                 inner.team_scheduler.idle().insert(
                     row.root,
                     (row.version, inner.clock.now() + Duration::from_secs(60)),

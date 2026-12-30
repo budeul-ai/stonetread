@@ -19,6 +19,8 @@ pub struct TaskSnapshot {
     pub root_id: String,
     pub parent_id: Option<String>,
     pub instance_id: String,
+    /// The complete [`Author::id`], including any user prefix. Recover the
+    /// original ID with [`Author::new`] without prepending another prefix.
     pub requested_by: Option<String>,
     pub agent: String,
     pub instruction: String,

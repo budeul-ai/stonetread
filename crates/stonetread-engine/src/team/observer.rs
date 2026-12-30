@@ -178,7 +178,7 @@ impl Engine {
 
 /// Recover a wait from state, not from a run's finish (which can precede the
 /// task transition). No outstanding work is created once the wait is over.
-pub(super) async fn waiting(inner: &Inner, row: &TeamRecord, team: &Team) {
+pub(super) async fn waiting(inner: &Inner, row: &TeamRecord, team: &Team) -> bool {
     let now = inner.clock.now();
     let waiting = &inner.team_scheduler.waiting;
     let turns = {
@@ -204,6 +204,7 @@ pub(super) async fn waiting(inner: &Inner, row: &TeamRecord, team: &Team) {
         }
         turns
     };
+    let mut succeeded = true;
     for job in turns {
         for (name, handler) in &inner.task_observers {
             if !team.observers.contains_key(name) || inner.queue.is_closed() {
@@ -215,6 +216,7 @@ pub(super) async fn waiting(inner: &Inner, row: &TeamRecord, team: &Team) {
                 run_id: job.run.clone(),
             };
             if !notify(handler.as_ref(), TaskNotice::Waiting(warning)).await {
+                succeeded = false;
                 // Keep no negative cache after a transient failure.
                 waiting.forget(&row.root);
                 tracing::warn!(
@@ -225,4 +227,5 @@ pub(super) async fn waiting(inner: &Inner, row: &TeamRecord, team: &Team) {
             }
         }
     }
+    succeeded
 }
