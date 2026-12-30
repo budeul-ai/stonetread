@@ -575,6 +575,14 @@ python = "crates/stonetread-py/tests/test_hooks.py::test_a_gate_that_never_retur
 rust = "crates/stonetread/tests/hooks.rs::a_gate_that_never_returns_does_not_hold_a_stop"
 
 [[pair]]
+python = "crates/stonetread-py/tests/test_observer.py::test_only_opted_in_run_observers_see_explicit_stops"
+rust = "crates/stonetread/tests/observer.rs::cancelled_before_start_retries_after_restart"
+
+[[python_only]]
+python = "crates/stonetread-py/tests/test_observer.py::test_observe_stops_requires_boolean"
+why = "Rust requires the observer to return a bool at compile time."
+
+[[pair]]
 python = "crates/stonetread-py/tests/test_observer.py::test_waiting_task_observer_rechecks_policy_and_receives_cancellation"
 rust = "crates/stonetread/tests/delegated_approvals/observers.rs::resume_wait_and_cancel"
 
@@ -1569,3 +1577,7 @@ why = "The Rust test controls the worker lease and simulated process failure."
 [[rust_only]]
 rust = "crates/stonetread/tests/run_text.rs::no_prior_run_reads"
 why = "The Rust test instruments the event page reads of a custom store."
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_skill_toolset.py::test_static_skill_document_matches_directory"
+rust = "crates/stonetread-core/src/skill.rs::stored_document_matches_directory_and_registration_keeps_content"

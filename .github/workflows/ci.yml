@@ -272,6 +272,8 @@ jobs:
           cargo run --locked --manifest-path ../../examples/handbook/Cargo.toml --bin reading-room
           cargo run --locked --manifest-path ../../examples/handbook/Cargo.toml --bin seed-kiosk
           cargo run --locked --manifest-path ../../examples/handbook/Cargo.toml --bin room-skills
+          cargo run --locked --manifest-path ../../examples/handbook/Cargo.toml --bin trail-card
+          .venv/bin/python -I ../../examples/handbook/python/trail-card.py
           cargo run --locked --manifest-path ../../examples/handbook/Cargo.toml --bin catalog-turns
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/target

@@ -747,8 +747,21 @@ pub async fn observed_stop_survives_an_earlier_ack(h: &Harness) {
     writer.finish(&*h.store, finish).await;
     let original = run_ref("t-1", "r-1");
     let stops = vec!["stonetread.stop.feed".to_owned()];
-    for invalid in [vec!["feed".to_owned()],vec![stops[0].clone(),stops[0].clone()]] {
-        assert!(h.store.cancel_observed(CancelTarget::Run(original.clone()),CLIENT_TOOL_TIMEOUT,&quiet,&invalid).await.is_err());
+    for invalid in [
+        vec!["feed".to_owned()],
+        vec![stops[0].clone(), stops[0].clone()],
+    ] {
+        assert!(
+            h.store
+                .cancel_observed(
+                    CancelTarget::Run(original.clone()),
+                    CLIENT_TOOL_TIMEOUT,
+                    &quiet,
+                    &invalid
+                )
+                .await
+                .is_err()
+        );
     }
     for _ in 0..2 {
         h.store

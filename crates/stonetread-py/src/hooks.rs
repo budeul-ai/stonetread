@@ -170,12 +170,17 @@ impl ContextSource for ContextAdapter {
 /// An observer: `obj.run_finished(runtime, run)` or `obj(runtime, run)`. It is handed the
 /// application's own `Runtime` object, held weakly.
 pub(crate) struct ObserverAdapter {
+    pub(crate) observe_stops: bool,
     pub(crate) hook: Hook,
     /// `weakref.ref` to the Python `Runtime`, set at `start()`.
     pub(crate) runtime: Arc<Py<PyAny>>,
 }
 
 impl RunObserver for ObserverAdapter {
+    fn observe_stops(&self) -> bool {
+        self.observe_stops
+    }
+
     fn run_finished<'a>(
         &'a self,
         _runtime: &'a Runtime,

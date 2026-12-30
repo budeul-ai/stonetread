@@ -198,3 +198,56 @@ async def test_task_observer_retries_only_the_failed_delivery() -> None:
         await wait_until(lambda: len(called) == 2, timeout=8)
         assert called == [root.id, root.id]
         assert saved == [FinishedTask(thread="a", task=result)]
+
+
+@pytest.mark.asyncio
+async def test_only_opted_in_run_observers_see_explicit_stops() -> None:
+    from stonetread.testing import Pause, Reply
+
+    events: list[FinishedRun] = []
+    ordinary: list[FinishedRun] = []
+
+    class Feed:
+        observe_stops = True
+
+        async def run_finished(self, runtime: Runtime, run: FinishedRun) -> None:
+            events.append(run)
+
+    def count(runtime: Runtime, run: FinishedRun) -> None:
+        ordinary.append(run)
+
+    pause = Pause()
+    model = ScriptedProvider([Reply.text("First").pause_after(0, pause)])
+    async with asyncio.timeout(20), Runtime(
+        store=MemoryStore(), model_providers=[model], agents=[Agent("desk", model="scripted")],
+        observers={"feed": Feed(), "counter": count}, flush_interval=0.002,
+    ) as rt:
+        first = await rt.run("room", "desk", requested_by="ann", messages=[Message.user("First")])
+        try:
+            await pause.entered()
+            second = await rt.run("room", "desk", requested_by="ben", messages=[Message.user("Second")])
+            await rt.cancel(second)
+            await rt.cancel(second)
+        finally:
+            pause.release()
+        assert (await first.wait()).text == "First"
+        await observers_delivered(rt)
+    assert [e.run_id for e in ordinary] == [first.run_id]
+    assert len(events) == 2
+    stopped, = [e for e in events if e.outcome == "cancelled"]
+    assert stopped.run_id == second.run_id
+    assert stopped.requested_by and stopped.requested_by.id == "ben"
+    assert stopped.messages == [] and stopped.text == ""
+    model.assert_done()
+
+
+@pytest.mark.asyncio
+async def test_observe_stops_requires_boolean() -> None:
+    class Feed:
+        observe_stops = "yes"
+
+        def run_finished(self, runtime: Runtime, run: FinishedRun) -> None:
+            pass
+
+    with pytest.raises(TypeError, match="observe_stops"):
+        await Runtime(store=MemoryStore(), observers={"feed": Feed()}).start()

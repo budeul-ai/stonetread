@@ -15,6 +15,7 @@ uv run --locked --project examples/handbook python examples/handbook/python/quic
 | [`candidate-roster`](src/bin/candidate-roster.rs) | 해안 산책로 안내소가 두 후보의 요약을 전달한다. 선택된 물때 담당자만 실행하고 버스 담당자의 정의는 읽지 않는다. |
 | [`observatory-limits`](src/bin/observatory-limits.rs) | 천문대의 연구 업무만 두 Task와 네 모델 단계로 제한한다. 같은 루트가 맡긴 날씨 확인은 계속 진행한다. 계정이나 DB 없이 `cargo run --locked --manifest-path examples/handbook/Cargo.toml --bin observatory-limits`로 실행한다. |
 | `reservation-receipt` | [방문자와 캘린더 소유자](src/bin/reservation-receipt.rs)가 다른 회의실 예약에서 응답이 끊긴다. 서비스의 예약은 한 건이고 SDK의 원 호출은 미확인 상태다. 기본은 메모리이며 `STONETREAD_HANDBOOK_MYSQL_URL`을 지정하면 전용 MySQL에 스키마를 적용하고 같은 검사를 실행한다. |
+| [`trail-card`](src/bin/trail-card.rs) · [Python](python/trail-card.py) | 호수 산책로 안내소에서 저장된 Skill과 지도를 파일 시스템에 쓰지 않고 읽는다. 계정이나 DB가 필요 없다. |
 | `packaged-skill` | [회의록 양식](src/bin/packaged-skill.rs)을 임시 폴더에 만들고 읽는다. 승인 대기 중에는 원래 호출에 읽기 분류만 있고, 사용자가 승인한 뒤에야 결과가 생긴다. |
 | `shipping` | [문서 홈](https://budeul-ai.github.io/stonetread/)의 배송비 예제다. 기본 주문 금액은 32,000원이다. 무료 배송을 확인하려면 Python 명령 뒤에 `50000`, Cargo 명령 뒤에 `-- 50000`을 붙인다. |
 | `runtime-tasks` | [두 개의 독립 작업과 후속 질문](../../docs/design/task-and-run.md)을 실행한다. 첫 Task의 모델 호출을 멈춘 상태에서 둘째 Task가 완료되고 두 답을 공유하면 마지막 질문이 단풍실을 선택한다. |

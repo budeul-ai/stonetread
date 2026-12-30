@@ -408,7 +408,9 @@ impl Store for MemoryStore {
         self.cancel_observed(target, client_tool_timeout, plan, &[])
     }
 
-    fn supports_stop_observers(&self) -> bool {true}
+    fn supports_stop_observers(&self) -> bool {
+        true
+    }
 
     fn cancel_observed<'a>(
         &'a self,

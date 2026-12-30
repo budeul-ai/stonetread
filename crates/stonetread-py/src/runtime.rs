@@ -456,7 +456,18 @@ fn observers(
             },
             &format!("{key}[{name:?}]"),
         )?);
+        let observe_stops = !task
+            && match observer.getattr_opt("observe_stops")? {
+                None => false,
+                Some(value) if value.is_instance_of::<PyBool>() => value.extract::<bool>()?,
+                Some(_) => {
+                    return Err(PyTypeError::new_err(format!(
+                        "observers[{name:?}].observe_stops must be a bool"
+                    )));
+                }
+            };
         let adapter = ObserverAdapter {
+            observe_stops,
             hook,
             runtime: weak.clone(),
         };

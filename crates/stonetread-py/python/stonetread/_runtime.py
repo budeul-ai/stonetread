@@ -438,6 +438,10 @@ class Runtime:
     supplied by an agent source or resolver. Return Collaboration to allow the
     request, or None to deny it. Fixed agents and task_leads take precedence.
 
+    Set `observe_stops = True` on an observer in `observers` to also receive
+    explicit cancellation before execution or during a blocking question.
+    Deduplicate by scope, run ID and outcome. The default is False.
+
     Async hooks run on the event loop that started this Runtime. Regular functions use a
     shared pool of up to 32 daemon threads. Each callback receives a fresh copy of the
     context variables captured by this Runtime at startup. A tool's synchronous gate runs

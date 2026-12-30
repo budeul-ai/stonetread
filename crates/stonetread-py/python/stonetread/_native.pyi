@@ -417,6 +417,17 @@ class Skill:
     @staticmethod
     def from_dir(path: str | os.PathLike[str], *, approval: Approval | None = None, pin_content: bool = False) -> Skill:
         """A skill from a directory with a `SKILL.md` and the files beside it."""
+    @staticmethod
+    def from_document(
+        markdown: str,
+        files: dict[str, str] | None = None,
+        *,
+        approval: Approval | None = None,
+        pin_content: bool = False,
+    ) -> Skill:
+        """Read a static SKILL.md and its text attachments without filesystem access."""
+    def with_name(self, name: str) -> Skill:
+        """Return a copy of the skill with a new registration name."""
     @property
     def name(self) -> str: ...
     @property

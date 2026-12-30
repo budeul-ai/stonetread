@@ -329,7 +329,9 @@ impl Store for Waking {
         self.cancel_observed(target, client_tool_timeout, plan, &[])
     }
 
-    fn supports_stop_observers(&self) -> bool {self.inner.supports_stop_observers()}
+    fn supports_stop_observers(&self) -> bool {
+        self.inner.supports_stop_observers()
+    }
 
     fn cancel_observed<'a>(
         &'a self,

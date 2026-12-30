@@ -147,3 +147,24 @@ async def test_guarded_skill_files_require_activation_and_observe_content_change
     [changed] = build().permissions()
     assert changed.remember and changed.remember.key != q.remember.key
     model.assert_done()
+
+
+def test_static_skill_document_matches_directory(tmp_path: Path) -> None:
+    doc = ("---\nname: guide\ndescription: Visitor guide\n"
+           "metadata:\n  adk_additional_tools: [hours]\n---\nCheck the map.")
+    package = tmp_path / "guide"
+    (package / "docs").mkdir(parents=True)
+    (package / "SKILL.md").write_text(doc)
+    (package / "docs/map.md").write_text("North")
+    disk = Skill.from_dir(package)
+    source = Skill.from_document(doc, {"docs/map.md": "North"}, approval=Approval(remember=True),
+                                 pin_content=True)
+    alias = source.with_name("guide-v3")
+    assert (source.name, alias.name) == ("guide", "guide-v3")
+    assert alias.fingerprint == disk.fingerprint != Skill.from_document(doc).fingerprint
+    assert alias.tools == disk.tools == ["hours"]
+    assert alias.front_matter == disk.front_matter
+    with pytest.raises(InvalidArgumentError):
+        source.with_name("bad name")
+    with pytest.raises(InvalidArgumentError):
+        Skill.from_document(doc, {"../hidden.md": "text"})

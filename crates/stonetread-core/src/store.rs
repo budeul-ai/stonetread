@@ -1923,7 +1923,9 @@ pub trait Store: Send + Sync + 'static {
     /// Whether explicit cancellation and its timestamped observer rows are
     /// committed together. Wrappers must opt in only if they forward both
     /// [`cancel_observed`](Self::cancel_observed) and [`due_observer_times`](Self::due_observer_times).
-    fn supports_stop_observers(&self) -> bool { false }
+    fn supports_stop_observers(&self) -> bool {
+        false
+    }
 
     /// Like [`cancel`](Self::cancel), also scheduling the selected observers for
     /// each newly stopped queued run and each interrupted run whose blocking

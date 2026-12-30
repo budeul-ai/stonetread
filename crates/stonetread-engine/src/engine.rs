@@ -430,8 +430,15 @@ impl EngineBuilder {
     }
 
     fn validate_registration(&self) -> Result<()> {
-        if self.observers.iter().any(|o|o.stop.is_some()) && self.store.as_ref().is_some_and(|s| !s.supports_stop_observers()) {
-            return Err(Error::invalid_argument("this store does not support stop observers"));
+        if self.observers.iter().any(|o| o.stop.is_some())
+            && self
+                .store
+                .as_ref()
+                .is_some_and(|s| !s.supports_stop_observers())
+        {
+            return Err(Error::invalid_argument(
+                "this store does not support stop observers",
+            ));
         }
         if self.delegated_approvals
             && self
@@ -533,10 +540,7 @@ impl EngineBuilder {
                 self.may_answer,
                 visibility,
                 &settings,
-                self.observers
-                    .iter()
-                    .filter_map(|o| o.stop.clone())
-                    .collect(),
+                crate::observers::stop_names(&self.observers),
             ),
             observers: ObserverDispatcher::new(
                 store.clone(),

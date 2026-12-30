@@ -34,6 +34,10 @@ pub(crate) struct Registration {
     pub(crate) handler: Arc<dyn RunFinishedHandler>,
 }
 
+pub(crate) fn stop_names(observers: &[Registration]) -> Vec<String> {
+    observers.iter().filter_map(|o| o.stop.clone()).collect()
+}
+
 pub(crate) struct ObserverDispatcher {
     store: Arc<dyn Store>,
     handlers: Vec<Registration>,
@@ -156,7 +160,7 @@ impl ObserverDispatcher {
         self.fail_hung().await;
         self.freeze.pass().await;
         let mut names = self.names();
-        names.extend(self.handlers.iter().filter_map(|o| o.stop.clone()));
+        names.extend(stop_names(&self.handlers));
         names.extend_from_slice(&self.retired);
         names.extend(
             self.retired
