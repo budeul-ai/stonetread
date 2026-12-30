@@ -3,7 +3,7 @@ use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 use stonetread::model::{ChatMessage, ModelError, ModelProvider, ModelRequest, ModelStream};
 use stonetread::prelude::*;
-use stonetread::testing::{Reply, ScriptedProvider};
+use stonetread::testing::ScriptedProvider;
 use stonetread::time::UtcDateTime;
 use stonetread::{
     RetryTarget, ToolCallStatus, ToolObservation, Toolset, ToolsetCall, ToolsetCallError,
@@ -378,6 +378,8 @@ async fn a_new_call_id_cannot_return_the_same_loan_twice() -> stonetread::Result
 #[tokio::test(flavor = "current_thread")]
 async fn a_curator_delegates_the_return_without_inheriting_the_desk_account()
 -> stonetread::Result<()> {
+    use stonetread::testing::Reply;
+
     let owner = Author::user("librarian");
     let desk = Desk {
         librarian: owner.clone(),
