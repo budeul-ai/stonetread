@@ -187,9 +187,21 @@ def _discard_worker_result(worker: Future[Any]) -> None:
 
 
 async def _call_worker(call: Callable[[], Any], done: _Delivery) -> Any:
+    loop = asyncio.get_running_loop()
+    ready: asyncio.Future[None] = loop.create_future()
+    delivery = CompletionLoop(loop)
+
+    def wake() -> None:
+        if not ready.done():
+            ready.set_result(None)
+
     worker = _workers.submit(contextvars.copy_context().run, call)
+    # Cancellation can race loop.close() while a sync hook returns. Post only
+    # a wakeup through the close-aware bridge. Read the result on the loop.
+    worker.add_done_callback(lambda _: delivery.call_soon_threadsafe(wake))
     try:
-        result = await asyncio.wrap_future(worker)
+        await ready
+        result = worker.result()
         # The Rust caller can retire while the worker is running, before
         # Task.cancel() reaches this loop. Do not start the returned coroutine.
         if done.cancelled():

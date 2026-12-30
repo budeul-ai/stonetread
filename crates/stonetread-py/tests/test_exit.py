@@ -37,7 +37,7 @@ def test_a_program_that_ends_with_runs_in_flight_exits_cleanly(case: str) -> Non
     for program in done:
         assert program.returncode == 0, program.stderr[-2000:]
         assert program.stdout.splitlines()[-1] == "returned"
-        assert not [line for line in program.stderr.splitlines() if any(text in line for text in CRASH)]
+        assert not any(text in program.stderr for text in CRASH), program.stderr[-2000:]
         # The engine's one warning names the runs it let go; nothing else is said.
         warnings = [line for line in program.stderr.splitlines() if "WARN" in line or "warning" in line.lower()]
         assert len(warnings) <= 2, program.stderr
