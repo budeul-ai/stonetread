@@ -96,8 +96,13 @@ async fn check_revision(store: &dyn AgentStore, version: &StoredAgent) -> anyhow
 async fn check_retired(
     store: &dyn AgentStore,
     key: &AgentKey,
-    history: &[AgentRevision],
+    editor: &Author,
 ) -> anyhow::Result<()> {
+    let history = store.history(key, None, 10).await?;
+    assert_eq!(history.len(), 3);
+    assert!(history[0].spec.is_none());
+    assert_eq!(history[1].changed_by, editor.id());
+    assert_eq!(store.history(key, Some("2"), 10).await?[0].revision, "1");
     for row in history {
         let found = store
             .get_revision(key, &row.revision)
@@ -214,12 +219,7 @@ async fn lifecycle(store: impl AgentStore, reader: impl AgentSource) -> anyhow::
             .map_err(stonetread::Error::from)?
             .is_none()
     );
-    let history = store.history(&key, None, 10).await?;
-    assert_eq!(history.len(), 3);
-    assert!(history[0].spec.is_none());
-    assert_eq!(history[1].changed_by, editor.id());
-    assert_eq!(store.history(&key, Some("2"), 10).await?[0].revision, "1");
-    check_retired(mounted.as_ref(), &key, &history).await?;
+    check_retired(mounted.as_ref(), &key, &editor).await?;
     assert_eq!(
         store.create(v1, &editor).await.expect_err("retired").code(),
         ErrorCode::AgentAlreadyExists
