@@ -41,6 +41,7 @@ if TYPE_CHECKING:
         OutputCursor,
         OutputPage,
         FinishedRun,
+        FinishedTask,
         RunStart,
         Frame,
         Grant,
@@ -417,6 +418,10 @@ class _Observer(Protocol):
     def run_finished(self, runtime: Runtime, run: FinishedRun, /) -> None | Awaitable[None]: ...
 
 
+class _TaskObserver(Protocol):
+    def task_finished(self, runtime: Runtime, event: FinishedTask, /) -> None | Awaitable[None]: ...
+
+
 class Runtime:
     """The store, the model providers, the agents, and the work in the background (writing
     events, renewing leases, taking over abandoned runs).
@@ -432,6 +437,10 @@ class Runtime:
     `task_lead_policy(thread, agent, by)` can admit independent tasks for keys
     supplied by an agent source or resolver. Return Collaboration to allow the
     request, or None to deny it. Fixed agents and task_leads take precedence.
+
+    Set `observe_stops = True` on an observer in `observers` to also receive
+    explicit cancellation before execution or during a blocking question.
+    Deduplicate by scope, run ID and outcome. The default is False.
 
     Async hooks run on the event loop that started this Runtime. Regular functions use a
     shared pool of up to 32 daemon threads. Each callback receives a fresh copy of the
@@ -462,6 +471,9 @@ class Runtime:
         agent_policy: Callable[[RunStart, dict[str, Any]], bool | Awaitable[bool]] | None = None,
         agent_resolver: Callable[[RunStart], Agent | Awaitable[Agent]] | _Resolver | None = None,
         observers: Mapping[str, Callable[[Runtime, FinishedRun], None | Awaitable[None]] | _Observer] | None = None,
+        task_observers: Mapping[
+            str, Callable[[Runtime, FinishedTask], None | Awaitable[None]] | _TaskObserver
+        ] | None = None,
         data: Mapping[str, Any] | None = None,
         gate: Callable[[ToolCall, ToolContext], PermissionDecision | Awaitable[PermissionDecision]] | None = None,
         may_answer: Callable[[PendingQuestion, Answer, Author], bool | Awaitable[bool]] | None = None,
@@ -500,6 +512,8 @@ class Runtime:
             raise TypeError(
                 "observers= is a dict of name to observer: observers={\"feed\": Feed(db)}"
             )
+        if task_observers is not None and not isinstance(task_observers, Mapping):
+            raise TypeError("task_observers= must map observer names to callables or observer objects")
         if data is not None and not isinstance(data, Mapping):
             raise TypeError(f"data= is a dict, not {type(data).__name__}: data={{\"db\": db}}")
         if not isinstance(delegated_approvals, bool):
@@ -520,6 +534,7 @@ class Runtime:
             "agent_policy": agent_policy,
             "agent_resolver": agent_resolver,
             "observers": dict(observers) if observers is not None else None,
+            "task_observers": dict(task_observers) if task_observers is not None else None,
             # Tools read `ctx.data[..]`: a read-only view of a shallow copy taken here.
             "data": MappingProxyType(dict(data)) if data is not None else None,
             "gate": gate,
@@ -964,6 +979,10 @@ class Runtime:
     async def task_handle(self, thread: str, task_id: str) -> TaskHandle:
         """Reconnect to an existing task without starting it again."""
         return await self._rt().task_handle(thread, task_id)
+
+    async def recheck_waiting_tasks(self) -> None:
+        """Prompt this worker's task observers to recheck known input waits after a policy change."""
+        await self._rt().recheck_waiting_tasks()
 
     async def tasks(self, thread: str) -> list[TaskSnapshot]:
         """Read the tasks and subtasks in a conversation the application has authorized."""

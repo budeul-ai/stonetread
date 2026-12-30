@@ -1058,6 +1058,15 @@ async fn write_contents(
         .execute(&mut *tx.conn)
         .await?;
     }
+    outbox_rows(tx, record.id, observers, observer_hold).await
+}
+
+pub(super) async fn outbox_rows(
+    tx: &mut Tx,
+    id: u64,
+    observers: &[String],
+    observer_hold: Duration,
+) -> Res<()> {
     let next_attempt_at = later(tx.now, observer_hold);
     for observer in observers {
         // `st_observer_outbox`'s primary key refuses a name given twice.
@@ -1065,7 +1074,7 @@ async fn write_contents(
             "INSERT INTO st_observer_outbox (run_id, observer, next_attempt_at, created_at) \
              VALUES (?, ?, ?, ?)",
         )
-        .bind(record.id)
+        .bind(id)
         .bind(observer)
         .bind(time::OffsetDateTime::from(next_attempt_at))
         .bind(time::OffsetDateTime::from(tx.now))

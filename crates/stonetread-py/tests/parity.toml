@@ -575,6 +575,22 @@ python = "crates/stonetread-py/tests/test_hooks.py::test_a_gate_that_never_retur
 rust = "crates/stonetread/tests/hooks.rs::a_gate_that_never_returns_does_not_hold_a_stop"
 
 [[pair]]
+python = "crates/stonetread-py/tests/test_observer.py::test_only_opted_in_run_observers_see_explicit_stops"
+rust = "crates/stonetread/tests/observer.rs::cancelled_before_start_retries_after_restart"
+
+[[python_only]]
+python = "crates/stonetread-py/tests/test_observer.py::test_observe_stops_requires_boolean"
+why = "Rust requires the observer to return a bool at compile time."
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_observer.py::test_waiting_task_observer_rechecks_policy_and_receives_cancellation"
+rust = "crates/stonetread/tests/delegated_approvals/observers.rs::resume_wait_and_cancel"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_observer.py::test_task_observer_retries_only_the_failed_delivery"
+rust = "crates/stonetread/tests/delegated_approvals/observers.rs::retry_only_missing_observer"
+
+[[pair]]
 python = "crates/stonetread-py/tests/test_observer.py::test_an_observer_gets_the_runtime_and_can_start_a_run"
 rust = "crates/stonetread/tests/observer.rs::an_observer_gets_the_runtime_and_can_start_a_run"
 
@@ -1327,6 +1343,10 @@ python = "crates/stonetread-py/tests/test_skill_toolset.py::test_packaged_and_py
 why = "Combines keyword arguments for Python tools and a package's front matter with a scripted toolset."
 
 [[pair]]
+python = "crates/stonetread-py/tests/test_definitions.py::test_only_an_absent_batch_falls_back_to_get"
+rust = "crates/stonetread/tests/definition_batch.rs::only_an_absent_batch_falls_back_to_get"
+
+[[pair]]
 python = "crates/stonetread-py/tests/test_definitions.py::test_strict_input_and_errors"
 rust = "crates/stonetread/tests/definitions.rs::strict_input_and_errors"
 
@@ -1557,3 +1577,7 @@ why = "The Rust test controls the worker lease and simulated process failure."
 [[rust_only]]
 rust = "crates/stonetread/tests/run_text.rs::no_prior_run_reads"
 why = "The Rust test instruments the event page reads of a custom store."
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_skill_toolset.py::test_static_skill_document_matches_directory"
+rust = "crates/stonetread-core/src/skill.rs::stored_document_matches_directory_and_registration_keeps_content"

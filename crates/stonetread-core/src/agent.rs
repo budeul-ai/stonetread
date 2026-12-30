@@ -1413,6 +1413,16 @@ pub enum BuiltinContextSource {
 /// `RunObserver` (which also receives the `Runtime`) is defined in the facade crate and
 /// wrapped in one of these.
 pub trait RunFinishedHandler: Send + Sync + 'static {
+    /// Also receive explicit stops before a run starts or while it waits on a
+    /// blocking question. The cancellation has no messages and may arrive before
+    /// the interruption notification. Deduplicate by run and outcome. Opt-in
+    /// observer names, including the reserved `stonetread.stop.` prefix, must fit
+    /// the store's 64-byte observer name limit. Requires a store that supports
+    /// transactional cancellation delivery.
+    fn observe_stops(&self) -> bool {
+        false
+    }
+
     /// After the run finished. Called at least once.
     fn run_finished<'a>(
         &'a self,

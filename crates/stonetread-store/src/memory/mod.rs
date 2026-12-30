@@ -405,9 +405,26 @@ impl Store for MemoryStore {
         client_tool_timeout: Duration,
         plan: EventPlan<'a>,
     ) -> StoreFuture<'a, CancelOutcome> {
+        self.cancel_observed(target, client_tool_timeout, plan, &[])
+    }
+
+    fn supports_stop_observers(&self) -> bool {
+        true
+    }
+
+    fn cancel_observed<'a>(
+        &'a self,
+        target: CancelTarget,
+        client_tool_timeout: Duration,
+        plan: EventPlan<'a>,
+        observers: &'a [String],
+    ) -> StoreFuture<'a, CancelOutcome> {
         Box::pin(async move {
             crate::checks::target(&target, client_tool_timeout)?;
-            self.with(|world, now| stop::cancel(world, now, &target, client_tool_timeout, plan))
+            crate::checks::stop_observers(observers)?;
+            self.with(|world, now| {
+                stop::cancel(world, now, &target, client_tool_timeout, plan, observers)
+            })
         })
     }
 
@@ -722,7 +739,11 @@ impl Store for MemoryStore {
 
     fn due_observers(&self, limit: u32) -> StoreFuture<'_, Vec<ObserverRow>> {
         Box::pin(async move {
-            Ok(self.with(|world, now| sweeps::due_observers(world, now, None, limit)))
+            Ok(self
+                .with(|world, now| sweeps::due_observers(world, now, None, limit))
+                .into_iter()
+                .map(|(row, _)| row)
+                .collect())
         })
     }
 
@@ -731,6 +752,20 @@ impl Store for MemoryStore {
         names: &'a [String],
         limit: u32,
     ) -> StoreFuture<'a, Vec<ObserverRow>> {
+        Box::pin(async move {
+            Ok(self
+                .due_observer_times(names, limit)
+                .await?
+                .into_iter()
+                .map(|(row, _)| row)
+                .collect())
+        })
+    }
+    fn due_observer_times<'a>(
+        &'a self,
+        names: &'a [String],
+        limit: u32,
+    ) -> StoreFuture<'a, Vec<(ObserverRow, Option<time::UtcDateTime>)>> {
         Box::pin(async move {
             for name in names {
                 crate::checks::observer(name)?;

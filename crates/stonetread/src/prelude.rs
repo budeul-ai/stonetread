@@ -14,18 +14,18 @@ pub use crate::{
     MessageId, ModelSpec, NewGrant, ObserverError, Outcome, OutputSpeed, PendingQuestion,
     PermissionDecision, PermissionInfo, PermissionMode, PermissionSource, Question, QuestionId,
     QuestionKind, Received, RecentRuns, Remember, RememberInfo, ResolveError, RunHandle, RunId,
-    RunObserver, RunRef, RunRequest, RunResult, RunSnapshot, RunStart, RunStatus, RunTextCursor,
-    RunTextEvent, RunTextStream, Runtime, Skill, SkillToolset, StoredMessage, Subagent,
-    SubagentContext, SubagentRun, Subscribe, Subscription, SummaryPolicy, ThreadId, ThreadSnapshot,
-    Tool, ToolCall, ToolCallId, ToolConnection, ToolContext, ToolEffect, ToolError, ToolEvent,
-    ToolGroup, ToolInvocation, ToolInvocationSnapshot, ToolMember, ToolResult, ToolTarget,
-    ToolsetPolicy, gemini, load_skills_from_dir, openai, qwen_cloud, shutdown_signal, tool,
-    toolset,
+    RunObserver, RunProgress, RunRef, RunRequest, RunResult, RunSnapshot, RunStart, RunStatus,
+    RunTextCursor, RunTextEvent, RunTextStream, Runtime, Skill, SkillToolset, StoredMessage,
+    Subagent, SubagentContext, SubagentRun, Subscribe, Subscription, SummaryPolicy, ThreadId,
+    ThreadSnapshot, Tool, ToolCall, ToolCallId, ToolConnection, ToolContext, ToolEffect, ToolError,
+    ToolEvent, ToolGroup, ToolInvocation, ToolInvocationSnapshot, ToolMember, ToolResult,
+    ToolTarget, ToolsetPolicy, gemini, load_skills_from_dir, openai, qwen_cloud, shutdown_signal,
+    tool, toolset,
 };
 pub use crate::{
     AgentCatalog, AgentCatalogBuilder, AgentDir, AgentLayer, AgentRead, AgentRevision, AgentSource,
-    AgentSpec, AgentSpecError, AgentStore, AgentUses, CheckedAgent, MemoryAgents, StoredAgent,
-    ToolsetRequest,
+    AgentSpec, AgentSpecError, AgentStore, AgentUses, CandidateRef, CheckedAgent, MemoryAgents,
+    RunDefinition, RunDefinitionRead, StoredAgent, ToolsetRequest,
 };
 pub use crate::{
     Collaboration, TaskAction, TaskDecision, TaskEvent, TaskGraph, TaskHandle, TaskInputKey,
@@ -36,6 +36,7 @@ pub use crate::{
 pub use crate::{
     DispatchHandle, DispatchPlan, DispatchSnapshot, DispatchStatus, DispatchStep, StepStatus,
 };
+pub use crate::{FinishedTask, TaskObserver, WaitingTask};
 pub use crate::{
     JobContext, JobError, JobId, JobQueue, JobResult, JobState, JobStatus, Jobs, MemoryJobs, job,
 };

@@ -5,6 +5,8 @@ from typing import Any
 import pytest
 from stonetread import (
     AgentSpec,
+    CandidateRef,
+    RunDefinition,
     AgentSpecError,
     AgentRevision,
     AgentRevisionConflictError,
@@ -96,6 +98,9 @@ async def lifecycle(store: MemoryStore | MysqlStore) -> None:
         assert isinstance(original, AgentRevision) and original.spec
         assert original.revision == one.revision and original.spec.instructions == "original"
         assert original.key == "devops" and original.changed_by == "editor"
+        pins = [("devops", "2"), ("missing", "1"), ("devops", "1"), ("devops", "2")]
+        active = await agents.active_revisions(pins)
+        assert [row.revision if row else None for row in active] == ["2", None, "1", "2"]
         current = await agents.get_revision("devops", "2")
         assert current and current.spec and current.spec.instructions == "updated"
         assert await agents.get_revision("other", "1") is None
@@ -112,6 +117,7 @@ async def lifecycle(store: MemoryStore | MysqlStore) -> None:
         assert (await agents.list())[0].revision == "2"
         await agents.delete("devops", "2", by="editor")
         assert await agents.get("devops") is None
+        assert await agents.active_revisions(pins) == [None] * 4
         history = await agents.history("devops")
         assert [r.revision for r in history] == ["3", "2", "1"]
         assert history[0] == await agents.get_revision("devops", "3")
@@ -526,3 +532,39 @@ async def test_invalid_provider_and_policy_do_not_call_model() -> None:
         result = await (await rt.run("t", "devops", messages=[Message.user("go")])).wait()
         assert result.error and result.error.code == "AGENT_SETUP_FAILED"
         assert not model.requests
+
+
+@pytest.mark.asyncio
+async def test_only_an_absent_batch_falls_back_to_get() -> None:
+    reads: list[str] = []
+
+    class Source:
+        async def get(self, key: str) -> StoredAgent:
+            reads.append(key)
+            return StoredAgent(AgentSpec.from_yaml(BASE), "1")
+
+        async def get_for_run(self, start: RunStart) -> RunDefinition:
+            spec = AgentSpec.from_yaml(
+                f"key: {start.agent}\nmodel: balanced\ninstructions: help\n"
+                "subagents: [{key: devops, description: maintain}]"
+            )
+            candidates = {
+                "batch": [CandidateRef("devops", "1")],
+                "missing": [],
+                "individual": None,
+            }
+            return RunDefinition(StoredAgent(spec, "1"), candidates[start.agent])
+
+    model = ScriptedProvider([Text("one"), Text("two")])
+    async with Runtime(
+        store=MemoryStore(), catalog=catalog(), model_providers=[model], agent_source=Source()
+    ) as rt:
+        async def run(key: str) -> str:
+            result = await (await rt.run("t", key, messages=[Message.user("go")])).wait()
+            return result.error.code if result.error else result.text
+
+        assert await run("missing") == "AGENT_SETUP_FAILED"
+        assert await run("batch") == "one"
+        assert not reads
+        assert await run("individual") == "two"
+        assert reads == ["devops"]

@@ -575,14 +575,30 @@ impl Store for MysqlStore {
         client_tool_timeout: Duration,
         plan: EventPlan<'a>,
     ) -> StoreFuture<'a, CancelOutcome> {
+        self.cancel_observed(target, client_tool_timeout, plan, &[])
+    }
+
+    fn supports_stop_observers(&self) -> bool {
+        true
+    }
+
+    fn cancel_observed<'a>(
+        &'a self,
+        target: CancelTarget,
+        client_tool_timeout: Duration,
+        plan: EventPlan<'a>,
+        observers: &'a [String],
+    ) -> StoreFuture<'a, CancelOutcome> {
         Box::pin(async move {
             crate::checks::target(&target, client_tool_timeout)?;
+            crate::checks::stop_observers(observers)?;
             self.retry(|| {
                 Box::pin(stop::cancel(
                     self,
                     target.clone(),
                     client_tool_timeout,
                     plan,
+                    observers,
                 ))
             })
             .await
@@ -951,8 +967,12 @@ impl Store for MysqlStore {
 
     fn due_observers(&self, limit: u32) -> StoreFuture<'_, Vec<ObserverRow>> {
         Box::pin(async move {
-            self.retry(|| Box::pin(sweeps::due_observers(self, None, limit)))
-                .await
+            Ok(self
+                .retry(|| Box::pin(sweeps::due_observers(self, None, limit)))
+                .await?
+                .into_iter()
+                .map(|(row, _)| row)
+                .collect())
         })
     }
 
@@ -961,6 +981,20 @@ impl Store for MysqlStore {
         names: &'a [String],
         limit: u32,
     ) -> StoreFuture<'a, Vec<ObserverRow>> {
+        Box::pin(async move {
+            Ok(self
+                .due_observer_times(names, limit)
+                .await?
+                .into_iter()
+                .map(|(row, _)| row)
+                .collect())
+        })
+    }
+    fn due_observer_times<'a>(
+        &'a self,
+        names: &'a [String],
+        limit: u32,
+    ) -> StoreFuture<'a, Vec<(ObserverRow, Option<time::UtcDateTime>)>> {
         Box::pin(async move {
             for name in names {
                 crate::checks::observer(name)?;

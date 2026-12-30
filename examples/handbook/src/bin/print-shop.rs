@@ -4,6 +4,32 @@ use std::time::Duration;
 use stonetread::prelude::*;
 use stonetread::testing::{Pause, Reply, ScriptedProvider};
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use stonetread::testing::observers_delivered;
+
+#[derive(Clone, Default)]
+struct Receipts(Arc<Mutex<HashMap<(ThreadId, String), TaskStatus>>>);
+
+impl TaskObserver for Receipts {
+    fn task_finished<'a>(
+        &'a self,
+        _runtime: &'a Runtime,
+        done: &'a FinishedTask,
+    ) -> BoxFuture<'a, Result<(), ObserverError>> {
+        Box::pin(async move {
+            // A persistent app uses a unique key in the transaction that stores the receipt.
+            let key = (done.thread.clone(), done.task.id.clone());
+            self.0
+                .lock()
+                .unwrap()
+                .entry(key)
+                .or_insert(done.task.status);
+            Ok(())
+        })
+    }
+}
+
 fn actions(plan: &TaskPlan) -> Vec<TaskAction> {
     plan.steps.iter().map(|step| step.action).collect()
 }
@@ -26,7 +52,9 @@ async fn process_order() -> anyhow::Result<()> {
         .then(Reply::text("Map scanned.").pause_after(0, pause.clone()))
         .then_text("Labels printed.")
         .then_text("Photo scanned.");
+    let receipts = Receipts::default();
     let runtime = Runtime::builder()
+        .task_observer("receipts", receipts.clone())
         .store(MemoryStore::new())
         .model_provider(model.clone())
         .max_concurrent_runs(2)
@@ -87,6 +115,14 @@ async fn process_order() -> anyhow::Result<()> {
     state[1].1 = TaskObservation::from_snapshot(&scanned)?;
     assert!(graph.plan(state, 2)?.is_settled());
     println!("Map cancellation confirmed. Photo scanned and map index skipped.");
+    observers_delivered(&runtime).await?;
+    {
+        let ledger = receipts.0.lock().unwrap();
+        assert_eq!(ledger.len(), 3);
+        for root in [printed, cancelled, scanned] {
+            assert_eq!(ledger[&(thread.clone(), root.id)], root.status);
+        }
+    }
     runtime.shutdown().await;
     model.assert_done();
     Ok(())

@@ -199,3 +199,6 @@ mod resources;
 
 #[path = "delegated_approvals/timing.rs"]
 mod timing;
+
+#[path = "delegated_approvals/observers.rs"]
+mod observers;

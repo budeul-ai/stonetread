@@ -19,6 +19,8 @@ pub struct TaskSnapshot {
     pub root_id: String,
     pub parent_id: Option<String>,
     pub instance_id: String,
+    /// The complete [`Author::id`], including any user prefix. Recover the
+    /// original ID with [`Author::new`] without prepending another prefix.
     pub requested_by: Option<String>,
     pub agent: String,
     pub instruction: String,
@@ -123,6 +125,11 @@ impl Job {
 pub(super) struct Team {
     #[serde(default)]
     pub options: TaskOptions,
+    /// Names pinned at admission, with per-observer leases once all turns settle.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub observers: BTreeMap<String, super::observer::Attempt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settled_at_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub delegated_approvals: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -184,6 +191,8 @@ impl Team {
         };
         Self {
             options: TaskOptions::default(),
+            observers: BTreeMap::new(),
+            settled_at_ms: None,
             delegated_approvals: false,
             launched_by: None,
             background: Vec::new(),

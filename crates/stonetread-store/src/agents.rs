@@ -4,9 +4,10 @@ use std::{
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 use stonetread_core::{
-    AgentKey, Author, Error, ErrorCode, Result, StoreFuture,
+    AgentKey, Author, Error, ErrorCode, Result, RunStart, StoreFuture,
     definition::{
-        AgentRead, AgentRevision, AgentSource, AgentSpec, AgentStore, CheckedAgent, StoredAgent,
+        AgentRead, AgentRevision, AgentSource, AgentSpec, AgentStore, CandidateRef, CheckedAgent,
+        RunDefinition, RunDefinitionRead, StoredAgent,
     },
 };
 
@@ -102,6 +103,37 @@ impl AgentSource for MemoryAgents {
         Some(Arc::new(self.clone()))
     }
 
+    fn get_for_run<'a>(&'a self, start: &'a RunStart) -> RunDefinitionRead<'a> {
+        Box::pin(async move {
+            start.agent().validate()?;
+            let state = self.read();
+            let Some(agent) = state
+                .get(start.agent())
+                .and_then(|r| r.last())
+                .and_then(live)
+            else {
+                return Ok(None);
+            };
+            let candidates = agent
+                .spec
+                .subagents
+                .iter()
+                .filter_map(|child| {
+                    let row = state.get(&child.key)?.last()?;
+                    Some(CandidateRef {
+                        key: row.key.clone(),
+                        revision: row.revision.clone(),
+                        description: row.spec.as_ref()?.description.clone(),
+                    })
+                })
+                .collect();
+            Ok(Some(RunDefinition {
+                agent,
+                candidates: Some(candidates),
+            }))
+        })
+    }
+
     fn get<'a>(&'a self, key: &'a AgentKey) -> AgentRead<'a> {
         Box::pin(async move {
             key.validate()?;
@@ -166,6 +198,27 @@ impl AgentStore for MemoryAgents {
                 .take(page(limit)?)
                 .cloned()
                 .collect())
+        })
+    }
+    fn active_revisions<'a>(
+        &'a self,
+        pins: &'a [(AgentKey, String)],
+    ) -> StoreFuture<'a, Vec<Option<StoredAgent>>> {
+        Box::pin(async move {
+            let state = self.read();
+            pins.iter()
+                .map(|(key, id)| {
+                    key.validate()?;
+                    let Ok(index) = usize::try_from(revision(id)? - 1) else {
+                        return Ok(None);
+                    };
+                    Ok(state
+                        .get(key)
+                        .filter(|rows| rows.last().is_some_and(|h| h.spec.is_some()))
+                        .and_then(|rows| rows.get(index))
+                        .and_then(live))
+                })
+                .collect()
         })
     }
     fn get_revision<'a>(

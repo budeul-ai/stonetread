@@ -392,7 +392,7 @@ fn receipt_to_py(py: Python<'_>, receipt: TaskInputReceipt) -> PyResult<Bound<'_
         .build("TaskInputReceipt")
 }
 
-fn snapshot_to_py(py: Python<'_>, snapshot: TaskSnapshot) -> PyResult<Bound<'_, PyAny>> {
+pub(crate) fn snapshot_to_py(py: Python<'_>, snapshot: TaskSnapshot) -> PyResult<Bound<'_, PyAny>> {
     Record::new(py)
         .set("id", snapshot.id)?
         .set("root_id", snapshot.root_id)?

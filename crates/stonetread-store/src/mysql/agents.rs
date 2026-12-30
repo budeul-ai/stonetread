@@ -4,9 +4,10 @@ use crate::agents::{next, page, revision};
 use sqlx::types::Json;
 use std::sync::Arc;
 use stonetread_core::{
-    AgentKey, Author, Error, Result, StoreFuture,
+    AgentKey, Author, Error, Result, RunStart, StoreFuture,
     definition::{
-        AgentRead, AgentRevision, AgentSource, AgentSpec, AgentStore, CheckedAgent, StoredAgent,
+        AgentRead, AgentRevision, AgentSource, AgentSpec, AgentStore, CandidateRef, CheckedAgent,
+        RunDefinition, RunDefinitionRead, StoredAgent,
     },
 };
 
@@ -123,6 +124,50 @@ impl AgentSource for MysqlAgents {
         Some(Arc::new(self.clone()))
     }
 
+    fn get_for_run<'a>(&'a self, start: &'a RunStart) -> RunDefinitionRead<'a> {
+        Box::pin(async move {
+            let Some(agent) = self.get(start.agent()).await? else {
+                return Ok(None);
+            };
+            let mut candidates = Vec::new();
+            if !agent.spec.subagents.is_empty() {
+                // Preserve the byte-exact index lookup. Project only identity and
+                // fallback description, never the candidates' instructions or tools.
+                let keys = agent
+                    .spec
+                    .subagents
+                    .iter()
+                    .map(|s| s.key.to_string())
+                    .collect::<Vec<_>>();
+                let mut query = sqlx::QueryBuilder::<sqlx::MySql>::new(
+                    "SELECT agent_key,revision,JSON_ARRAY(spec->'$.key',spec->'$.description')
+                     FROM st_agents WHERE deleted_at IS NULL AND agent_key IN (",
+                );
+                super::reads::bind_text_list(&mut query, keys);
+                let sql = query
+                    .push(")")
+                    .build_query_as::<(Vec<u8>, u64, Json<(AgentKey, Option<String>)>)>();
+                let fail = || stonetread_core::ResolveError::new("failed to read agent candidates");
+                for (id, revision, Json((key, description))) in
+                    sql.fetch_all(&self.0.pool).await.map_err(|_| fail())?
+                {
+                    if key.as_str().as_bytes() != id {
+                        return Err(fail());
+                    }
+                    candidates.push(CandidateRef {
+                        key,
+                        revision: revision.to_string(),
+                        description,
+                    });
+                }
+            }
+            Ok(Some(RunDefinition {
+                agent,
+                candidates: Some(candidates),
+            }))
+        })
+    }
+
     fn get<'a>(&'a self, key: &'a AgentKey) -> AgentRead<'a> {
         Box::pin(async move {
             key.validate()?;
@@ -227,6 +272,49 @@ impl AgentStore for MysqlAgents {
             rows.into_iter()
                 .map(|row| decode_revision(key, row))
                 .collect()
+        })
+    }
+    fn active_revisions<'a>(
+        &'a self,
+        pins: &'a [(AgentKey, String)],
+    ) -> StoreFuture<'a, Vec<Option<StoredAgent>>> {
+        Box::pin(async move {
+            if pins.is_empty() {
+                return Ok(Vec::new());
+            }
+            for (key, id) in pins {
+                key.validate()?;
+                revision(id)?;
+            }
+            // Ordinality retains repeats and avoids sorting large specs. A
+            // single read checks retirement even when selecting an older pin.
+            let rows = sqlx::query_as::<_, (u64, u64, Json<AgentSpec>)>(
+                "SELECT CAST(p.pos AS UNSIGNED), r.revision, r.spec FROM st_agent_revisions r
+                 JOIN st_agents a ON a.agent_key=r.agent_key
+                 JOIN JSON_TABLE(?, '$[*]' COLUMNS (
+                    pos FOR ORDINALITY, id VARBINARY(128) PATH '$[0]' ERROR ON ERROR,
+                    rev BIGINT UNSIGNED PATH '$[1]' ERROR ON ERROR
+                 )) AS p ON p.id=r.agent_key AND p.rev=r.revision
+                 WHERE a.deleted_at IS NULL AND r.spec IS NOT NULL",
+            )
+            .bind(Json(pins))
+            .fetch_all(&self.0.pool)
+            .await
+            .map_err(store_failed)?;
+            let mut result = vec![None; pins.len()];
+            for (pos, revision, Json(spec)) in rows {
+                let i =
+                    usize::try_from(pos - 1).map_err(|_| Error::store("invalid pin position"))?;
+                let revision = revision.to_string();
+                if !pins
+                    .get(i)
+                    .is_some_and(|(k, r)| *k == spec.key && *r == revision)
+                {
+                    return Err(Error::store("agent history mismatch"));
+                }
+                result[i] = Some(StoredAgent { spec, revision });
+            }
+            Ok(result)
         })
     }
     fn get_revision<'a>(

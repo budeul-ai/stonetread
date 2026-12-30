@@ -148,6 +148,7 @@ pub(super) struct QuestionRow {
 /// A row of `st_observer_outbox`.
 #[derive(Clone)]
 pub(super) struct OutboxRow {
+    pub(super) created_at: UtcDateTime,
     pub(super) run_id: RunId,
     pub(super) observer: String,
     pub(super) next_attempt_at: UtcDateTime,

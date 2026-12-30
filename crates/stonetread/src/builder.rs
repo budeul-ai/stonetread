@@ -38,6 +38,7 @@ pub struct RuntimeBuilder {
     resolver: Option<Arc<dyn AgentResolver>>,
     tool_only_resolver: bool,
     observers: Vec<(String, Arc<dyn RunObserver>)>,
+    task_observers: Vec<(String, Arc<dyn crate::TaskObserver>)>,
     data: DataMap,
     gate: Option<Arc<AppGateFn>>,
     may_answer: Option<Arc<MayAnswerFn>>,
@@ -97,6 +98,7 @@ impl RuntimeBuilder {
             resolver: None,
             tool_only_resolver: false,
             observers: Vec::new(),
+            task_observers: Vec::new(),
             data: DataMap::new(),
             gate: None,
             may_answer: None,
@@ -236,6 +238,18 @@ impl RuntimeBuilder {
     /// printable ASCII characters without spaces, and no two are the same.
     pub fn observer(mut self, name: impl Into<String>, observer: impl RunObserver) -> Self {
         self.observers.push((name.into(), Arc::new(observer)));
+        self
+    }
+
+    /// Observe settled roots and optionally tasks blocked on input. The names in force
+    /// at admission travel with the task. All observer names must be distinct. Use the
+    /// same names on recovery workers, or explicitly retire a removed observer.
+    pub fn task_observer(
+        mut self,
+        name: impl Into<String>,
+        observer: impl crate::TaskObserver,
+    ) -> Self {
+        self.task_observers.push((name.into(), Arc::new(observer)));
         self
     }
 
@@ -619,6 +633,10 @@ impl RuntimeBuilder {
                 name.clone(),
                 Arc::new(ObserverAdapter::new(name, observer, cell.clone())),
             );
+        }
+        for (name, observer) in self.task_observers {
+            let handler = cell.task_handler(name.clone(), observer);
+            engine = engine.task_observer(name, handler);
         }
         if let Some(gate) = self.gate {
             engine = engine.gate(gate);

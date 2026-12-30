@@ -26,6 +26,7 @@ pub(super) fn cancel(
     target: &CancelTarget,
     client_tool_timeout: Duration,
     plan: EventPlan<'_>,
+    observers: &[String],
 ) -> Result<CancelOutcome> {
     let scope = match target {
         CancelTarget::Run(run) => run.scope.clone(),
@@ -85,6 +86,18 @@ pub(super) fn cancel(
                     .collect();
                 for run_id in &runs {
                     cancel_run(tx, run_id, &mut outcome, &mut news)?;
+                }
+            }
+        }
+        if !observers.is_empty() {
+            for id in crate::rules::stopped_runs(&outcome, &news) {
+                if tx.rows.run(id).is_some_and(|row| {
+                    matches!(
+                        row.status,
+                        RunStatus::Interrupted | RunStatus::Cancelled | RunStatus::Succeeded
+                    )
+                }) {
+                    super::writes::add_outbox_rows(tx, id, observers.to_vec(), Duration::ZERO)?;
                 }
             }
         }
@@ -244,7 +257,7 @@ pub(super) fn expire_question(
             || !super::input::still_waiting(world, now, run, crate::checks::WaitCheck::Expire))
     {
         let target = CancelTarget::Run(run.run_ref());
-        cancel(world, now, &target, client_tool_timeout, plan)?;
+        cancel(world, now, &target, client_tool_timeout, plan, &[])?;
         return Ok(None);
     }
     world.transact(scope, now, |tx| {

@@ -842,6 +842,7 @@ pub(super) fn add_outbox_rows(
         tx.rows.outbox.push(OutboxRow {
             run_id: run_id.clone(),
             observer,
+            created_at: tx.now,
             next_attempt_at,
             attempt: 0,
             last_error: None,

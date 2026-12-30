@@ -25,7 +25,7 @@ use crate::clock::{Freeze, LocalClock};
 use crate::handle::RunHandle;
 use crate::input::{AcceptedMessage, ExternalMessage, Incoming, Received};
 use crate::lease::{Health, Lease};
-use crate::observers::ObserverDispatcher;
+use crate::observers::{ObserverDispatcher, Registration, stop_key};
 use crate::questions::{OutsideInput, QuestionVisibility, Questions};
 use crate::queue::{self, RunQueue};
 use crate::run_loop::{LoopParts, RunLoop};
@@ -51,6 +51,7 @@ impl std::fmt::Debug for Engine {
 pub(crate) struct Inner {
     pub(crate) delegated_approvals: bool,
     pub(crate) collaborators: crate::team::Leads,
+    pub(crate) task_observers: Vec<(String, Arc<crate::TaskObserverFn>)>,
     pub(crate) team_scheduler: crate::team::Scheduler,
     pub(crate) store: Arc<dyn Store>,
     pub(crate) translator: Arc<dyn EventTranslator>,
@@ -143,7 +144,8 @@ pub struct EngineBuilder {
     store: Option<Arc<dyn Store>>,
     clock: ClockOffset,
     translator: Option<Arc<dyn EventTranslator>>,
-    observers: Vec<(String, Arc<dyn RunFinishedHandler>)>,
+    task_observers: Vec<(String, Arc<crate::TaskObserverFn>)>,
+    observers: Vec<Registration>,
     may_answer: Option<Arc<MayAnswerFn>>,
     may_view_question: Option<Arc<stonetread_core::MayViewQuestionFn>>,
     delegated_approvals: bool,
@@ -189,7 +191,19 @@ impl EngineBuilder {
         name: impl Into<String>,
         handler: Arc<dyn RunFinishedHandler>,
     ) -> Self {
-        self.observers.push((name.into(), handler));
+        let name = name.into();
+        let stop = handler.observe_stops().then(|| stop_key(&name));
+        self.observers.push(Registration {
+            name,
+            stop,
+            handler,
+        });
+        self
+    }
+
+    /// Register a root-task observer. Names are shared with run observers.
+    pub fn task_observer(mut self, name: String, handler: Arc<crate::TaskObserverFn>) -> Self {
+        self.task_observers.push((name, handler));
         self
     }
 
@@ -416,6 +430,16 @@ impl EngineBuilder {
     }
 
     fn validate_registration(&self) -> Result<()> {
+        if self.observers.iter().any(|o| o.stop.is_some())
+            && self
+                .store
+                .as_ref()
+                .is_some_and(|s| !s.supports_stop_observers())
+        {
+            return Err(Error::invalid_argument(
+                "this store does not support stop observers",
+            ));
+        }
         if self.delegated_approvals
             && self
                 .store
@@ -433,10 +457,14 @@ impl EngineBuilder {
                 "task_lead and task_lead_policy require an agent source or resolver",
             ));
         }
+        for key in self.observers.iter().filter_map(|o| o.stop.as_deref()) {
+            stonetread_core::limits::check_observer_name(key)?;
+        }
         check_observers(
             self.observers
                 .iter()
-                .map(|(name, _)| name.as_str())
+                .map(|o| o.name.as_str())
+                .chain(self.task_observers.iter().map(|(name, _)| name.as_str()))
                 .chain(self.settings.retired_observers.iter().map(String::as_str)),
         )
     }
@@ -452,7 +480,7 @@ impl EngineBuilder {
         let translator = self
             .translator
             .ok_or_else(|| Error::invalid_argument("an engine needs a translator"))?;
-        let settings = self.settings;
+        let settings = Arc::new(self.settings);
         let visibility = QuestionVisibility {
             check: self.may_view_question,
             hook_timeout: settings.hook_timeout,
@@ -479,7 +507,6 @@ impl EngineBuilder {
         };
         settings.validate()?;
 
-        let settings = Arc::new(settings);
         let clock = LocalClock::new(self.clock);
         let freeze = Freeze::default();
         let health = Arc::new(Health::new(clock.clone(), settings.store_write_timeout));
@@ -503,6 +530,7 @@ impl EngineBuilder {
         // The engine's own observer reaches the engine through a weak handle.
         let inner = Arc::new_cyclic(|engine| Inner {
             collaborators,
+            task_observers: self.task_observers,
             team_scheduler: crate::team::Scheduler::default(),
             delegated_approvals: self.delegated_approvals,
             questions: Questions::new(
@@ -511,6 +539,7 @@ impl EngineBuilder {
                 self.may_answer,
                 visibility,
                 &settings,
+                crate::observers::stop_names(&self.observers),
             ),
             observers: ObserverDispatcher::new(
                 store.clone(),
@@ -700,6 +729,7 @@ impl Engine {
             clock: ClockOffset::new(),
             translator: None,
             observers: Vec::new(),
+            task_observers: Vec::new(),
             may_answer: None,
             may_view_question: None,
             delegated_approvals: false,

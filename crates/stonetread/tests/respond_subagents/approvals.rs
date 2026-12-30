@@ -335,6 +335,10 @@ async fn parallel_delegated_answers(store: Arc<dyn Store>) {
         rt.questions_for(&thread, &sam()).await.unwrap().len() == 2
     })
     .await;
+    let parent = parked(&store, &thread).await;
+    let progress = rt.run_progress(&parent, &sam()).await.unwrap();
+    assert_eq!(progress.current.status, RunStatus::Interrupted);
+    assert_eq!(progress.current.run_ref(), parent);
     let history = held(&rt, &thread).await;
     let b = resume(&thread, "b", &first);
     let rest = respond(&rt, &thread, &b).await;

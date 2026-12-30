@@ -38,7 +38,7 @@ fn text_set(values: Vec<String>, binds: &mut Vec<Bind>) -> String {
     members
 }
 
-fn bind_text_list(sql: &mut sqlx::QueryBuilder<sqlx::MySql>, values: Vec<String>) {
+pub(super) fn bind_text_list(sql: &mut sqlx::QueryBuilder<sqlx::MySql>, values: Vec<String>) {
     if values.len() <= SMALL_SET {
         let mut parts = sql.separated(", ");
         for v in padded(values) {

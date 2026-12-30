@@ -16,7 +16,8 @@ use pyo3::{
 use std::sync::Arc;
 use stonetread::{
     AgentCatalog, AgentDir, AgentKey, AgentLayer, AgentRead, AgentSource, AgentSpec,
-    AgentSpecError, CheckedAgent, ResolveError, RunStart, Runtime, RuntimeBuilder, StoredAgent,
+    AgentSpecError, CandidateRef, CheckedAgent, ResolveError, RunDefinition, RunDefinitionRead,
+    RunStart, Runtime, RuntimeBuilder, StoredAgent,
 };
 
 mod stores;
@@ -203,13 +204,64 @@ impl PyDir {
     }
 }
 
-struct Source(Hook);
+struct Source {
+    get: Hook,
+    select: Option<Hook>,
+}
+
+#[derive(FromPyObject)]
+struct Candidate {
+    key: String,
+    revision: String,
+    description: Option<String>,
+}
+
+fn run_definition(value: &Bound<'_, PyAny>) -> PyResult<Option<RunDefinition>> {
+    if value.is_none() {
+        return Ok(None);
+    }
+    let agent = value.getattr("agent")?.cast::<PyStored>()?.get().0.clone();
+    let candidates = value
+        .getattr("candidates")?
+        .extract::<Option<Vec<Candidate>>>()?
+        .map(|items| {
+            items
+                .into_iter()
+                .map(|r| CandidateRef {
+                    key: r.key.into(),
+                    revision: r.revision,
+                    description: r.description,
+                })
+                .collect()
+        });
+    Ok(Some(RunDefinition { agent, candidates }))
+}
 impl AgentSource for Source {
+    fn get_for_run<'a>(&'a self, start: &'a RunStart) -> RunDefinitionRead<'a> {
+        let Some(select) = &self.select else {
+            return Box::pin(async move { Ok(self.get(start.agent()).await?.map(Into::into)) });
+        };
+        let start = start.clone();
+        Box::pin(async move {
+            bridge::call_python(
+                select,
+                move |py| PyTuple::new(py, [convert::run_start_to_py(py, &start)?]),
+                |_, result| {
+                    result
+                        .and_then(|value| run_definition(&value))
+                        .map_err(|_| ResolveError::new("invalid run definition"))
+                },
+            )
+            .await
+            .map_err(|e| ResolveError::new(e.message()))?
+        })
+    }
+
     fn get<'a>(&'a self, key: &'a AgentKey) -> AgentRead<'a> {
         let id = key.to_string();
         Box::pin(async move {
             bridge::call_python(
-                &self.0,
+                &self.get,
                 move |py| PyTuple::new(py, [id]),
                 |_, result| {
                     let value = result.map_err(|_| ResolveError::new("agent lookup failed"))?;
@@ -465,11 +517,13 @@ pub(crate) fn bind(
             } else if let Ok(store) = value.cast::<PyAgents>() {
                 b.agent_source(store.get().clone())
             } else {
-                b.agent_source(Source(handed.hook(Hook::method_or_callable(
-                    value,
-                    "get",
-                    "agent_source",
-                )?)))
+                b.agent_source(Source {
+                    get: handed.hook(Hook::method_or_callable(value, "get", "agent_source")?),
+                    select: value
+                        .getattr_opt("get_for_run")?
+                        .map(|f| Hook::new(&f).map(|hook| handed.hook(hook)))
+                        .transpose()?,
+                })
             }
         }
         "agent_layer" => {

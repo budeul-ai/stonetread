@@ -758,6 +758,23 @@ pub(crate) fn finish(finish: &RunFinish) -> Result<()> {
     duration("the client tool timeout", finish.client_tool_timeout)
 }
 
+pub(crate) fn stop_observers(names: &[String]) -> Result<()> {
+    let mut seen = std::collections::HashSet::new();
+    for name in names {
+        observer(name)?;
+        if !name
+            .strip_prefix(stonetread_core::store::STOP_OBSERVER_PREFIX)
+            .is_some_and(|tail| !tail.is_empty() && !tail.starts_with("stonetread."))
+            || !seen.insert(name)
+        {
+            return Err(Error::invalid_argument(
+                "invalid or duplicate stop observer key",
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn observer(name: &str) -> Result<()> {
     check_observer_name(name)
 }

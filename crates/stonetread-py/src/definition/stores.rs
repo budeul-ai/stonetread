@@ -4,6 +4,7 @@ use pyo3::{prelude::*, types::PyList};
 use std::sync::Arc;
 use stonetread::{
     AgentKey, AgentRead, AgentRevision, AgentSource, AgentStore, Author, MemoryAgents, MysqlStore,
+    RunDefinitionRead, RunStart,
 };
 
 fn revision_type(py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
@@ -48,6 +49,9 @@ impl PyAgents {
     }
 }
 impl AgentSource for PyAgents {
+    fn get_for_run<'a>(&'a self, start: &'a RunStart) -> RunDefinitionRead<'a> {
+        Box::pin(async move { self.store().await?.get_for_run(start).await })
+    }
     fn get<'a>(&'a self, key: &'a AgentKey) -> AgentRead<'a> {
         Box::pin(async move { self.store().await?.get(key).await })
     }
@@ -152,6 +156,31 @@ impl PyAgents {
                 let out = PyList::empty(py);
                 for row in rows {
                     out.append(Bound::new(py, PyStored(row))?)?;
+                }
+                Ok(out.into_any())
+            },
+        )
+    }
+    /// Read exact revisions in input order. Missing and retired keys give None.
+    fn active_revisions<'py>(
+        &self,
+        py: Python<'py>,
+        pins: Vec<(String, String)>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let this = self.clone();
+        errors::coroutine(
+            py,
+            async move {
+                let pins = pins
+                    .into_iter()
+                    .map(|(key, id)| (key.into(), id))
+                    .collect::<Vec<_>>();
+                Ok(this.store().await?.active_revisions(&pins).await?)
+            },
+            |py, rows| {
+                let out = PyList::empty(py);
+                for row in rows {
+                    out.append(optional(py, row)?)?;
                 }
                 Ok(out.into_any())
             },

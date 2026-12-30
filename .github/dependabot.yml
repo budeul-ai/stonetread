@@ -17,7 +17,6 @@ updates:
       - dependency-name: "json-patch"
     directories:
       - "/"
-      - "/admin"
       - "/examples/deskhand"
       - "/examples/handbook"
       - "/examples/team-interop"
@@ -28,7 +27,6 @@ updates:
         patterns: ["*"]
   - package-ecosystem: uv
     directories:
-      - "/admin"
       - "/crates/stonetread-py"
       - "/examples/handbook"
       - "/examples/room-booking"

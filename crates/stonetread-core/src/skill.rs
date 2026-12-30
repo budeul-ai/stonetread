@@ -5,7 +5,7 @@
 //! tools when it needs them. A skill made from a directory is read and checked once, when it
 //! is made; a lazy skill fetches its body each time it is read.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fmt;
 use std::io::Read as _;
 use std::path::{Component, Path};
@@ -139,20 +139,89 @@ impl Skill {
         }
         let text = std::fs::read_to_string(&skill_md)
             .map_err(|error| refuse(format!("`SKILL.md` cannot be read as text: {error}")))?;
+        let document = read_skill_md(&text).map_err(refuse)?;
+        if document.name != dir_name {
+            return Err(refuse(format!(
+                "its name `{}` is not the name of its directory, `{dir_name}`",
+                document.name
+            )));
+        }
+        let mut files = Vec::new();
+        collect_files(root, &canonical_root, root, &mut files).map_err(refuse)?;
+        Self::from_parts(document, files, refuse)
+    }
+
+    /// Load a static `SKILL.md` and its UTF-8 attachments without accessing the filesystem.
+    ///
+    /// This uses the same parser, tool references and content fingerprint as [`Self::from_dir`].
+    /// Supply the Markdown separately. Each file needs a unique relative path with `/` separators.
+    /// Hidden components, directory traversal, a file used as a directory and a second `SKILL.md`
+    /// are refused. The body and each file may contain at most 256 KiB.
+    pub fn from_document(
+        markdown: &str,
+        files: impl IntoIterator<Item = SkillFile>,
+    ) -> Result<Self> {
+        let document = read_skill_md(markdown).map_err(Error::invalid_argument)?;
+        let files: Vec<_> = files.into_iter().collect();
+        let mut paths = BTreeSet::new();
+        for file in &files {
+            let path = file.path.as_str();
+            if path.contains(['\\', ':'])
+                || path.chars().any(char::is_control)
+                || path
+                    .split('/')
+                    .any(|part| part.is_empty() || part.starts_with('.'))
+                || path
+                    .split('/')
+                    .next()
+                    .is_some_and(|part| part.eq_ignore_ascii_case("SKILL.md"))
+                || !paths.insert(path)
+            {
+                return Err(Error::invalid_argument(
+                    "invalid or duplicate skill file path",
+                ));
+            }
+            if file.text.len() > MAX_FILE_BYTES {
+                return Err(Error::invalid_argument(format!(
+                    "skill file is over {MAX_FILE_BYTES} bytes"
+                )));
+            }
+        }
+        // One prefix lookup per file, even for deeply nested paths.
+        for path in &paths {
+            let prefix = format!("{path}/");
+            if paths
+                .range(prefix.as_str()..)
+                .next()
+                .is_some_and(|other| other.starts_with(&prefix))
+            {
+                return Err(Error::invalid_argument(
+                    "a skill file cannot also be a directory",
+                ));
+            }
+        }
+        Self::from_parts(document, files, Error::invalid_argument)
+    }
+
+    /// Register this skill under another valid name, keeping its content, files and policy.
+    /// Approval keys derived from the skill name use the new name.
+    pub fn with_name(mut self, name: impl Into<String>) -> Result<Self> {
+        self.name = name.into();
+        self.validate()?;
+        Ok(self)
+    }
+
+    fn from_parts(
+        document: SkillMd,
+        mut files: Vec<SkillFile>,
+        refuse: impl Fn(String) -> Error,
+    ) -> Result<Self> {
         let SkillMd {
             name,
             description,
             body,
             front_matter,
-        } = read_skill_md(&text).map_err(refuse)?;
-        if name != dir_name {
-            return Err(refuse(format!(
-                "its name `{name}` is not the name of its directory, `{dir_name}`"
-            )));
-        }
-
-        let mut files = Vec::new();
-        collect_files(root, &canonical_root, root, &mut files).map_err(refuse)?;
+        } = document;
         files.sort_by(|a, b| a.path.cmp(&b.path));
         let fingerprint = fingerprint(&body, &files);
         let tool_refs = match front_matter
@@ -915,6 +984,86 @@ mod tests {
         );
         temp.skill("broken", "invalid");
         assert!(load_skills_from_dir(&temp.0).is_err());
+    }
+
+    #[test]
+    fn stored_document_matches_directory_and_registration_keeps_content() {
+        let temp = TempDir::new();
+        let markdown = "---\nname: notes\ndescription: Record a meeting\nmetadata:\n  adk_additional_tools: [clock, clock, rooms__list]\n---\nFollow the format.";
+        let dir = temp.skill("notes", markdown);
+        let files = [("z.md", "Last"), ("references/format.md", "회의록")];
+        for (path, text) in files {
+            write(&dir, path, text.as_bytes());
+        }
+        let disk = Skill::from_dir(dir).unwrap();
+        let stored = Skill::from_document(
+            markdown,
+            files.map(|(path, text)| SkillFile {
+                path: path.into(),
+                text: text.into(),
+            }),
+        )
+        .unwrap();
+        assert_eq!(load(&stored), load(&disk));
+        assert_eq!(stored.front_matter(), disk.front_matter());
+        assert_eq!(stored.tool_refs(), &["clock", "rooms__list"]);
+        assert_eq!(stored.file(files[1].0), disk.file(files[1].0));
+        assert!(stored.clone().with_name("Not valid").is_err());
+        let guarded = stored
+            .approval(Approval::new().remember_by_name())
+            .pin_content();
+        let prior = guarded.read_approval().unwrap().remember.unwrap().key;
+        let alias = guarded.with_name("notes-v2").unwrap();
+        assert_ne!(prior, alias.read_approval().unwrap().remember.unwrap().key);
+        assert_eq!(alias.name(), "notes-v2");
+        assert_eq!(load(&alias), load(&disk));
+        assert_eq!(alias.front_matter(), disk.front_matter());
+        assert_eq!(alias.tool_refs(), disk.tool_refs());
+    }
+
+    #[test]
+    fn explicit_files_are_checked_as_a_complete_package() {
+        let file = |path: &str| SkillFile {
+            path: path.into(),
+            text: String::new(),
+        };
+        for path in [
+            "",
+            ".",
+            "/root",
+            "x/",
+            "x//a",
+            "x/./a",
+            "x/../a",
+            "x/.hidden",
+            "C:/x",
+            "x\\a",
+            "x\0a",
+            "SKILL.md",
+            "SKILL.md/file",
+            "skill.md",
+        ] {
+            assert!(
+                Skill::from_document(MEETING_NOTES, [file(path)]).is_err(),
+                "{path:?}"
+            );
+        }
+        for paths in [["dup", "dup"], ["a/b", "a"], ["a", "a/b/c"]] {
+            assert!(Skill::from_document(MEETING_NOTES, paths.map(file)).is_err());
+        }
+        let mut large = file("limit");
+        large.text = "x".repeat(MAX_FILE_BYTES);
+        let ok = Skill::from_document(MEETING_NOTES, [large.clone()]).unwrap();
+        large.text.push('x');
+        assert!(Skill::from_document(MEETING_NOTES, [large]).is_err());
+        assert_ne!(
+            ok.fingerprint(),
+            Skill::from_document(MEETING_NOTES, [])
+                .unwrap()
+                .fingerprint()
+        );
+        assert!(Skill::from_document("invalid", []).is_err());
+        assert!(Skill::from_document(&MEETING_NOTES.replace("meeting-notes", "BAD"), []).is_err());
     }
 
     #[test]

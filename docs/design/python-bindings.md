@@ -35,7 +35,19 @@ while True:
 
 화면에 이미 구독이 열려 있다면 단일 Agent에는 `await runtime.accept_agui(thread, agent, request, by=author)`로 입력만 접수할 수 있다. 멀티 Agent는 메시지별 실행 계획을 `dispatch_agui`에 전달한다. 완료 알림을 처리할 때 `await runtime.dispatch_for_run(RunRef(thread_id, run_id))`로 해당 계획을 확인하면 앱이 같은 후속 Agent를 다시 예약하는 일을 피할 수 있다.
 
+### 명시적으로 취소된 실행도 받기
+
+`Runtime(observers={"feed": Feed()})`에 등록할 `Feed` 클래스에 `observe_stops = True`를 지정한다.
+기본값은 `False`다. 실행 전이나 질문 대기 중 명시적으로 취소하면 해당 관찰자의
+`run_finished(runtime, run)`에도 `outcome == "cancelled"`이 전달된다. 이 통지의 메시지와 본문은 비어 있다.
+같은 실행의 질문 대기 통지와 순서가 바뀔 수 있으므로 실행 범위·실행 ID·결과를 함께 대조한다.
+저장소는 취소와 전달 예약을 함께 저장할 수 있어야 하며, 이 옵션을 켠 이름은 예약된 접두어까지 합쳐 64바이트 이내여야 한다.
+
 ## 독립 작업의 입력과 구독
+
+Python에서는 `Runtime(task_observers={"receipts": desk}, ...)`로 [루트 종료 알림](task-and-run.md#task-observer)을 받는다. `desk`는 `(runtime, event)`를 받는 함수 또는 `task_finished(runtime, event)` 메서드를 갖춘 객체다. `FinishedTask.thread`와 `FinishedTask.task.id`를 묶어 저장하면 전달이 반복돼도 같은 영수증을 유지할 수 있다.
+
+입력 대기도 확인하려면 객체에 `task_waiting_input(runtime, event)`를 구현한다. `WaitingTask.task`는 자식일 수도 있다. `event.run_id`와 현재 보이는 질문을 대조하고 권한을 확인한다. 접근 정책을 바꾼 뒤에는 `await runtime.recheck_waiting_tasks()`로 이 워커가 아는 대기를 다시 검사하도록 요청할 수 있다.
 
 Agent를 해석하거나 문맥을 추가할 때 `start.team`으로 이 실행의 소속을 확인한다. 팀이 시작한 실행에는 원 대화와 루트·대상 Task, 인스턴스를 담은 `TeamLink`가 있다. 일반 대화와 별도 단독 실행은 `None`이다. 소속 정보만으로 접근을 허용하지 않고 요청자와 현재 권한도 대조한다.
 

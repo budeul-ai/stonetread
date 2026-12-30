@@ -4,7 +4,7 @@ mod narrow;
 #[cfg(test)]
 mod revision_tests;
 mod spec;
-use crate::{AgentKey, Author, ResolveError, Result};
+use crate::{AgentKey, Author, ResolveError, Result, RunStart};
 pub use catalog::*;
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
@@ -29,9 +29,61 @@ pub struct AgentRevision {
 }
 
 pub type AgentRead<'a> = BoxFuture<'a, std::result::Result<Option<StoredAgent>, ResolveError>>;
+
+/// Direct delegation metadata for this assembly only. A candidate is neither
+/// authorization to run nor a pin for a later attempt.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CandidateRef {
+    pub key: AgentKey,
+    pub revision: String,
+    pub description: Option<String>,
+}
+
+impl CandidateRef {
+    /// A candidate whose delegation description is supplied by the parent.
+    #[must_use]
+    pub fn new(key: impl Into<AgentKey>, revision: impl Into<String>) -> Self {
+        Self {
+            key: key.into(),
+            revision: revision.into(),
+            description: None,
+        }
+    }
+}
+
+/// The selected agent and, optionally, its already-checked dynamic candidates.
+/// When supplied, the list must contain exactly one row per dynamic direct
+/// subagent. Static agents are resolved independently by the runtime.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RunDefinition {
+    pub agent: StoredAgent,
+    pub candidates: Option<Vec<CandidateRef>>,
+}
+
+impl From<StoredAgent> for RunDefinition {
+    fn from(agent: StoredAgent) -> Self {
+        Self {
+            agent,
+            candidates: None,
+        }
+    }
+}
+
+pub type RunDefinitionRead<'a> =
+    BoxFuture<'a, std::result::Result<Option<RunDefinition>, ResolveError>>;
+
 /// Application sources should resolve a stable, tenant-qualified execution key.
 pub trait AgentSource: Send + Sync + 'static {
     fn get<'a>(&'a self, key: &'a AgentKey) -> AgentRead<'a>;
+
+    /// Resolve the selected agent on every attempt, including child runs.
+    /// Override to reuse an authorized batch read. Only `candidates: None`
+    /// requests individual lookups. Failures never fall back to another source.
+    /// Publication checks and administrative reads always use [`Self::get`].
+    fn get_for_run<'a>(&'a self, start: &'a RunStart) -> RunDefinitionRead<'a> {
+        Box::pin(async move { Ok(self.get(start.agent()).await?.map(Into::into)) })
+    }
+
     fn preloaded(&self) -> Vec<StoredAgent> {
         Vec::new()
     }
@@ -46,6 +98,9 @@ pub trait AgentSource: Send + Sync + 'static {
 impl<S: AgentSource + ?Sized> AgentSource for Arc<S> {
     fn get<'a>(&'a self, key: &'a AgentKey) -> AgentRead<'a> {
         (**self).get(key)
+    }
+    fn get_for_run<'a>(&'a self, start: &'a RunStart) -> RunDefinitionRead<'a> {
+        (**self).get_for_run(start)
     }
     fn preloaded(&self) -> Vec<StoredAgent> {
         (**self).preloaded()
@@ -111,6 +166,47 @@ pub trait AgentStore: AgentSource {
         before: Option<&'a str>,
         limit: u32,
     ) -> BoxFuture<'a, Result<Vec<AgentRevision>>>;
+
+    /// Read exact revisions of active keys in input order, preserving repeats.
+    /// A retired key, missing revision or deletion produces `None` in its slot.
+    /// This is a read, not a grant. Recheck authorization at dispatch.
+    fn active_revisions<'a>(
+        &'a self,
+        pins: &'a [(AgentKey, String)],
+    ) -> BoxFuture<'a, Result<Vec<Option<StoredAgent>>>> {
+        Box::pin(async move {
+            let mut rows = Vec::with_capacity(pins.len());
+            for (key, id) in pins {
+                key.validate()?;
+                if id.is_empty() {
+                    return Err(crate::Error::invalid_argument("empty agent revision"));
+                }
+                let row = match self.get(key).await? {
+                    None => None,
+                    Some(head) if head.spec.key != *key => {
+                        return Err(crate::Error::store("agent key mismatch"));
+                    }
+                    Some(head) if head.revision == *id => Some(head),
+                    Some(_) => match self.get_revision(key, id).await? {
+                        Some(r)
+                            if r.key != *key
+                                || r.revision != *id
+                                || r.spec.as_ref().is_some_and(|s| s.key != *key) =>
+                        {
+                            return Err(crate::Error::store("agent history mismatch"));
+                        }
+                        Some(r) => r.spec.map(|spec| StoredAgent {
+                            spec,
+                            revision: r.revision,
+                        }),
+                        None => None,
+                    },
+                };
+                rows.push(row);
+            }
+            Ok(rows)
+        })
+    }
 
     /// Read one historical revision by its exact key and revision ID, including
     /// retired definitions. A deletion has no spec. A missing revision returns

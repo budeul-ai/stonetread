@@ -7,6 +7,8 @@ mod delegation;
 pub(crate) use delegation::configuration;
 mod inputs;
 pub use inputs::{TaskEvent, TaskInputKey, TaskInputReceipt, TaskInputStatus};
+mod observer;
+pub use observer::{FinishedTask, TaskNotice, TaskObserverFn, WaitingTask};
 mod observation;
 pub use observation::TaskInputObservation;
 mod outcomes;
@@ -108,7 +110,7 @@ type Origin<'a> = Option<(&'a stonetread_core::RunRef, u32)>;
 async fn save(
     inner: &Inner,
     mut record: TeamRecord,
-    team: &Team,
+    team: &mut Team,
     origin: Origin<'_>,
     question: Option<&stonetread_core::Message>,
     steer: Option<stonetread_core::TeamSteer<'_>>,
@@ -134,8 +136,14 @@ async fn save(
         })
         .map(|(_, j)| j.view.news())
         .collect();
-    record.active = team.active();
-    record.state = serde_json::to_value(team).map_err(|e| Error::store(e.to_string()))?;
+    // The final revision also makes all pending notices recoverable. The existing
+    // active index keeps a settled record until every named observer is done.
+    let active = team.active();
+    if !active && !team.observers.is_empty() && team.settled_at_ms.is_none() {
+        team.settled_at_ms = Some(now_ms(inner).await?);
+    }
+    record.active = active || !team.observers.is_empty();
+    record.state = serde_json::to_value(&*team).map_err(|e| Error::store(e.to_string()))?;
     let result = conversation::publication(team, previous.as_ref())?;
     let store = storage(inner)?;
     let plan = |moment: &stonetread_core::ThreadMoment| inner.translator.news(moment);
@@ -207,7 +215,7 @@ async fn mutate<T>(
         if (steer.is_none()
             && serde_json::to_value(&team).map_err(|e| Error::store(e.to_string()))?
                 == record.state)
-            || save(inner, record, &team, origin, None, steer).await?
+            || save(inner, record, &mut team, origin, None, steer).await?
         {
             return Ok(result);
         }
@@ -336,7 +344,11 @@ impl TaskHandle {
             Ok(())
         })
         .await?;
-        scheduler::reconcile(&self.inner, root).await
+        scheduler::reconcile(&self.inner, root, false).await?;
+        if !self.inner.task_observers.is_empty() {
+            kick(&self.inner, root);
+        }
+        Ok(())
     }
 }
 
@@ -468,6 +480,10 @@ impl Engine {
         }
         team.delegated_approvals = self.inner.delegated_approvals && !options.refuse_questions;
         team.options = options;
+        for (name, _) in &self.inner.task_observers {
+            team.observers
+                .insert(name.clone(), observer::Attempt::new());
+        }
         if let TaskInput::Instruction { launcher, .. } = input {
             team.launched_by = launcher.cloned();
         }
@@ -485,7 +501,7 @@ impl Engine {
             if save(
                 &self.inner,
                 record.clone(),
-                &candidate,
+                &mut candidate,
                 origin,
                 question,
                 None,

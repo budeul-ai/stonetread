@@ -86,6 +86,13 @@ macro_rules! forward_store_methods {
                 client_tool_timeout: ::std::time::Duration,
                 plan: $crate::EventPlan<'a>,
             ) -> $crate::StoreFuture<'a, $crate::CancelOutcome>;
+            fn cancel_observed<'a>(
+                &'a self,
+                target: $crate::CancelTarget,
+                client_tool_timeout: ::std::time::Duration,
+                plan: $crate::EventPlan<'a>,
+                observers: &'a [String],
+            ) -> $crate::StoreFuture<'a, $crate::CancelOutcome>;
             fn expire_question<'a>(
                 &'a self,
                 thread_id: &'a $crate::ExecutionScope,
@@ -250,6 +257,11 @@ macro_rules! forward_store_methods {
                 names: &'a [String],
                 limit: u32,
             ) -> $crate::StoreFuture<'a, Vec<$crate::ObserverRow>>;
+            fn due_observer_times<'a>(
+                &'a self,
+                names: &'a [String],
+                limit: u32,
+            ) -> $crate::StoreFuture<'a, Vec<($crate::ObserverRow,Option<$crate::store_forward::UtcDateTime>)>>;
             fn claim_observer<'a>(
                 &'a self,
                 run: &'a $crate::RunRef,

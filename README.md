@@ -35,8 +35,7 @@ The Rust crate includes MySQL and the tool macros. Enable `mcp` or `openai-respo
 Load a [YAML definition](examples/handbook/fixtures/agents/devops.yaml) from disk or use the
 [HTTP examples](examples/handbook/README.md#agents) to publish, revise and run agents without restarting a worker.
 The Rust SDK and Python bindings use the same parser, catalog and execution policies.
-The optional [StoneTread Admin](admin/README.md) module mounts a bundled editor in Axum or ASGI.
-The host supplies authentication, publishing policy and an optional isolated test runner.
+The host manages access to its editor and controls who can publish and run definitions.
 
 ## QuickStart
 

@@ -65,6 +65,24 @@ Rust와 Python 모두 같은 요청자 ID에 속한 최초 Task의 핸들을 반
 
 기본 설정에서는 Task에 유효한 사전 승인이 없으면 해당 도구를 실행하지 않는다. [위임 승인](delegated-approvals.md)을 켜면 사람을 기다리는 Task가 `waiting_input`이 된다. 승인 답은 `answer`로 보내고 `tool_outcomes`에서 개별 호출이 성공했는지 확인한다. 사람의 거절이나 기한 만료 뒤에도 모델이 답을 마치면 Task는 `completed`일 수 있다. [승인과 거절을 함께 처리하는 예제](../components/permissions.mdx#task-approval)
 
+### 루트 Task가 끝난 뒤 처리하기 {#task-observer}
+
+Rust에서 `Runtime::builder().task_observer("receipts", desk)`로 `TaskObserver`를 등록한다.
+[인쇄소 예제](../../examples/handbook/src/bin/print-shop.rs)는 완료 또는 취소된 주문 업무마다 영수증을 한 번 기록한다.
+서버는 루트와 하위 작업의 모든 실행이 정리되면 `task_finished(&Runtime, &FinishedTask)`를 호출한다.
+실행을 시작하지 못한 실패·취소·만료도 포함한다. 통지에는 대화 ID와 서버용 루트 스냅숏이 담긴다.
+앱은 권한과 실제 처리 결과를 확인한 뒤 필요한 정보만 공개한다.
+
+- 접수할 때의 관찰자 이름을 작업에 고정한다. 같은 이름을 복구 워커에도 등록한다. 기존 작업에는 새 이름이 소급 적용되지 않는다.
+  이전 SDK의 워커를 모두 교체한 뒤 이 기능을 켠다. 제거한 이름의 통지를 포기하려면 기존 워커를 종료한 뒤 `retire_observer`를 설정한다.
+- 종료 상태와 미전달 통지를 같은 판본에 저장한다. 워커가 중단되면 다른 워커가 30초의 전달 기한 후 재시도한다.
+  오류와 시간 초과에는 실행 관찰자와 같은 1초부터 최대 5분까지의 재시도 간격, `observer_retry_for`를 적용한다.
+  성공 직후 응답이 유실될 수 있다. 대화 ID와 루트 Task ID를 키로 삼아 각 외부 효과의 중복을 막는다.
+- 입력이 필요한 루트나 하위 작업은 선택적인 `task_waiting_input(&Runtime, &WaitingTask)`에서 확인한다.
+  대기 중인 상태를 읽으므로 짧은 대기는 이미 끝났을 수 있고 다른 워커나 재시작 후에 다시 호출될 수 있다.
+  앱에서 권한을 회수한 뒤 `runtime.recheck_waiting_tasks()`로 이 워커가 발견한 대기를 다시 확인할 수 있다.
+  관찰자는 최신 질문과 대상·실행 ID를 대조한 뒤 행동한다.
+
 ### 기다리는 동안 저장소가 응답하지 않으면
 
 부모가 자식의 보고를 받은 뒤 접근 범위가 바뀔 수 있다. Rust의 `task.context_agents(&by).await?`와 Python의 `await task.context_agents(by=by)`는 현재 Task와 위임한 상위 역할, 대기에서 전달된 자식 보고의 역할 키를 중복 없이 돌려준다. 후속 작업은 같은 인스턴스가 앞서 받은 보고 출처도 포함한다. 자식은 부모가 받은 다른 자식의 보고를 상속하지 않는다. 앱은 실행 주체와 대화 접근을 확인한 뒤 이 키로 현재 권한을 대조한다. 지시문에 복사한 정보, 별도 메시지와 공유 자료에는 각각의 접근 검사가 필요하다. [공유 시설 예약 예제](../../examples/handbook/src/bin/community-hall.rs)는 승인 대기 전후의 역할 변화를 확인한다.

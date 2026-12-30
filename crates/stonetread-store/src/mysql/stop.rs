@@ -25,6 +25,7 @@ pub(super) async fn cancel(
     target: CancelTarget,
     client_tool_timeout: Duration,
     plan: EventPlan<'_>,
+    observers: &[String],
 ) -> Res<CancelOutcome> {
     let scope = match &target {
         CancelTarget::Run(run) => run.scope.clone(),
@@ -38,7 +39,7 @@ pub(super) async fn cancel(
         }
         return Err(Error::thread_not_found(&scope).into());
     };
-    let result = cancel_in(&mut tx, &target, client_tool_timeout, plan).await;
+    let result = cancel_in(&mut tx, &target, client_tool_timeout, plan, observers).await;
     tx.finish(result).await
 }
 
@@ -47,6 +48,7 @@ async fn cancel_in(
     target: &CancelTarget,
     client_tool_timeout: Duration,
     plan: EventPlan<'_>,
+    observers: &[String],
 ) -> Res<CancelOutcome> {
     let interrupts_before = tx.interrupt_count().await?;
     let mut outcome = CancelOutcome::default();
@@ -86,6 +88,18 @@ async fn cancel_in(
                 for run in tx.stoppable_runs().await? {
                     tx.cancel_run(&run, &mut outcome, &mut news).await?;
                 }
+            }
+        }
+    }
+    if !observers.is_empty() {
+        for id in crate::rules::stopped_runs(&outcome, &news) {
+            if let Some(row) = tx.run(id).await?
+                && matches!(
+                    row.run.status,
+                    RunStatus::Interrupted | RunStatus::Cancelled | RunStatus::Succeeded
+                )
+            {
+                super::writes::outbox_rows(tx, row.id, observers, Duration::ZERO).await?;
             }
         }
     }
@@ -281,7 +295,7 @@ async fn expire_in(
             || !super::input::still_waiting(tx, &run.run, crate::checks::WaitCheck::Expire).await?)
     {
         let target = CancelTarget::Run(run.run.run_ref());
-        Box::pin(cancel_in(tx, &target, client_tool_timeout, plan)).await?;
+        Box::pin(cancel_in(tx, &target, client_tool_timeout, plan, &[])).await?;
         return Ok(None);
     }
     let interrupts_before = tx.interrupt_count().await?;

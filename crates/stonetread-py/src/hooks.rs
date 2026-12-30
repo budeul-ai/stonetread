@@ -170,31 +170,85 @@ impl ContextSource for ContextAdapter {
 /// An observer: `obj.run_finished(runtime, run)` or `obj(runtime, run)`. It is handed the
 /// application's own `Runtime` object, held weakly.
 pub(crate) struct ObserverAdapter {
+    pub(crate) observe_stops: bool,
     pub(crate) hook: Hook,
     /// `weakref.ref` to the Python `Runtime`, set at `start()`.
     pub(crate) runtime: Arc<Py<PyAny>>,
 }
 
 impl RunObserver for ObserverAdapter {
+    fn observe_stops(&self) -> bool {
+        self.observe_stops
+    }
+
     fn run_finished<'a>(
         &'a self,
         _runtime: &'a Runtime,
         run: &'a FinishedRun,
     ) -> BoxFuture<'a, std::result::Result<(), ObserverError>> {
         let run = run.clone();
+        self.call(&self.hook, move |py| convert::finished_run_to_py(py, &run))
+    }
+}
+
+pub(crate) struct TaskAdapter {
+    pub(crate) finished: ObserverAdapter,
+    pub(crate) waiting: Option<Hook>,
+}
+
+impl stonetread::TaskObserver for TaskAdapter {
+    fn task_finished<'a>(
+        &'a self,
+        _runtime: &'a Runtime,
+        event: &'a stonetread::FinishedTask,
+    ) -> BoxFuture<'a, std::result::Result<(), ObserverError>> {
+        let event = event.clone();
+        self.finished.call(&self.finished.hook, move |py| {
+            Record::new(py)
+                .set("thread", event.thread.as_str())?
+                .set("task", crate::tasks::snapshot_to_py(py, event.task)?)?
+                .build("FinishedTask")
+        })
+    }
+
+    fn task_waiting_input<'a>(
+        &'a self,
+        _runtime: &'a Runtime,
+        event: &'a stonetread::WaitingTask,
+    ) -> BoxFuture<'a, std::result::Result<(), ObserverError>> {
+        let Some(hook) = &self.waiting else {
+            return Box::pin(async { Ok(()) });
+        };
+        let event = event.clone();
+        self.finished.call(hook, move |py| {
+            Record::new(py)
+                .set("thread", event.thread.as_str())?
+                .set("task", crate::tasks::snapshot_to_py(py, event.task)?)?
+                .set("run_id", event.run_id.as_str())?
+                .build("WaitingTask")
+        })
+    }
+}
+
+impl ObserverAdapter {
+    fn call<'a>(
+        &'a self,
+        hook: &'a Hook,
+        event: impl for<'py> FnOnce(Python<'py>) -> PyResult<Bound<'py, PyAny>> + Send + 'static,
+    ) -> BoxFuture<'a, std::result::Result<(), ObserverError>> {
         let weak = self.runtime.clone();
         Box::pin(async move {
             let dropped = Arc::new(AtomicBool::new(false));
             let seen_dropped = dropped.clone();
             let called = bridge::call_python(
-                &self.hook,
+                hook,
                 move |py| {
                     let runtime = weak.bind(py).call0()?;
                     if runtime.is_none() {
                         dropped.store(true, Ordering::SeqCst);
                         return Err(PyRuntimeError::new_err("the Runtime was dropped"));
                     }
-                    PyTuple::new(py, [runtime, convert::finished_run_to_py(py, &run)?])
+                    PyTuple::new(py, [runtime, event(py)?])
                 },
                 move |py, result| match result {
                     Ok(_) => Ok(()),

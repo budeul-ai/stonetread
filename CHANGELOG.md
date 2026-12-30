@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.4.4
+
+- Removed the standalone `stonetread-admin` console for Rust and Python. Hosts can build their editors with the existing catalog, validation and `AgentStore` APIs.
+- Applications can return direct candidate summaries with the selected agent. Active pinned revisions can be read together. The selected child still resolves against current authority at execution.
+- A dynamic toolset can serve explicit default members and additional members referenced by active Skills. Hosts can load a Skill document with text attachments in memory.
+- Rust hosts can page conversation messages in either direction and follow the original run through continuations with cumulative usage. The host must recheck access before displaying messages.
+- Task tool dispatch facts can be checked independently of a final response. Apps remain responsible for reconciling uncertain external effects.
+- Root task observers can receive retried completion notifications. Run observers can opt into explicit queued and interrupted stops. Drain older workers before switching a persistent worker pool to the new observer configuration. The new notifications are not backfilled for already admitted tasks.
+- Existing applications keep the default observer behavior. No new SQL migration is required.
+
 ## 0.4.3
 
 - Rust and Python can subscribe to the text of one existing conversation run with `Runtime::subscribe_run_text` or `Runtime.subscribe_run_text`. Resume after the last applied text event without submitting input again. The subscription stays on that run through worker handoff and stops at its terminal status, including interruption. A host must authenticate the requester and recheck access before displaying drafts.
@@ -166,7 +176,7 @@
 - Enable independent tasks for catalog or resolver agents with Rust `task_lead` or Python `task_leads`. When both a question and its public reply are in view, the model sees the recipient even if replies finished out of order.
 - Mount `RunApi` separately to create conversations, admit messages idempotently and resume the exact interrupted run. Read `run_snapshot` for the applied definition revision, visible response and continuation links.
 - Use `Admin::from_runtime(runtime, authenticate)` in Rust or `Admin(runtime, authorize=authenticate)` in Python to share the configured definition source and catalog. The API returns a revision ETag for conditional updates, deletes and preview runs.
-- Mount the optional `stonetread-admin` console from [admin/](admin/README.md) in Axum or ASGI. The host provides authentication, permissions, catalog scope and optional test execution. The SDK has no dependency on the console.
+- Mount the optional `stonetread-admin` console from the v0.2.0 source tree in Axum or ASGI. The host provides authentication, permissions, catalog scope and optional test execution. The SDK has no dependency on the console.
 - Rust code constructing `AgentSnapshot` directly must initialize `definition_revision` and `tool_budget`. Legacy serialized snapshots can omit both. Handle `ModelError::UnknownProvider` in exhaustive matches.
 - Load YAML or JSON agent definitions through a catalog and a directory, custom source, memory or MySQL. Migration 0010 adds agent revisions. Deleted keys stay reserved.
 - Check publishing and execution policies independently. A recovered run keeps its original model, instructions and limits, and respects newly restricted tools and delegations.

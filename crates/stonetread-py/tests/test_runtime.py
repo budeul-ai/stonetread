@@ -110,6 +110,7 @@ async def test_runtime_forwards_every_native_setting() -> None:
         "agent_policy": None,
         "agent_layer": None,
         "observers": {"feed": lambda runtime, run: None},
+        "task_observers": {"receipts": lambda runtime, event: None},
         "data": {"app": object()},
         "gate": lambda call, ctx: PermissionDecision.open(),
         "may_answer": lambda question, answer, by: True,

@@ -22,9 +22,25 @@ use crate::lease::Health;
 use crate::limits;
 use crate::settings::{OBSERVER_HOLD, OBSERVER_MAX_RETRY, SWEEP_LIMIT};
 
+// A late ack for the interruption must never consume the cancellation.
+use stonetread_core::store::STOP_OBSERVER_PREFIX as STOP;
+pub(crate) fn stop_key(name: &str) -> String {
+    format!("{STOP}{name}")
+}
+
+pub(crate) struct Registration {
+    pub(crate) name: String,
+    pub(crate) stop: Option<String>,
+    pub(crate) handler: Arc<dyn RunFinishedHandler>,
+}
+
+pub(crate) fn stop_names(observers: &[Registration]) -> Vec<String> {
+    observers.iter().filter_map(|o| o.stop.clone()).collect()
+}
+
 pub(crate) struct ObserverDispatcher {
     store: Arc<dyn Store>,
-    handlers: Vec<(String, Arc<dyn RunFinishedHandler>)>,
+    handlers: Vec<Registration>,
     /// The engine's own observer, which delivers a sub-agent's end to its parent. Only a
     /// sub-agent's finish has a row for it.
     subagents: Arc<dyn RunFinishedHandler>,
@@ -46,6 +62,7 @@ struct InFlight {
     id: u64,
     started: Instant,
     failures: u32,
+    stopped_at: Option<time::UtcDateTime>,
     abort: AbortHandle,
 }
 
@@ -57,7 +74,7 @@ impl ObserverDispatcher {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         store: Arc<dyn Store>,
-        handlers: Vec<(String, Arc<dyn RunFinishedHandler>)>,
+        handlers: Vec<Registration>,
         subagents: Arc<dyn RunFinishedHandler>,
         health: Arc<Health>,
         freeze: Freeze,
@@ -90,15 +107,15 @@ impl ObserverDispatcher {
     /// The application's names; `finish_run` writes one row for each (and a sub-agent's finish
     /// one more, for the engine's own).
     pub(crate) fn names(&self) -> Vec<String> {
-        self.handlers.iter().map(|(name, _)| name.clone()).collect()
+        self.handlers.iter().map(|o| o.name.clone()).collect()
     }
 
     /// After this process finished a run: one delivery per observer, not awaited (runtime.md
     /// "다음 run은 observer를 기다리지 않는다"); for a sub-agent's run, its delivery to its parent
     /// too.
     pub(crate) fn deliver_finished(&self, run: &RunRef, subagent: bool) {
-        for (name, handler) in &self.handlers {
-            let _ = self.spawn(run.clone(), name.clone(), handler.clone(), 0);
+        for Registration { name, handler, .. } in &self.handlers {
+            let _ = self.spawn(run.clone(), name.clone(), handler.clone(), 0, None);
         }
         if subagent {
             let _ = self.spawn(
@@ -106,12 +123,13 @@ impl ObserverDispatcher {
                 crate::subagents::OBSERVER.to_owned(),
                 self.subagents.clone(),
                 0,
+                None,
             );
         }
     }
 
     /// A queued or interrupted sub-agent has an immediately due cancellation delivery (X1).
-    /// Claim it just as a sweep would. No application observer is called for an unstarted run.
+    /// Claim it just as a sweep would. Application stop rows are picked up by the sweep.
     pub(crate) async fn deliver_cancelled_children(&self, cancelled: &[RunRef]) {
         let name = crate::subagents::OBSERVER;
         for run in cancelled
@@ -120,7 +138,13 @@ impl ObserverDispatcher {
         {
             match self.store.claim_observer(run, name, OBSERVER_HOLD).await {
                 Ok(true) => {
-                    let _ = self.spawn(run.clone(), name.to_owned(), self.subagents.clone(), 0);
+                    let _ = self.spawn(
+                        run.clone(),
+                        name.to_owned(),
+                        self.subagents.clone(),
+                        0,
+                        None,
+                    );
                 }
                 Ok(false) => {}
                 Err(error) => {
@@ -136,11 +160,18 @@ impl ObserverDispatcher {
         self.fail_hung().await;
         self.freeze.pass().await;
         let mut names = self.names();
+        names.extend(stop_names(&self.handlers));
         names.extend_from_slice(&self.retired);
+        names.extend(
+            self.retired
+                .iter()
+                .map(|name| stop_key(name))
+                .filter(|name| name.len() <= stonetread_core::limits::MAX_OBSERVER_NAME_LEN),
+        );
         names.push(crate::subagents::OBSERVER.to_owned());
         let due = match self
             .health
-            .with_deadline(self.store.due_observers_for(&names, SWEEP_LIMIT))
+            .with_deadline(self.store.due_observer_times(&names, SWEEP_LIMIT))
             .await
         {
             Ok(due) => due,
@@ -150,16 +181,29 @@ impl ObserverDispatcher {
             }
         };
         let mut started = Vec::new();
-        for ObserverRow {
-            run,
-            observer,
-            attempt,
-        } in due
+        for (
+            ObserverRow {
+                run,
+                observer,
+                attempt,
+            },
+            created_at,
+        ) in due
         {
             // A row whose observer this process does not have is left alone (runtime.md "자기에게
             // 없는 이름의 observer 행은 집지 않는다").
             let handler = self.handler(&observer);
-            if handler.is_none() && !self.retired.contains(&observer) {
+            if handler.is_none()
+                && !self
+                    .retired
+                    .iter()
+                    .any(|name| name == &observer || observer.strip_prefix(STOP) == Some(name))
+            {
+                continue;
+            }
+            // A wrapper that only forwards ordinary rows cannot safely
+            // deliver a stop with the interruption's time or its contents.
+            if handler.is_some() && observer.starts_with(STOP) && created_at.is_none() {
                 continue;
             }
             // At most one delivery of a row at a time here.
@@ -177,7 +221,8 @@ impl ObserverDispatcher {
             match claimed {
                 Ok(true) => {
                     if let Some(handler) = handler {
-                        started.extend(self.spawn(run, observer, handler, attempt));
+                        let stopped_at = observer.starts_with(STOP).then_some(created_at).flatten();
+                        started.extend(self.spawn(run, observer, handler, attempt, stopped_at));
                     } else if let Err(error) = self
                         .health
                         .with_deadline(self.store.observer_failed(
@@ -204,8 +249,8 @@ impl ObserverDispatcher {
         }
         self.handlers
             .iter()
-            .find(|(registered, _)| registered == name)
-            .map(|(_, handler)| handler.clone())
+            .find(|o| o.name == name || o.stop.as_deref() == Some(name))
+            .map(|o| o.handler.clone())
     }
 
     /// A delivery, unless the row is in delivery here already.
@@ -215,6 +260,7 @@ impl ObserverDispatcher {
         name: String,
         handler: Arc<dyn RunFinishedHandler>,
         failures: u32,
+        stopped_at: Option<time::UtcDateTime>,
     ) -> Option<JoinHandle<()>> {
         let key = (run.clone(), name.clone());
         // Held across the spawn, so the delivery forgets its entry only after it is recorded.
@@ -232,7 +278,7 @@ impl ObserverDispatcher {
         let forget = key.clone();
         let retry_for = self.retry_for;
         let handle = self.deliveries.spawn(async move {
-            deliver(store, run, name, handler, (failures, retry_for)).await;
+            deliver(store, run, name, handler, (failures, retry_for), stopped_at).await;
             let mut entries = entries.lock().unwrap_or_else(PoisonError::into_inner);
             if entries.get(&forget).is_some_and(|entry| entry.id == id) {
                 entries.remove(&forget);
@@ -244,6 +290,7 @@ impl ObserverDispatcher {
                 id,
                 started: self.clock.now(),
                 failures,
+                stopped_at,
                 abort: handle.abort_handle(),
             },
         );
@@ -254,7 +301,7 @@ impl ObserverDispatcher {
     /// dropped here and is a failed attempt.
     async fn fail_hung(&self) {
         let now = self.clock.now();
-        let hung: Vec<((RunRef, String), u32)> = {
+        let hung: Vec<_> = {
             let mut in_flight = self.in_flight();
             let keys: Vec<_> = in_flight
                 .iter()
@@ -265,11 +312,11 @@ impl ObserverDispatcher {
                 .filter_map(|key| {
                     let entry = in_flight.remove(&key)?;
                     entry.abort.abort();
-                    Some((key, entry.failures))
+                    Some((key, entry.failures, entry.stopped_at))
                 })
                 .collect()
         };
-        for ((run, name), failures) in hung {
+        for ((run, name), failures, stopped_at) in hung {
             let failures = failures + 1;
             tracing::warn!(observer = %name, failures, "an observer did not return within its hold");
             self.freeze.pass().await;
@@ -282,7 +329,7 @@ impl ObserverDispatcher {
                 self.health.with_deadline(self.store.now()).await.ok(),
                 (&run, &name),
                 (failures, HUNG),
-                finished_at,
+                stopped_at.or(finished_at),
                 self.retry_for,
             );
             if let Err(error) = self
@@ -331,12 +378,14 @@ async fn deliver(
     name: String,
     handler: Arc<dyn RunFinishedHandler>,
     (failures, retry_for): (u32, Duration),
+    stopped_at: Option<time::UtcDateTime>,
 ) {
     let mut finished_at = None;
     let read = match store.run(&run).await {
-        Ok(Some(record)) => {
+        Ok(Some(mut record)) => {
+            record.finished_at = stopped_at.or(record.finished_at);
             finished_at = record.finished_at;
-            finished_run(&*store, &record).await
+            finished_run(&*store, &record, stopped_at.is_some()).await
         }
         // The row went with its thread (a purge); nothing is left to tell.
         Ok(None) => return,
@@ -400,7 +449,7 @@ async fn deliver(
 
 /// When to try again after `failures` failed deliveries: 1, 2, 4, .. seconds, at most 300
 /// (runtime.md "끝난 run 알리기").
-fn retry_in(failures: u32) -> Duration {
+pub(crate) fn retry_in(failures: u32) -> Duration {
     let seconds = 1u64 << failures.saturating_sub(1).min(16);
     Duration::from_secs(seconds).min(OBSERVER_MAX_RETRY)
 }

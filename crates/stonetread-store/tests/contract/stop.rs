@@ -738,3 +738,60 @@ pub async fn x1_a_cancel_cancels_the_call_of_each_question_it_closes(h: &Harness
         ToolCallStatus::Cancelled
     );
 }
+
+pub async fn observed_stop_survives_an_earlier_ack(h: &Harness) {
+    let mut writer = running(h, "t-1", "r-1", AGENT, Some(KIM)).await;
+    writer.call(&*h.store, "a-1", &["call-1", "call-2"]).await;
+    let mut finish = ending_on(vec![approval("call-1"), client_tool("call-2")]);
+    finish.observers = vec!["feed".to_owned()];
+    writer.finish(&*h.store, finish).await;
+    let original = run_ref("t-1", "r-1");
+    let stops = vec!["stonetread.stop.feed".to_owned()];
+    for invalid in [
+        vec!["feed".to_owned()],
+        vec![stops[0].clone(), stops[0].clone()],
+    ] {
+        assert!(
+            h.store
+                .cancel_observed(
+                    CancelTarget::Run(original.clone()),
+                    CLIENT_TOOL_TIMEOUT,
+                    &quiet,
+                    &invalid
+                )
+                .await
+                .is_err()
+        );
+    }
+    for _ in 0..2 {
+        h.store
+            .cancel_observed(
+                CancelTarget::Run(original.clone()),
+                CLIENT_TOOL_TIMEOUT,
+                &quiet,
+                &stops,
+            )
+            .await
+            .unwrap();
+    }
+    h.store.observer_delivered(&original, "feed").await.unwrap();
+    assert_eq!(run(h, "t-1", "r-1").await.status, RunStatus::Interrupted);
+    let rows = h.store.due_observers(5).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].run, original);
+    assert_eq!(rows[0].observer, stops[0]);
+    h.store
+        .observer_delivered(&original, &stops[0])
+        .await
+        .unwrap();
+    h.store
+        .cancel_observed(
+            CancelTarget::Run(original),
+            CLIENT_TOOL_TIMEOUT,
+            &quiet,
+            &stops,
+        )
+        .await
+        .unwrap();
+    assert_eq!(h.store.undelivered_observers().await.unwrap(), 0);
+}

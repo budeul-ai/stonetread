@@ -225,7 +225,7 @@ pub(super) async fn due_observers(
     store: &MysqlStore,
     names: Option<&[String]>,
     limit: u32,
-) -> Res<Vec<ObserverRow>> {
+) -> Res<Vec<(ObserverRow, Option<UtcDateTime>)>> {
     let filter = names.map_or_else(String::new, |names| {
         format!(
             " AND o.observer IN ({})",
@@ -233,7 +233,7 @@ pub(super) async fn due_observers(
         )
     });
     let sql = format!(
-        "SELECT t.scope_key, r.run_key, o.observer, o.attempt FROM st_observer_outbox o \
+        "SELECT t.scope_key, r.run_key, o.observer, o.attempt, o.created_at FROM st_observer_outbox o \
          JOIN st_runs r ON r.id = o.run_id JOIN st_execution_scopes t ON t.id = r.scope_id \
          WHERE o.abandoned_at IS NULL AND o.next_attempt_at <= UTC_TIMESTAMP(6) + INTERVAL ? MICROSECOND \
          {filter} ORDER BY o.next_attempt_at LIMIT ?"
@@ -244,14 +244,19 @@ pub(super) async fn due_observers(
             query = query.bind(name);
         }
     }
-    let found: Vec<(String, String, String, u32)> =
+    let found: Vec<(String, String, String, u32, time::OffsetDateTime)> =
         query.bind(limit).fetch_all(&store.pool).await?;
     Ok(found
         .into_iter()
-        .map(|(scope, run_id, observer, attempt)| ObserverRow {
-            run: RunRef::new(ExecutionScope::from_storage_key(scope), run_id),
-            observer,
-            attempt,
+        .map(|(scope, run_id, observer, attempt, created_at)| {
+            (
+                ObserverRow {
+                    run: RunRef::new(ExecutionScope::from_storage_key(scope), run_id),
+                    observer,
+                    attempt,
+                },
+                Some(created_at.into()),
+            )
         })
         .collect())
 }
@@ -318,11 +323,13 @@ pub(super) async fn observer_failed(
 }
 
 pub(super) async fn undelivered_observers(store: &MysqlStore) -> Res<u64> {
-    let count: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM st_observer_outbox WHERE abandoned_at IS NULL")
-            .fetch_one(&store.pool)
-            .await?;
-    Ok(u64::try_from(count).unwrap_or_default())
+    Ok(sqlx::query_scalar(
+        "SELECT CAST((SELECT COUNT(*) FROM st_observer_outbox WHERE abandoned_at IS NULL) + \
+         COALESCE((SELECT SUM(JSON_LENGTH(state, '$.observers')) FROM st_agent_teams \
+         WHERE active=1 AND state->'$.settled_at_ms' IS NOT NULL),0) AS UNSIGNED)",
+    )
+    .fetch_one(&store.pool)
+    .await?)
 }
 
 /// The conditions of an idle thread, in one read (V2 for the third, V4 for the fourth).

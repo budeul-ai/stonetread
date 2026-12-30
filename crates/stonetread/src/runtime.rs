@@ -745,6 +745,20 @@ impl Runtime {
         self.inner.engine.run_handle(run).await
     }
 
+    /// Read progress for a conversation or standalone request owned by `by`.
+    /// Accepts the original run, an alias merged into it, or a blocking continuation.
+    /// The result follows the first carrier of each settled step and counts each
+    /// finished run's usage once. Separate child runs, other dispatch steps and
+    /// later readers of non-blocking replies do not contribute.
+    ///
+    /// This is a host read. Authorize access to the scope and recheck disclosure
+    /// before returning any result. No model or observer is started. Each read may
+    /// see newer state. Pending questions and the run should be checked again when
+    /// answering. Use the dedicated task or invocation APIs for private operations.
+    pub async fn run_progress(&self, run: &RunRef, by: &Author) -> Result<crate::RunProgress> {
+        self.inner.engine.run_progress(run, by).await
+    }
+
     /// Every task the thread handed to a sub-agent with `delegate_task`, oldest first: the call, the
     /// sub-agent, the parent's run, the child run and its status now (subagents.md "앱이 읽는
     /// 것"). `Runtime::run_handle` waits for a child; `Runtime::run_messages` reads what it wrote.
@@ -1303,6 +1317,13 @@ impl Runtime {
             self.inner.tailer.clone(),
             self.inner.subscriptions.clone(),
         )
+    }
+
+    /// Prompt the local worker to revisit known waits after application access changes.
+    /// This schedules checks, without granting or cancelling anything. Other workers
+    /// independently rediscover waits from durable task state.
+    pub fn recheck_waiting_tasks(&self) {
+        self.inner.engine.recheck_waiting_tasks();
     }
 
     /// For `stonetread::testing::observers_delivered`:

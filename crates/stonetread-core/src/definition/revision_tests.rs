@@ -6,9 +6,19 @@ use futures::executor::block_on;
 struct Archive;
 
 impl AgentSource for Archive {
-    fn get<'a>(&'a self, _: &'a AgentKey) -> AgentRead<'a> {
-        unreachable!()
+    fn get<'a>(&'a self, key: &'a AgentKey) -> AgentRead<'a> {
+        Box::pin(async move {
+            Ok((key != "retired").then(|| StoredAgent {
+                spec: edition(key, "new"),
+                revision: "new".into(),
+            }))
+        })
     }
+}
+
+fn edition(key: &AgentKey, title: &str) -> super::AgentSpec {
+    super::AgentSpec::from_yaml(format!("key: {key}\nmodel: local\ninstructions: {title}"))
+        .expect("fixture")
 }
 
 impl AgentStore for Archive {
@@ -49,7 +59,7 @@ impl AgentStore for Archive {
                     key.clone()
                 },
                 revision: revision.into(),
-                spec: None,
+                spec: Some(edition(key, revision)),
                 changed_by: "editor".into(),
                 changed_at: time::UtcDateTime::now(),
             }])
@@ -69,5 +79,26 @@ fn exact_revision_from_history() -> Result<()> {
         let error = block_on(store.get_revision(&key.into(), revision)).expect_err("bad history");
         assert_eq!(error.code(), ErrorCode::StoreFailed);
     }
+    Ok(())
+}
+
+#[test]
+fn active_pins_in_an_existing_store() -> Result<()> {
+    let key = AgentKey::from("guide");
+    let pins = [
+        (key.clone(), "original".into()),
+        ("retired".into(), "original".into()),
+        (key.clone(), "Original".into()),
+        (key, "new".into()),
+    ];
+    let rows = block_on(Archive.active_revisions(&pins))?;
+    let titles = rows
+        .iter()
+        .map(|r| r.as_ref().map(|r| r.spec.instructions.as_str()))
+        .collect::<Vec<_>>();
+    assert_eq!(titles, [Some("original"), None, None, Some("new")]);
+    let err = block_on(Archive.active_revisions(&[("mismatch".into(), "original".into())]))
+        .expect_err("bad history");
+    assert_eq!(err.code(), ErrorCode::StoreFailed);
     Ok(())
 }

@@ -47,9 +47,9 @@ mod summarizer;
 mod takeover;
 mod team;
 pub use team::{
-    RetryAccess, TaskEvent, TaskHandle, TaskInputKey, TaskInputObservation, TaskInputReceipt,
-    TaskInputStatus, TaskLeadPolicyFn, TaskOptions, TaskSnapshot, TaskStatus, TaskToolOutcome,
-    ToolOutcomeReason,
+    FinishedTask, RetryAccess, TaskEvent, TaskHandle, TaskInputKey, TaskInputObservation,
+    TaskInputReceipt, TaskInputStatus, TaskLeadPolicyFn, TaskNotice, TaskObserverFn, TaskOptions,
+    TaskSnapshot, TaskStatus, TaskToolOutcome, ToolOutcomeReason, WaitingTask,
 };
 #[cfg(feature = "testing")]
 mod testing;
@@ -69,7 +69,7 @@ pub use body::{
     OutputSoFar, OwnedRun, Ownership, RunBody, RunEnd, RunLost, RunSignals, StoreReads,
 };
 pub use engine::{Engine, EngineBuilder};
-pub use handle::RunHandle;
+pub use handle::{RunHandle, RunProgress};
 pub use input::{AcceptedMessage, ExternalMessage, Incoming, Received};
 pub use run_loop::current_run_data;
 pub use settings::EngineSettings;

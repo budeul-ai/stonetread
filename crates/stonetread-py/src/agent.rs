@@ -9,7 +9,9 @@ use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyString};
 use std::sync::Arc;
-use stonetread::{Agent, RecentRuns, Skill, SkillToolset, Subagent, SubagentContext, Toolset};
+use stonetread::{
+    Agent, RecentRuns, Skill, SkillFile, SkillToolset, Subagent, SubagentContext, Toolset,
+};
 
 use crate::bridge::{Hook, type_name};
 use crate::convert::{self, Record};
@@ -155,6 +157,38 @@ impl PySkill {
             .detach(|| Skill::from_dir(&path))
             .map_err(|error| errors::to_py(py, &error))?;
         Ok(Self::with_access(skill, approval, pin_content))
+    }
+
+    /// Read a static `SKILL.md` and a mapping from relative file paths to UTF-8 text.
+    #[staticmethod]
+    #[pyo3(signature = (markdown, files=None, *, approval=None, pin_content=false))]
+    fn from_document(
+        py: Python<'_>,
+        markdown: &str,
+        files: Option<BTreeMap<String, String>>,
+        approval: Option<&tool::PyApproval>,
+        pin_content: bool,
+    ) -> PyResult<Self> {
+        let skill = py
+            .detach(|| {
+                let files = files
+                    .into_iter()
+                    .flatten()
+                    .map(|(path, text)| SkillFile { path, text });
+                Skill::from_document(markdown, files)
+            })
+            .map_err(|error| errors::to_py(py, &error))?;
+        Ok(Self::with_access(skill, approval, pin_content))
+    }
+
+    /// Return the same skill under a different validated registration name.
+    fn with_name(&self, py: Python<'_>, name: String) -> PyResult<Self> {
+        let skill = self
+            .skill
+            .clone()
+            .with_name(name)
+            .map_err(|error| errors::to_py(py, &error))?;
+        Ok(Self { skill })
     }
 
     #[getter]

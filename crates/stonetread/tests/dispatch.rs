@@ -136,6 +136,13 @@ async fn check_resume(
         .unwrap();
     let result = job.wait().await.unwrap();
     assert_eq!(result.status, DispatchStatus::Succeeded);
+    // The second step is in the same dispatch. Only the first step's
+    // approval continuation belongs to the reconnected request.
+    let progress = rt
+        .run_progress(&RunRef::new(&thread, &first), &Author::user("sam"))
+        .await
+        .unwrap();
+    assert_eq!(progress.current.run_id, continued.run_id);
     assert_eq!(result.steps[0].first_run_id, Some(first));
     assert_eq!(result.steps[0].run_id, Some(continued.run_id));
     assert_eq!(result.final_message.unwrap().content, "summary");

@@ -412,3 +412,78 @@ async fn observers_delivered_returns_at_once_after_shutdown() -> stonetread::Res
     provider.assert_done();
     Ok(())
 }
+
+#[derive(Clone, Default)]
+struct Stopped(Arc<AtomicUsize>);
+impl RunObserver for Stopped {
+    fn observe_stops(&self) -> bool {
+        true
+    }
+    fn run_finished<'a>(
+        &'a self,
+        _: &'a Runtime,
+        run: &'a FinishedRun,
+    ) -> BoxFuture<'a, Result<(), ObserverError>> {
+        Box::pin(async move {
+            assert_eq!(run.outcome, Outcome::Cancelled);
+            assert_eq!(run.run_id, "queued");
+            assert_eq!(run.requested_by.as_ref().unwrap().id(), "user:1");
+            assert!(run.text().is_empty());
+            if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Err(ObserverError::new("try again"));
+            }
+            Ok(())
+        })
+    }
+}
+
+#[tokio::test]
+async fn cancelled_before_start_retries_after_restart() -> stonetread::Result<()> {
+    let clock = ClockOffset::new();
+    let store = MemoryStore::with_clock(clock.clone());
+    let provider = ScriptedProvider::new();
+    let stops = Stopped::default();
+    let ordinary = Reader::default();
+    let make = || {
+        builder(&store, &provider)
+            .agent(scripted_agent("reader", vec![]))
+            .observer("stops", stops.clone())
+            .observer("ordinary", ordinary.clone())
+            .clock(clock.clone())
+            .manual_ticks()
+            .build()
+    };
+    let runtime = make().await?;
+    let run = RunRef::new("books", "queued");
+    store
+        .request_run(
+            stonetread::store::NewRun {
+                scope: run.scope.clone(),
+                run_id: run.run_id.clone(),
+                run_id_given: true,
+                agent: "reader".into(),
+                requested_by: Some(Author::new("user:1")),
+                messages: vec![],
+                request: stonetread::StoredRunRequest::default(),
+                starts_after: None,
+            },
+            &|_| vec![],
+        )
+        .await?;
+    runtime.cancel(&run).await?;
+    runtime.cancel(&run).await?;
+    assert_eq!(store.undelivered_observers().await?, 1);
+    runtime.shutdown().await;
+    let runtime = make().await?;
+    let control = runtime.test_control();
+    for _ in 0..3 {
+        clock.advance(Duration::from_secs(2));
+        control.tick_sweep().await;
+    }
+    assert_eq!(stops.0.load(Ordering::SeqCst), 2);
+    assert!(ordinary.read.lock().unwrap().is_empty());
+    assert_eq!(store.undelivered_observers().await?, 0);
+    provider.assert_done();
+    runtime.shutdown().await;
+    Ok(())
+}
