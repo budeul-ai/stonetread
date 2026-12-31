@@ -594,10 +594,22 @@ async fn tool_destinations_preserve_proven_scope_and_invalidate_ambiguous_grants
     // Replay after every DDL and DML committed, before the migration receipt.
     store
         .pool()
-        .execute("UPDATE st_migrations SET success=FALSE WHERE version=12")
+        .execute("DELETE FROM st_migrations WHERE version>12; UPDATE st_migrations SET success=FALSE WHERE version=12")
         .await
         .unwrap();
     store.migrate().await.unwrap();
+    store
+        .pool()
+        .execute("UPDATE st_migrations SET success=FALSE WHERE version=14")
+        .await
+        .unwrap();
+    store.migrate().await.unwrap();
+    let named: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM st_grants WHERE agent_instance <> ''")
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+    assert_eq!(named, 0);
     let local:(Option<String>,String,String)=sqlx::query_as("SELECT c.account,c.tool_target,q.body->>'$.target'
         FROM st_tool_calls c JOIN st_questions q ON c.tool_call_key=q.tool_call_key WHERE c.tool_call_key='one'")
         .fetch_one(store.pool()).await.unwrap();
@@ -644,4 +656,51 @@ async fn tool_destinations_preserve_proven_scope_and_invalidate_ambiguous_grants
             ),
         ]
     );
+}
+
+#[cfg_attr(
+    not(stonetread_test_mysql),
+    ignore = "requires STONETREAD_TEST_MYSQL_URL"
+)]
+#[tokio::test]
+async fn question_responder_indexes_existing_bodies_and_replays_committed_ddl() {
+    let Some(db) = previous_database("st_question_upgrade").await else {
+        return;
+    };
+    let store = db.store();
+    store.pool().execute(r#"INSERT INTO st_questions
+      (id,question_key,thread_id,run_id,agent_key,kind,gates_call,body,status)
+      VALUES(82,'own',71,91,'agent','approval',1,
+             '{"message":"Local","requested_by":{"id":"user:kim"}}','pending'),
+            (83,'shared',71,91,'agent','approval',1,
+             '{"message":"External","requested_by":{"id":"user:kim"},"account_owner":{"id":"user:lee"}}','pending')"#).await.unwrap();
+    store.migrate().await.unwrap();
+    store
+        .pool()
+        .execute(
+            "DELETE FROM st_migrations WHERE version>13;
+         UPDATE st_migrations SET success=FALSE WHERE version=13",
+        )
+        .await
+        .unwrap();
+    store.migrate().await.unwrap();
+    store.migrate().await.unwrap();
+    let responders: Vec<Option<String>> =
+        sqlx::query_scalar("SELECT responder_key FROM st_questions ORDER BY id")
+            .fetch_all(store.pool())
+            .await
+            .unwrap();
+    assert_eq!(
+        responders,
+        [None, Some("user:kim".into()), Some("user:lee".into())]
+    );
+    let indexed: Vec<String> = sqlx::query_scalar(
+        "SELECT column_name FROM information_schema.statistics
+         WHERE table_schema=DATABASE() AND table_name='st_questions'
+           AND index_name='ix_questions_responder' ORDER BY seq_in_index",
+    )
+    .fetch_all(store.pool())
+    .await
+    .unwrap();
+    assert_eq!(indexed, ["responder_key", "status", "created_at", "id"]);
 }

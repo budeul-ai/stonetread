@@ -37,7 +37,7 @@ mod queries;
 mod reconciliation;
 mod usage;
 
-pub use queries::{MessageQuery, QuestionQuery, RunQuery, ToolCallQuery};
+pub use queries::{MessageQuery, QuestionQuery, QuestionSearch, RunQuery, ToolCallQuery};
 pub use reconciliation::{RetryTarget, ToolObservation, VerifiedToolObservation};
 pub use usage::{RunKind, RunUsage, TaskJournal, TaskUsage, ThreadUsage};
 
@@ -443,6 +443,14 @@ impl ToolCallRecord {
     }
 }
 
+/// One inbox read with only the active roots for the candidate questions.
+pub struct QuestionBatch {
+    /// Stable store order and candidate, in creation order.
+    pub items: Vec<(u64, QuestionRecord)>,
+    /// Distinct active roots. The engine validates jobs and deadlines.
+    pub teams: Vec<crate::TeamRecord>,
+}
+
 /// A question (`st_questions`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct QuestionRecord {
@@ -528,6 +536,9 @@ impl QuestionRecord {
     #[must_use]
     pub fn to_pending(&self) -> PendingQuestion {
         PendingQuestion {
+            scope: self.scope.clone(),
+            created_at: self.created_at,
+            agent_instance: self.body.agent_instance.clone(),
             origin: if self.body.origin == crate::CallOrigin::default() {
                 crate::CallOrigin::direct(&self.scope, &self.agent)
             } else {
@@ -2878,6 +2889,21 @@ pub trait Store: Send + Sync + 'static {
     ///   `Some(list)`, only those questions, and an empty list matches nothing.
     fn questions<'a>(&'a self, query: &'a QuestionQuery) -> StoreFuture<'a, Vec<QuestionRecord>>;
 
+    /// Ordered candidates for a responder's inbox. The returned ordinal is a
+    /// store-local tie breaker, never a question ID or an authorization token.
+    /// Consult current owners, parent links and open scopes before applying
+    /// the page bound. The engine checks delegation state and visibility.
+    fn question_candidates<'a>(
+        &'a self,
+        _query: &'a QuestionSearch,
+    ) -> StoreFuture<'a, QuestionBatch> {
+        Box::pin(async {
+            Err(Error::invalid_argument(
+                "the store does not support question search",
+            ))
+        })
+    }
+
     /// Read only private blocking tool questions from journals linked to this
     /// conversation. Verify the stored parent link as well as the question origin.
     /// With no IDs return pending questions. With IDs return matching questions
@@ -3307,6 +3333,7 @@ mod tests {
             gates_call: kind == QuestionKind::Approval,
             tool_call_id: Some("call-1".into()),
             body: QuestionBody {
+                agent_instance: None,
                 message: "메일을 보낸다: team@example.com".into(),
                 origin: crate::CallOrigin::default(),
                 choices: vec!["예".into(), "아니오".into()],

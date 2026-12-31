@@ -260,6 +260,8 @@ pub(crate) async fn request(inner: &Arc<Inner>, request: RunRequest) -> Result<R
         requested_by,
         messages: request.messages,
         request: StoredRunRequest {
+            agent_instance: request.agent_instance,
+            delegate_instances: request.delegate_instances,
             file_inputs: Vec::new(),
             source: None,
             task_roots: std::collections::BTreeMap::new(),
@@ -290,7 +292,9 @@ pub(crate) async fn admitted_handle(
         record = follow_merged(inner, record).await?;
     }
     if record.status == RunStatus::Queued {
-        match try_start(inner, &record.run_ref(), Some(record.clone())).await {
+        // Starting can hold several complete run records. Keep that future out
+        // of the caller's state machine, including reattachments that never start.
+        match Box::pin(try_start(inner, &record.run_ref(), Some(record.clone()))).await {
             Ok(Some(started)) => record = started,
             Ok(None) => {}
             // The request is stored; the sweep starts the run (no retry outside a run).

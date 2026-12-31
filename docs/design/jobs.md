@@ -23,6 +23,21 @@ jobs.shutdown().await;
 - 앱에서 직접 `emit`하거나 [RunObserver](memory.md)에서 실행 결과를 이벤트로 바꾼다. 실행 완료와 공개 시점이 다르면 앱의 게시 기록을 기준으로 한다. 등록만 기다리고, 처리 결과는 작업 ID로 확인한다. 다른 DB에 기록한 사건은 앱이 원본과 등록 여부를 대조하거나 자체 outbox를 사용한다.
 - 함수 안에서 `cx.emit`으로 다음 단계를 예약한다. 부모 성공과 예약한 작업들을 함께 커밋한다. 같은 부모가 같은 함수와 버전에 같은 키, 본문과 지연 시간으로 여러 번 보내면 후속 작업 한 개로 센다. 본문이나 지연 시간이 다르면 두 번째 등록을 거절한다. 실패한 시도의 후속 작업은 버린다. 등록 순서와 실행 순서는 무관하다. 순서가 필요하면 다음 이벤트를 명시한다.
 
+## 앱 변경과 작업을 함께 저장하기
+
+같은 MySQL 서버와 데이터베이스에서 앱의 변경과 작업이 함께 확정돼야 하면 `emit_in`에 열려 있는 SQLx 트랜잭션을 넘긴다. 큐를 시작할 때의 서버 UUID와 DB 이름이 모두 일치해야 한다. 장애 조치로 서버 UUID가 바뀌면 새 서버에서 큐를 다시 시작한다.
+
+```rust
+let mut tx = pool.begin().await?;
+save_page(&mut tx, &page).await?;
+let ids = jobs.emit_in(&mut tx, "change-42", page).await?;
+tx.commit().await?;
+```
+
+`emit`과 같은 키·본문 규칙이 적용된다. 한 함수라도 등록에 실패하면 해당 묶음을 취소한다. 오류가 나면 앱이 전체 트랜잭션을 롤백하고 필요한 경우 처음부터 다시 시도한다. SDK는 앱의 트랜잭션을 대신 재시도하지 않는다. 커밋된 작업은 워커가 다음 조회에서 발견한다. 커밋 뒤 `wait`를 호출하면 로컬 워커가 바로 확인한다.
+
+[고객 지원 예제](../../examples/deskhand/examples/ticket_delivery.rs)는 새 문의와 알림을 함께 저장하고 워커가 문의를 읽을 수 있는지 확인한다. 전용 로컬 MySQL에 `STONETREAD_TEST_MYSQL_URL`을 지정한 뒤 저장소 루트에서 `cargo run --locked --manifest-path examples/deskhand/Cargo.toml --example ticket_delivery`를 실행한다.
+
 ## 실행 시각 예약
 
 `emit_after`는 저장소가 이벤트를 처음 등록한 시각을 기준으로 실행 가능한 가장 이른 시각을 정한다. 워커의 대기 시간이나 다른 작업에 따라 실제 시작은 더 늦어질 수 있다.

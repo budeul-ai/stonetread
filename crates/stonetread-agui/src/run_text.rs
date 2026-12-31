@@ -1,4 +1,4 @@
-//! Read one conversation run's own text from its committed event range.
+//! Read one foreground run's own text from its committed event range.
 //! A POST may follow merges and continuations. This reader never changes run IDs.
 use std::{
     fmt,
@@ -11,17 +11,16 @@ use futures::{Stream, StreamExt, stream::BoxStream};
 use serde::{Deserialize, Serialize};
 use stonetread_core::{
     Author, Error, ExecutionScope, MessageId, Result, RunId, RunRef, RunStatus, StoredEvent,
-    ThreadId,
 };
 
 use super::{Subscriptions, deleted, read_position, retrying};
 use crate::{IDLE_POLL, PAGE, PAGE_BYTES, reads::SubscriptionReads, tail::Follow, wire};
 
-/// Position of the last applied text event. Valid only for this conversation and run.
+/// Position of the last applied text event. Valid only for this scope and run.
 /// Event sequence numbers can jump over non-text events. A cursor grants no access.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunTextCursor {
-    pub thread_id: ThreadId,
+    pub scope: ExecutionScope,
     pub run_id: RunId,
     pub seq: u64,
 }
@@ -64,7 +63,7 @@ impl RunTextEvent {
     }
 }
 
-/// Read-only text subscription for one conversation run. Dropping it stops observation.
+/// Read-only text subscription for one foreground run. Dropping it stops observation.
 pub struct RunTextStream {
     events: BoxStream<'static, Result<RunTextEvent>>,
 }
@@ -93,7 +92,6 @@ impl Stream for RunTextStream {
 struct Reader {
     store: SubscriptionReads,
     follow: Follow,
-    scope: ExecutionScope,
     owner: String,
     cursor: RunTextCursor,
     status: RunStatus,
@@ -105,17 +103,17 @@ impl Reader {
     /// Read the run after observing the head. A run that committed its last event
     /// in the meantime must drain up to that event even if the head is behind.
     async fn refresh(&mut self, head: u64) -> Result<()> {
-        let reference = RunRef::new(&self.scope, &self.cursor.run_id);
+        let reference = RunRef::new(&self.cursor.scope, &self.cursor.run_id);
         let run = retrying(|| self.store.run(&reference)).await?;
         let Some(run) = run.filter(|run| {
-            run.scope == self.scope
+            run.scope == self.cursor.scope
                 && run.run_id == self.cursor.run_id
                 && run.requested_by.as_ref().map(Author::id) == Some(self.owner.as_str())
                 && run.request.team.is_none()
                 && run.request.subagent_parent.is_none()
         }) else {
             // Deleting a thread can also hide all its runs.
-            read_position(&self.store, &self.scope).await?;
+            read_position(&self.store, &self.cursor.scope).await?;
             return Err(Error::invalid_argument("unknown run"));
         };
         self.status = run.status;
@@ -133,20 +131,25 @@ impl Reader {
 
     fn live(&self) -> Result<()> {
         if self.follow.head().tombstoned {
-            return Err(deleted(&self.scope));
+            return Err(deleted(&self.cursor.scope));
         }
         Ok(())
     }
 
     async fn page(&self, end: u64) -> Result<Vec<StoredEvent>> {
         let rows = retrying(|| {
-            self.store
-                .event_page(&self.scope, self.cursor.seq, Some(end), PAGE, PAGE_BYTES)
+            self.store.event_page(
+                &self.cursor.scope,
+                self.cursor.seq,
+                Some(end),
+                PAGE,
+                PAGE_BYTES,
+            )
         })
         .await?;
         // Recheck after the page read: a different worker could have deleted
         // the conversation before the tailer's next observation.
-        read_position(&self.store, &self.scope).await?;
+        read_position(&self.store, &self.cursor.scope).await?;
         if rows.is_empty()
             || rows
                 .iter()
@@ -161,7 +164,7 @@ impl Reader {
     /// A cursor must name a text event in this run. Rebuild the open-message
     /// boundary using only the requested run's prefix, including incomplete ends.
     async fn resume(&mut self, after: &RunTextCursor) -> Result<()> {
-        if after.thread_id != self.cursor.thread_id
+        if after.scope != self.cursor.scope
             || after.run_id != self.cursor.run_id
             || after.seq <= self.cursor.seq
             || after.seq > self.through
@@ -246,7 +249,7 @@ impl Reader {
                 changed = self.follow.changed() => {
                     let head = changed.ok_or_else(Error::shut_down)?;
                     if head.tombstoned {
-                        return Err(deleted(&self.scope));
+                        return Err(deleted(&self.cursor.scope));
                     }
                     if self.status == RunStatus::Running
                         && head.running_run.as_ref() == Some(&self.cursor.run_id)
@@ -266,32 +269,37 @@ impl Reader {
 }
 
 impl Subscriptions {
-    /// Open a read-only stream for one named conversation run. The application
-    /// authorizes the thread and authenticates `by` before calling.
+    /// Open a read-only stream for one foreground run. The application
+    /// authorizes the scope and authenticates `by` before calling.
     pub async fn subscribe_run_text(
         &self,
-        thread: &ThreadId,
-        run_id: &RunId,
+        run: &RunRef,
         by: &Author,
         after: Option<&RunTextCursor>,
     ) -> Result<RunTextStream> {
-        thread.validate()?;
-        run_id.validate()?;
+        run.scope.validate()?;
+        run.run_id.validate()?;
+        if run
+            .scope
+            .standalone_root()
+            .is_some_and(stonetread_core::ToolInvocation::is_root)
+        {
+            return Err(Error::invalid_argument("unknown run"));
+        }
         by.validate()?;
         if self.closed.is_cancelled() || !self.tailer.is_ready() {
             return Err(Error::shut_down());
         }
-        let scope = ExecutionScope::from(thread);
-        let follow = self.tailer.follow(&scope, false).await?;
-        let at = read_position(&self.store, &scope).await?;
+        let scope = &run.scope;
+        let follow = self.tailer.follow(scope, false).await?;
+        let at = read_position(&self.store, scope).await?;
         let mut feed = Reader {
             store: self.store.clone(),
-            scope,
             follow,
             owner: by.id().to_owned(),
             cursor: RunTextCursor {
-                thread_id: thread.clone(),
-                run_id: run_id.clone(),
+                scope: run.scope.clone(),
+                run_id: run.run_id.clone(),
                 seq: 0,
             },
             status: RunStatus::Queued,
@@ -311,7 +319,7 @@ impl Subscriptions {
                 tokio::select! {
                     biased;
                     () = closed.cancelled() => Err(Error::shut_down()),
-                    state = read_position(&feed.store, &feed.scope) => state,
+                    state = read_position(&feed.store, &feed.cursor.scope) => state,
                 }?;
                 feed.live()?;
                 yield RunTextEvent::Start { message_id, cursor: None };

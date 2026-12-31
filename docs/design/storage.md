@@ -289,6 +289,7 @@ thread에서다. 승인 선언이나 `gate`가 기억 키를 제안한 질문에
 | 맞추는 것 | 컬럼 | 값 |
 | --- | --- | --- |
 | Agent | `agent_key` | 물은 Agent |
+| 담당자 | `agent_instance` | 실행할 때 지정한 담당자. 빈 문자열은 담당자 미지정 실행에만 맞는다. |
 | 키 | `grant_key` | 묻는 코드가 고른다. 같은 키를 주는 도구들이 동의 하나를 나눈다. 인자를 넣은 키(`github.push:acme/site`)는 덜 덮는다 |
 | 인증 연결 | `account`, `account_owner` | 인증 연결 ID와 소유자 ID. 없는 값은 `''` |
 | 실행 대상 | `tool_target` | 고정 실행 대상 키. 없는 값은 `''` |
@@ -314,14 +315,14 @@ thread에서다. 승인 선언이나 `gate`가 기억 키를 제안한 질문에
 
 ```sql
 SELECT id FROM st_grants
- WHERE agent_key = ? AND grant_key = ? AND account = ?
+ WHERE agent_key = ? AND agent_instance = ? AND grant_key = ? AND account = ?
    AND account_owner = ? AND tool_target = ?
    AND requested_by IN (?, '') AND grant_scope IN (?, 0)
    AND live = 1 AND (expires_at IS NULL OR expires_at > UTC_TIMESTAMP(6))
  ORDER BY grant_scope DESC, requested_by DESC LIMIT 1;
 ```
 
-- **같은 것에 살아 있는 행은 하나다.** `uq_grants_live`(`agent_key, grant_key, account, account_owner, tool_target, requested_by,
+- **같은 것에 살아 있는 행은 하나다.** `uq_grants_live`(`agent_key, agent_instance, grant_key, account, account_owner, tool_target, requested_by,
   grant_scope, live`)가 지킨다. `grant_scope`는 `scope_id`가 NULL이면 0인 가상 컬럼이라, "모든 thread"인
   행 둘도 unique 키에서 부딪친다(NULL끼리는 부딪치지 않는다). `live`는 거두지 않은 동안만 1인 가상
   컬럼이라, 거둔 행은 새 행을 막지 않는다.

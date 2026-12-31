@@ -71,6 +71,43 @@ impl JobQueue {
         self.emit_after(key, event, Duration::ZERO).await
     }
 
+    /// Stage an immediate event in the caller's MySQL transaction. The queue
+    /// must use the same MySQL server and database. Workers see committed
+    /// events on their next poll or when the caller waits for a committed
+    /// job locally. Do not wait for them before committing.
+    ///
+    /// Roll back the entire transaction on error. The SDK never retries a
+    /// host transaction. On a lost response, reuse the original key and event.
+    #[cfg(feature = "mysql")]
+    pub async fn emit_in<E: Serialize + Send + 'static>(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::MySql>,
+        key: &str,
+        event: E,
+    ) -> Result<Vec<JobId>> {
+        let ids = self.ids::<E>(key)?;
+        let batch = self.requests(&ids, &event)?;
+        self.0
+            .worker
+            .store
+            .mysql_jobs()
+            .ok_or_else(|| Error::invalid_argument("expected a MySQL job queue"))?
+            .enqueue_in(tx, &batch)
+            .await?;
+        Ok(ids)
+    }
+
+    fn requests<E: Serialize + 'static>(
+        &self,
+        ids: &[JobId],
+        event: &E,
+    ) -> Result<Vec<super::Pending>> {
+        if *self.0.stop.borrow() {
+            return Err(Error::shut_down());
+        }
+        self.0.worker.registry.requests(ids, event, 0)
+    }
+
     /// Submit an event for execution no earlier than `delay` after first admission,
     /// measured by the backend clock. Identical retries retain the original due time.
     /// A different payload or delay conflicts. Zero is equivalent to [`Self::emit`].
@@ -90,11 +127,8 @@ impl JobQueue {
         event: E,
         delay: Duration,
     ) -> Result<Vec<JobId>> {
-        if *self.0.stop.borrow() {
-            return Err(Error::shut_down());
-        }
         let worker = &self.0.worker;
-        let batch = worker.registry.requests(&ids, &event, 0)?;
+        let batch = self.requests(&ids, &event)?;
         if delay.is_zero() {
             worker.store.enqueue(&batch).await?;
         } else {
@@ -141,6 +175,7 @@ impl JobQueue {
     /// Use a caller-supplied timeout to bound a wait across restarts.
     pub async fn wait(&self, id: &JobId) -> Result<JobStatus> {
         let worker = &self.0.worker;
+        let mut first = true;
         loop {
             let changed = worker.changed.notified();
             let status = self
@@ -153,6 +188,12 @@ impl JobQueue {
             if *self.0.stop.borrow() {
                 return Err(Error::shut_down());
             }
+            // A host transaction cannot wake local workers at commit. Wait
+            // observes the committed event and can prompt one immediate poll.
+            if first && status.attempt == 0 {
+                worker.wake.notify_one();
+            }
+            first = false;
             tokio::select! {
                 () = changed => (),
                 () = tokio::time::sleep(worker.poll) => (),

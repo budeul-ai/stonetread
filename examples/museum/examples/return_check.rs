@@ -251,7 +251,7 @@ async fn main() -> stonetread::Result<()> {
     let next = open(store, &desk, LocalModel).await?;
     let task = next.task_handle(&thread, &id).await?;
     assert_eq!(
-        next.questions_for(&thread, &owner).await?,
+        next.questions_for(&owner).thread(&thread).await?.items,
         std::slice::from_ref(&retry)
     );
     assert!(
@@ -275,7 +275,7 @@ async fn main() -> stonetread::Result<()> {
     assert!(task.reconcile_retry(&owner, &target, &current).await?);
     let done = task.wait().await?;
     assert_eq!(done.status, TaskStatus::Completed);
-    assert_eq!(next.questions_for(&thread, &owner).await?, []);
+    assert_eq!(next.questions_for(&owner).thread(&thread).await?.items, []);
 
     let calls = task.tool_outcomes(&owner).await?;
     let [call] = calls.as_slice() else {

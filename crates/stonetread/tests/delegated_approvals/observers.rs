@@ -49,7 +49,11 @@ impl TaskObserver for Receipt {
         wait: &'a WaitingTask,
     ) -> BoxFuture<'a, Result<(), ObserverError>> {
         Box::pin(async move {
-            let questions = rt.questions_for(&wait.thread, &Author::user("sam")).await?;
+            let questions = rt
+                .questions_for(&Author::user("sam"))
+                .thread(&wait.thread)
+                .await?
+                .items;
             assert!(
                 questions
                     .iter()

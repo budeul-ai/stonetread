@@ -258,18 +258,22 @@ async fn post_ask_user(live: &Live, exec: &Exec) -> Result<(), Exit> {
     }
     let question = Question::new(exec.args["question"].as_str().unwrap_or_default())
         .choices(choices_of(&exec.args));
-    let new = questions::posted(
+    let mut new = questions::posted(
         &exec.key,
         1,
         &question,
         exec.requested_by.as_ref(),
         live.question_timeout(),
     );
+    new.body
+        .agent_instance
+        .clone_from(&live.owned.record.request.agent_instance);
     let card = questions::card(&new.question_id, &live.author);
     let card_event = RunEvent::QuestionCard {
         question: Box::new(questions::as_pending(
             &new,
             live.key(),
+            &live.owned.record.scope,
             &live.owned.record.run_id,
         )),
         status: QuestionStatus::Pending,
@@ -476,6 +480,7 @@ fn running_context(
         shared: live.shared.clone(),
         author: live.author.clone(),
         agent: live.key().clone(),
+        agent_instance: live.owned.record.request.agent_instance.clone(),
         run: live.owned.record.run_id.clone(),
         // The requester of the call's run, which a carried call's tool also sees.
         requested_by: exec.requested_by.clone(),

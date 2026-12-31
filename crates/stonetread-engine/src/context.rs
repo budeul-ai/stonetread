@@ -44,7 +44,9 @@ pub(crate) struct ContextInput<'a> {
 /// once, which the agent's own text must not begin with (D32, D34).
 pub(crate) fn build_request(
     input: &ContextInput<'_>,
+    positions: &mut std::collections::BTreeMap<stonetread_core::MessageId, usize>,
 ) -> (ModelRequest, Vec<String>, crate::files::Parts) {
+    positions.clear();
     let mut parts = crate::files::Parts::new();
     // The system message goes first; it is written last, once it is known whether any message
     // carries a name in brackets (D32).
@@ -112,6 +114,9 @@ pub(crate) fn build_request(
                 }
             }
             Role::User => {
+                if message.is_public_task_text() {
+                    positions.insert(message.id.clone(), messages.len());
+                }
                 if linked && !message.incomplete {
                     questions.insert(message.id.as_str(), message);
                 }

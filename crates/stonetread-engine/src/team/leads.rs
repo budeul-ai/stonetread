@@ -24,6 +24,7 @@ pub(crate) struct Leads {
     fixed: HashSet<AgentKey>,
     dynamic: Option<Arc<TaskLeadPolicyFn>>,
     pub(super) background: Option<Arc<BackgroundTaskPolicyFn>>,
+    allow_threadless_tasks: bool,
 }
 
 pub(super) async fn lookup<T>(
@@ -49,11 +50,18 @@ impl Leads {
         resolved: Vec<(AgentKey, Collaboration)>,
         policy: Option<Arc<TaskLeadPolicyFn>>,
         background: Option<Arc<BackgroundTaskPolicyFn>>,
+        allow_threadless_tasks: bool,
     ) -> Result<Self> {
+        if allow_threadless_tasks && background.is_none() {
+            return Err(stonetread_core::Error::invalid_argument(
+                "threadless launches require a background task policy",
+            ));
+        }
         Ok(Self {
             registered: policies(agents, resolved, background.is_some())?,
             fixed: agents.iter().map(|a| a.key().clone()).collect(),
             dynamic: policy,
+            allow_threadless_tasks,
             background,
         })
     }
@@ -67,7 +75,11 @@ impl Leads {
         launcher: &AgentKey,
         lead: &AgentKey,
         sourced: bool,
+        scope: &stonetread_core::ExecutionScope,
     ) -> bool {
+        if scope.conversation_id().is_none() {
+            return self.allow_threadless_tasks && self.background.is_some();
+        }
         self.background.is_some()
             || ((!sourced || self.fixed.contains(launcher)) && self.registered.contains_key(lead))
     }

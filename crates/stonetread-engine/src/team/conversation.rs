@@ -18,6 +18,12 @@ use super::{Inner, TaskSnapshot, Team, invalid};
     reason = "independent, opt-in settings"
 )]
 pub(super) struct TaskOptions {
+    /// Host-selected assignee. Distinct from a team-local execution journal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) agent_instance: Option<stonetread_core::AgentInstanceId>,
+    /// Host-selected assignees by candidate key. Does not enable delegation.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) delegate_instances: BTreeMap<AgentKey, stonetread_core::AgentInstanceId>,
     /// Additional limits for each delegated task with the specified agent key.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) subtree_limits: BTreeMap<AgentKey, Collaboration>,
@@ -30,6 +36,9 @@ pub(super) struct TaskOptions {
     /// Optional wall-clock limit for this task tree, measured from admission.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) task_timeout: Option<Duration>,
+    /// Host-authorized file handoff on a model-launched root.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) inherit_attachments: bool,
     /// Copy recent public text once, before the task instruction.
     pub(super) inherit_context: bool,
     /// Store the root's final answer as an assistant message on completion.
@@ -48,7 +57,22 @@ pub(super) struct TaskOptions {
 }
 
 impl TaskOptions {
-    pub(super) fn validate(&self, question: Option<&Message>) -> Result<()> {
+    pub(super) fn validate(&self, question: Option<&Message>, background: bool) -> Result<()> {
+        if self.inherit_attachments
+            && (!background || self.inherit_context || self.reply_to.is_some())
+        {
+            return Err(invalid(
+                "file handoff needs a host-authorized background start",
+            ));
+        }
+
+        if let Some(id) = &self.agent_instance {
+            id.validate()?;
+        }
+        for (key, id) in &self.delegate_instances {
+            key.validate()?;
+            id.validate()?;
+        }
         for (agent, files) in &self.delegate_attachments {
             agent.validate()?;
             let mut source = question.into_iter().flat_map(Message::attachments);
@@ -92,6 +116,40 @@ pub(super) async fn capture(
     team: &mut Team,
     question: Option<&Message>,
 ) -> Result<()> {
+    if team.options.inherit_attachments {
+        let missing = || invalid("missing or mismatched background source");
+        let origin = team.origin.as_ref().ok_or_else(missing)?;
+        let source = origin.source.as_ref().ok_or_else(missing)?;
+        let query = MessageQuery::new(&origin.request.scope)
+            .after_seq(source.seq.saturating_sub(1))
+            .through_seq(source.seq)
+            .roles([Role::User])
+            .visible_only();
+        let row = inner
+            .store
+            .messages(&query)
+            .await?
+            .pop()
+            .filter(|row| {
+                row.seq == source.seq
+                    && row.id == source.message_id
+                    && row.role == Role::User
+                    && row.is_public_task_text()
+                    && row.author.as_ref() == Some(&team.by)
+            })
+            .ok_or_else(missing)?;
+        let root = team
+            .jobs
+            .values()
+            .find(|job| job.view.parent_id.is_none())
+            .ok_or_else(missing)?;
+        if root.input != row.content {
+            return Err(missing());
+        }
+        row.validate_parts()?;
+        team.question_parts = row.message.parts;
+        return Ok(());
+    }
     let TaskOptions {
         inherit_context,
         reply_to,
@@ -311,9 +369,11 @@ impl TaskInput {
         options: &TaskOptions,
     ) -> Result<(&str, &str, Option<&Message>)> {
         match self {
-            Self::Instruction(request_id, text) => {
-                Ok((request_id, super::state::text(text)?, None))
-            }
+            Self::Instruction(request_id, text) => Ok((
+                request_id,
+                super::state::instruction(text, options.inherit_attachments)?,
+                None,
+            )),
             Self::Question(message) => {
                 if options.reply_to.is_some()
                     || message.author.as_ref().is_some_and(|a| a.id() != by.id())

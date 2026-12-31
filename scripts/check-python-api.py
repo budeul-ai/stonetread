@@ -70,6 +70,8 @@ if __name__ == "__main__":
     issues = sorted(set(check(baseline_api(baseline), api(Path.cwd()))))
     if release(baseline) == "0.4.4" and release(Path.cwd()) == "0.4.5":
         reviewed("python", issues)
+    elif release(baseline) == "0.4.5" and release(Path.cwd()) == "0.5.0":
+        reviewed("python", issues, "0.5.0")
     elif issues:
         sys.exit("\n".join(issues))
     else:

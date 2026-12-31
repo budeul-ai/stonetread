@@ -70,8 +70,7 @@ async fn main() -> st::Result<()> {
     let resumed = run.answer([answer], &who).await?;
     assert_eq!(resumed.wait().await?.text(), "saved");
     // Reattach to the approved run through the installed transport module.
-    let mut events =
-        agui::subscribe_run_text(&runtime, &thread, &resumed.run_id, &who, None).await?;
+    let mut events = agui::subscribe_run_text(&runtime, &resumed.run_ref(), &who, None).await?;
     let mut text = String::new();
     while let Some(event) = events.next().await {
         if let agui::RunTextEvent::Delta { delta, .. } = event? {

@@ -9,6 +9,9 @@ use stonetread_core::{AgentKey, Author, Error, Result, RunRef, TaskSource, Threa
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct TaskOrigin {
+    /// Stable recipient selected by the host, distinct from the local journal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_instance: Option<stonetread_core::AgentInstanceId>,
     /// The actual turn that invoked the background tool.
     pub run: RunRef,
     /// The original request across blocking continuations.
@@ -49,6 +52,7 @@ impl TaskOrigin {
             request,
             call: exec.key.clone(),
             source,
+            agent_instance: record.request.agent_instance,
             launcher: record.agent,
             lead: lead.clone(),
         })
@@ -70,8 +74,11 @@ impl TaskHandle {
             let run = visibility::read_run(&self.inner.reads(), &origin.run).await?;
             if run.requested_by.as_ref() != Some(by)
                 || run.request.task_roots.get(&origin.call) != Some(&record.root)
+                || run.request.agent_instance != origin.agent_instance
                 || run.agent != origin.launcher
-                || run.scope.conversation_id().is_none()
+                || run.request.subagent_parent.is_some()
+                || run.request.team.is_some()
+                || run.request.dispatch_id.is_some()
                 || run.scope != origin.request.scope
             {
                 return Err(invalid("unknown task"));
@@ -90,19 +97,24 @@ impl RunHandle {
     /// conversations. No work is scheduled, resumed or published.
     pub async fn launched_tasks(&self, thread: &ThreadId, by: &Author) -> Result<Vec<TaskHandle>> {
         thread.validate()?;
-        let source = self.scope.validate_conversation()?;
+        let source = self.scope.conversation_id();
         let mut launches = Vec::new();
         let progress = self
             .read_progress(by, |row| {
                 for (call, root) in &row.request.task_roots {
-                    launches.push((row.run_ref(), call.clone(), root.clone()));
+                    launches.push((
+                        row.run_ref(),
+                        call.clone(),
+                        root.clone(),
+                        row.request.agent_instance.clone(),
+                    ));
                 }
             })
             .await?;
         let engine = self.engine();
         let inner = &engine.inner;
         let mut handles = Vec::new();
-        for (run, call, root) in launches {
+        for (run, call, root, launcher) in launches {
             let Some(record) = storage(inner)?.team(&root).await? else {
                 continue;
             };
@@ -114,6 +126,7 @@ impl RunHandle {
                 o.request == progress.origin
                     && o.run == run
                     && o.call == call
+                    && o.agent_instance == launcher
                     && o.launcher == progress.agent
             });
             let view = &team.job(&root)?.view;
@@ -132,10 +145,10 @@ impl RunHandle {
                 id: root,
             });
         }
-        visibility::ensure_thread(&*inner.store, source).await?;
-        if source != thread {
-            visibility::ensure_thread(&*inner.store, thread).await?;
+        if let Some(source) = source.filter(|id| *id != thread) {
+            visibility::ensure_thread(&*inner.store, source).await?;
         }
+        visibility::ensure_thread(&*inner.store, thread).await?;
         Ok(handles)
     }
 }

@@ -199,7 +199,7 @@ pub(super) async fn begin_step(
                 // A queued run with `continues` never sits beside a running run of its agent
                 // and requester through the trait (C1, C3 pick the running run first); the
                 // check stays as a safety net.
-                .filter(|queued| crate::rules::mergeable(&queued.run))
+                .filter(|queued| crate::rules::mergeable(&record.run, &queued.run))
         } else {
             None
         };
@@ -430,7 +430,7 @@ pub(super) async fn start_tool_calls(
         };
         let mut started = Vec::new();
         for start in calls {
-            started.push(start_call(&mut tx, start, stopped).await?);
+            started.push(start_call(&mut tx, start, record.id, stopped).await?);
         }
         Ok(Fenced::Applied(started))
     }
@@ -441,7 +441,12 @@ pub(super) async fn start_tool_calls(
 /// S2, S3, S4, S6 for one call. With `AllowedBy::Grant`, the statement that marks the call
 /// running checks the grant is live, so a revoke committed just before stops it (storage.md
 /// "기억한 승인으로 실행할 때").
-async fn start_call(tx: &mut Tx, start: ToolCallStart, stopped: bool) -> Res<ToolCallStarted> {
+async fn start_call(
+    tx: &mut Tx,
+    start: ToolCallStart,
+    owner_id: u64,
+    stopped: bool,
+) -> Res<ToolCallStarted> {
     let found: Option<(String, u8, Option<u64>, bool)> = sqlx::query_as(
         "SELECT status, retries, result_seq, account IS NULL AND account_owner IS NULL AND tool_target IS NULL FROM st_tool_calls WHERE scope_id = ? AND tool_call_key = ?",
     )
@@ -519,6 +524,7 @@ async fn start_call(tx: &mut Tx, start: ToolCallStart, stopped: bool) -> Res<Too
         .bind(current.as_str());
     if by_grant {
         update = update
+            .bind(owner_id)
             .bind(start.grant_id.map(|grant| grant.0))
             // Grants use empty strings for missing selectors, calls use NULL.
             .bind(account.unwrap_or_default())

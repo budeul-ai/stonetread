@@ -155,6 +155,41 @@ impl Engine {
 
 pub(crate) type Parts = BTreeMap<usize, Vec<ContentPart>>;
 
+// A steering turn can start a new run in this private root. Restore only its
+// own original selection, never files from a different task on a reused child
+// journal. Re-authorize the immutable editions at each read as usual.
+pub(crate) async fn restore_root(
+    live: &mut Live,
+    messages: &[stonetread_core::StoredMessage],
+) -> std::result::Result<(), Exit> {
+    let row = &live.owned.record;
+    let Some(link) = &row.request.team else {
+        return Ok(());
+    };
+    if link.task != link.root
+        || row.run_id.as_str() == link.instance
+        || !row.request.file_inputs.is_empty()
+        || !messages
+            .iter()
+            .any(|m| m.role == stonetread_core::Role::User && m.attachments().next().is_some())
+    {
+        return Ok(());
+    }
+    let key = RunRef::new(&row.scope, &link.instance);
+    let first = read(|| live.store().run(&key))
+        .await?
+        .filter(|first| {
+            first.run_ref() == key
+                && first.request.team.as_ref() == Some(link)
+                && first.agent == row.agent
+                && first.requested_by == row.requested_by
+                && first.request.agent_instance == row.request.agent_instance
+        })
+        .ok_or_else(|| Exit::Failed(denied()))?;
+    live.owned.record.request.file_inputs = first.request.file_inputs;
+    Ok(())
+}
+
 // Follow only the active approval chain. A different task can use the same
 // agent and journal, but never inherits this call's files.
 pub(crate) async fn chain(live: &Live) -> std::result::Result<HashSet<RunId>, Exit> {

@@ -201,7 +201,7 @@ const LOCK_SCOPE: &str = "SELECT id, scope_key, parent_scope_id, last_message_se
      archived_at, deleted_at FROM st_execution_scopes WHERE scope_key = ? FOR UPDATE";
 
 /// The store's clock read in a transaction: the database's UTC time plus the offset (T1, T2).
-pub(super) async fn clock(conn: &mut Transaction<'static, MySql>, offset: i64) -> Res<UtcDateTime> {
+pub(super) async fn clock(conn: &mut Transaction<'_, MySql>, offset: i64) -> Res<UtcDateTime> {
     let now: time::OffsetDateTime =
         sqlx::query_scalar("SELECT UTC_TIMESTAMP(6) + INTERVAL ? MICROSECOND")
             .bind(offset)
@@ -1092,7 +1092,7 @@ impl Tx {
         let picked = if let Some(mut queued) = queued {
             // C1: the picked run continues the asking run; the carrying run waits for nothing
             // (storage.md "다른 run 뒤에 시작하는 run", O5).
-            crate::rules::carry_inputs(&mut queued.run, &asking.run);
+            crate::rules::carry_inputs(&mut queued.run, &asking.run)?;
             sqlx::query(
                 "UPDATE st_runs SET request = ?, \
                  continues_run_id = ?, starts_after_run_id = NULL WHERE id = ?",
@@ -1541,10 +1541,8 @@ fn budgeted(rows: Vec<serde_json::Value>) -> Vec<Vec<serde_json::Value>> {
 
 #[cfg(test)]
 mod tests {
-    /// The status indexes serve the statements that read by status. A stop's read of the
-    /// waiting calls goes by `ix_tool_calls_status`, which is why that index stays; the reads
-    /// of questions by status, blocking or reader (unread answers, open interrupts) go by
-    /// thread-first indexes, so nothing wanted the dropped `ix_questions_unread`.
+    /// A stop's read of waiting calls uses `ix_tool_calls_status`. The
+    /// nonblocking answer reader still relies on `ix_questions_unread`.
     #[cfg_attr(
         not(stonetread_test_mysql),
         ignore = "requires STONETREAD_TEST_MYSQL_URL"

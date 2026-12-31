@@ -1035,6 +1035,7 @@ impl Drop for AssemblyScope {
 /// What a resolver and a context source are told about the run that is starting.
 #[derive(Debug, Clone)]
 pub struct RunStart {
+    agent_instance: Option<crate::AgentInstanceId>,
     assembly: Weak<Mutex<AssemblySlot>>,
     invocation: Option<Arc<crate::ToolInvocation>>,
     restored_model: Option<Arc<str>>,
@@ -1048,6 +1049,20 @@ pub struct RunStart {
 }
 
 impl RunStart {
+    /// Stable assignee from this admission, if any. The host still verifies
+    /// current ownership, membership and access before sharing context.
+    #[must_use]
+    pub fn agent_instance(&self) -> Option<&crate::AgentInstanceId> {
+        self.agent_instance.as_ref()
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_agent_instance(mut self, id: Option<crate::AgentInstanceId>) -> Self {
+        self.agent_instance = id;
+        self
+    }
+
     #[doc(hidden)]
     #[must_use]
     pub fn begin_assembly(&self, policy: Option<Arc<AgentPolicyFn>>) -> (Self, AssemblyScope) {
@@ -1125,6 +1140,7 @@ impl RunStart {
             requested_by,
             attempt,
             assembly: Weak::new(),
+            agent_instance: None,
             invocation: None,
             restored_model: None,
             subagent_parent: None,

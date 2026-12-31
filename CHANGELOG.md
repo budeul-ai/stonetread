@@ -1,6 +1,14 @@
 # Changelog
 
-## 0.5.0 (unreleased)
+## 0.5.0
+
+Breaking release for Rust and Python. See the [0.5 upgrade guide](docs/development/upgrade-0.5.0.md).
+
+- Bind a stable, host-selected agent instance to runs, tasks and delegated roles. Keep execution journals and remembered consent isolated.
+- Load pending decisions for the authenticated respondent with `questions_for` and narrow the page by thread, run, task, agent instance or kind. Use the asking run’s reference to answer once.
+- Reconnect to run text by `RunRef`. Hosts can explicitly allow background starts from independent runs and correlate completed roots with their request.
+- Register a job in the same MySQL transaction as the application change with `emit_in`.
+- Apply migrations 0013 and 0014 for question lookup and instance-scoped grants before starting new workers.
 
 - Send ordered file references in a Run or Task, return files from a model or tool, and reauthorize selected editions at each use. See the [attachment guide](docs/components/attachments.mdx).
 - Rust callers constructing public message, output and task records directly must account for the new fields. Exhaustive model event matches must handle `ModelEvent::File`. `ModelToolContext` may hold host callbacks and no longer implements `UnwindSafe` or `RefUnwindSafe`. Existing text builders remain valid.

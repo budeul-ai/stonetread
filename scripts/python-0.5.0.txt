@@ -1,0 +1,19 @@
+stonetread RunTextCursor.__init__(run): Parameter was added as required
+stonetread RunTextCursor.__init__(run_id): Parameter was removed
+stonetread RunTextCursor.__init__(seq): Positional parameter was moved
+stonetread RunTextCursor.__init__(thread_id): Parameter was removed
+stonetread RunTextCursor.run_id: Public object was removed
+stonetread RunTextCursor.thread_id: Public object was removed
+stonetread Runtime.questions_for(thread): Parameter kind was changed: positional or keyword -> keyword-only
+stonetread subscribe_run_text(run): Parameter was added as required
+stonetread subscribe_run_text(run_id): Parameter was removed
+stonetread subscribe_run_text(thread): Parameter was removed
+stonetread.agui RunTextCursor.__init__(run): Parameter was added as required
+stonetread.agui RunTextCursor.__init__(run_id): Parameter was removed
+stonetread.agui RunTextCursor.__init__(seq): Positional parameter was moved
+stonetread.agui RunTextCursor.__init__(thread_id): Parameter was removed
+stonetread.agui RunTextCursor.run_id: Public object was removed
+stonetread.agui RunTextCursor.thread_id: Public object was removed
+stonetread.agui subscribe_run_text(run): Parameter was added as required
+stonetread.agui subscribe_run_text(run_id): Parameter was removed
+stonetread.agui subscribe_run_text(thread): Parameter was removed

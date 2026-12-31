@@ -343,7 +343,7 @@ pub(super) fn event(row: &MySqlRow) -> Res<StoredEvent> {
 }
 
 /// A grant's columns (`g`).
-pub(super) const GRANT_COLUMNS: &str = "g.id, g.agent_key, g.grant_key, g.account, g.account_owner, g.tool_target, g.requested_by, \
+pub(super) const GRANT_COLUMNS: &str = "g.id, g.agent_key, g.agent_instance, g.grant_key, g.account, g.account_owner, g.tool_target, g.requested_by, \
      g.any_requester, (SELECT gt.scope_key FROM st_execution_scopes gt WHERE gt.id = g.scope_id) AS scope_key, \
      g.granted_by, (SELECT gq.question_key FROM st_questions gq WHERE gq.id = g.question_id) AS question_key, \
      g.created_at, g.expires_at, g.revoked_at, g.revoked_by";
@@ -352,6 +352,9 @@ pub(super) fn grant(row: &MySqlRow) -> Res<Grant> {
     let account: String = row.try_get("account")?;
     Ok(Grant {
         id: GrantId(row.try_get("id")?),
+        agent_instance: Some(row.try_get::<String, _>("agent_instance")?)
+            .filter(|id| !id.is_empty())
+            .map(Into::into),
         agent: row.try_get::<String, _>("agent_key")?.into(),
         key: row.try_get("grant_key")?,
         account: Some(account).filter(|account| !account.is_empty()),

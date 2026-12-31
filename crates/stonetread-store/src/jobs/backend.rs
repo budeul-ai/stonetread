@@ -6,6 +6,12 @@ use std::{sync::Arc, time::Duration};
 /// A backend shared by multiple workers uses a common storage clock for eligibility,
 /// expiry, retries and retention. Never hold a storage lock while running a handler.
 pub trait JobBackend: Send + Sync + 'static {
+    #[cfg(feature = "mysql")]
+    #[doc(hidden)]
+    fn mysql_jobs(&self) -> Option<&crate::MysqlJobs> {
+        None
+    }
+
     /// Opt into storage-clock scheduling after [`Self::check`] succeeds. The worker group
     /// calls this once and shares the returned adapter with submitters and handlers.
     /// Without it the SDK rejects positive delays before admission.
@@ -61,6 +67,14 @@ pub trait JobBackend: Send + Sync + 'static {
 }
 
 impl JobBackend for JobStore {
+    #[cfg(feature = "mysql")]
+    fn mysql_jobs(&self) -> Option<&crate::MysqlJobs> {
+        match self {
+            Self::Mysql(jobs) => Some(jobs),
+            Self::Memory(_) => None,
+        }
+    }
+
     fn delayed(self: Arc<Self>) -> Option<Arc<dyn DelayedJobs>> {
         Some(self)
     }

@@ -428,6 +428,8 @@ pub(crate) fn snapshot_to_py(py: Python<'_>, snapshot: TaskSnapshot) -> PyResult
         .set("id", snapshot.id)?
         .set("root_id", snapshot.root_id)?
         .set("instance_id", snapshot.instance_id)?
+        .set("request_id", snapshot.request_id)?
+        .set("agent_instance", snapshot.agent_instance.map(String::from))?
         .set("parent_id", snapshot.parent_id)?
         .set("requested_by", snapshot.requested_by)?
         .set("agent", snapshot.agent)?

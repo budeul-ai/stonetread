@@ -353,6 +353,7 @@ async fn remember(
         &mut tx.conn,
         tx.now,
         super::grants::GrantPut {
+            agent_instance: question.body.agent_instance.as_ref(),
             agent: question.agent.as_str(),
             key: &grant.offer.key,
             account: account.as_deref().unwrap_or_default(),

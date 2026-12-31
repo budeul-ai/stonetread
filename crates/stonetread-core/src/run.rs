@@ -70,6 +70,10 @@ impl RunStatus {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct RunRequest {
+    /// Host-selected assignee. Distinct from a team-local execution journal.
+    pub agent_instance: Option<crate::AgentInstanceId>,
+    /// Host-selected assignees by candidate key. Does not enable delegation.
+    pub delegate_instances: std::collections::BTreeMap<AgentKey, crate::AgentInstanceId>,
     /// The thread.
     pub scope: ExecutionScope,
     /// The agent.
@@ -94,10 +98,32 @@ pub struct RunRequest {
 }
 
 impl RunRequest {
+    /// Associate this execution with a stable identity chosen by the host.
+    /// Neither history nor permissions are imported from another execution.
+    #[must_use]
+    pub fn agent_instance(mut self, id: impl Into<crate::AgentInstanceId>) -> Self {
+        self.agent_instance = Some(id.into());
+        self
+    }
+
+    /// Bind a candidate key to an assignee for this request's delegations.
+    /// This does not add or authorize a candidate. A later binding replaces it.
+    #[must_use]
+    pub fn delegate_instance(
+        mut self,
+        agent: impl Into<AgentKey>,
+        id: impl Into<crate::AgentInstanceId>,
+    ) -> Self {
+        self.delegate_instances.insert(agent.into(), id.into());
+        self
+    }
+
     /// A run of `agent` in a named conversation or an independent root scope.
     pub fn new(scope: impl Into<ExecutionScope>, agent: impl Into<AgentKey>) -> Self {
         let scope = scope.into();
         Self {
+            agent_instance: None,
+            delegate_instances: std::collections::BTreeMap::new(),
             run_id: scope.standalone_root().cloned(),
             scope,
             agent: agent.into(),
@@ -232,6 +258,14 @@ impl RunRequest {
             }
         }
         self.agent.validate()?;
+        if let Some(id) = &self.agent_instance {
+            id.validate()?;
+        }
+        for (key, id) in &self.delegate_instances {
+            key.validate()?;
+            id.validate()?;
+        }
+
         if let Some(run_id) = &self.run_id {
             run_id.validate()?;
         }
@@ -322,6 +356,12 @@ impl AguiRunOptions {
 /// start the run or carry it on.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct StoredRunRequest {
+    /// Host-selected assignee. Distinct from a team-local execution journal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_instance: Option<crate::AgentInstanceId>,
+    /// Host-selected assignees by candidate key. Does not enable delegation.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub delegate_instances: std::collections::BTreeMap<AgentKey, crate::AgentInstanceId>,
     /// Committed message sequences with file parts belonging to this run.
     /// The store binds them at admission and carries them through continuations.
     #[doc(hidden)]
@@ -941,6 +981,8 @@ mod tests {
     #[test]
     fn a_stored_run_request_round_trips_through_json_in_its_stored_shape() {
         let request = StoredRunRequest {
+            agent_instance: None,
+            delegate_instances: std::collections::BTreeMap::new(),
             file_inputs: Vec::new(),
             source: None,
             task_roots: std::collections::BTreeMap::new(),

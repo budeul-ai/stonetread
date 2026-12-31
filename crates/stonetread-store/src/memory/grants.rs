@@ -21,6 +21,7 @@ pub(super) fn find_grant(world: &World, now: UtcDateTime, lookup: &GrantLookup) 
         .map(|row| &row.grant)
         .filter(|grant| {
             grant.agent == lookup.agent
+                && grant.agent_instance == lookup.agent_instance
                 && grant.key == lookup.key
                 && grant.account.as_deref().unwrap_or_default() == account
                 && grant.account_owner == lookup.account_owner
@@ -72,6 +73,10 @@ pub(super) fn grants(world: &World, now: UtcDateTime, query: &GrantQuery) -> Vec
                     .agent
                     .as_ref()
                     .is_none_or(|agent| grant.agent == *agent)
+                && query
+                    .agent_instance
+                    .as_ref()
+                    .is_none_or(|id| grant.agent_instance.as_ref() == Some(id))
                 && query.thread.as_ref().is_none_or(|thread| {
                     grant
                         .thread
@@ -107,6 +112,7 @@ pub(super) fn put_grant(world: &mut World, now: UtcDateTime, grant: &NewGrant) -
     }
     let put = GrantPut {
         agent: grant.agent.clone(),
+        agent_instance: grant.agent_instance.clone(),
         key: grant.key.clone(),
         account: grant.account.clone().unwrap_or_default(),
         account_owner: grant.account_owner.as_ref().map(id_only),

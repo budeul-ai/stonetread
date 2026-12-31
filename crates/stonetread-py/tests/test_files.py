@@ -228,9 +228,16 @@ async def test_only_selected_child_receives_pinned_input() -> None:
         store=MemoryStore(), file_store=Files(), agents=[lead, *children], model_providers=[model],
     ) as rt:
         msg = Message.user("Review", author=OWNER, attachments=[PDF, PNG])
-        task = await rt.start_task("room", "lead", msg, by=OWNER, delegate_attachments={"reader": [PDF]})
+        task = await rt.start_task(
+            "room", "lead", msg, by=OWNER, delegate_attachments={"reader": [PDF]},
+            agent_instance="desk-1", delegate_instances={"reader": "reader-1"},
+        )
         snapshot = await task.wait()
         assert snapshot.status == "completed", snapshot.error
+        assert snapshot.agent_instance == "desk-1" and snapshot.request_id == msg.id
+        assert {t.agent: t.agent_instance for t in await rt.tasks("room")} == {
+            "lead": "desk-1", "reader": "reader-1", "editor": None,
+        }
         assert [f for m in model.requests_for("reader")[0].messages for f in m.attachments] == [PDF]
         assert not any(m.attachments for m in model.requests_for("editor")[0].messages)
     model.assert_done()
@@ -369,3 +376,34 @@ async def test_provider_bytes_and_references_go_through_the_host() -> None:
     [source] = imports
     assert (source.name, source.id, source.provider) == ("chart.csv", "remote-file", "local")
     assert source.container_id is None and source.id not in repr(source)
+
+
+@pytest.mark.asyncio
+async def test_automatic_task_inherits_verified_files_only_when_selected() -> None:
+    from stonetread.task import BackgroundStart
+
+    model = ScriptedProvider().script("desk", [
+        Call("start_task", {"instruction": "Inspect"}), Text("Accepted"),
+        Call("start_task", {"instruction": "Inspect"}), Text("Accepted"),
+    ]).script("reader", [Text("Reviewed"), Text("Reviewed")])
+    agents = [
+        Agent("desk", model="scripted:desk", background_agent="reader"),
+        Agent("reader", model="scripted:reader", collaboration=Collaboration()),
+    ]
+    async with asyncio.timeout(30), Runtime(
+        store=MemoryStore(), file_store=Files(), agents=agents, model_providers=[model],
+        background_task_policy=lambda req: BackgroundStart(
+            "library", "reader", instruction="Inspect",
+            inherit_attachments=req.origin.request.run_id == "selected",
+        ) if req.action == "start" else None,
+    ) as rt:
+        for key, files in [("disabled", []), ("selected", [PDF])]:
+            run = await rt.run(
+                key, "desk", run_id=key, requested_by=OWNER,
+                messages=[Message.user("Inspect", id="item", author=OWNER, attachments=[PDF])],
+            )
+            assert (await run.wait()).text == "Accepted"
+            [root] = await run.launched_tasks("library", by=OWNER)
+            assert (await root.wait()).result == "Reviewed"
+            assert [f for m in model.requests_for("reader")[-1].messages for f in m.attachments] == files
+    model.assert_done()

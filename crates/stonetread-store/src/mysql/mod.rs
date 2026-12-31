@@ -1348,6 +1348,17 @@ impl Store for MysqlStore {
         })
     }
 
+    fn question_candidates<'a>(
+        &'a self,
+        query: &'a stonetread_core::store::QuestionSearch,
+    ) -> StoreFuture<'a, stonetread_core::store::QuestionBatch> {
+        Box::pin(async move {
+            crate::checks::question_search(query)?;
+            self.retry(|| Box::pin(reads::question_candidates(self, query)))
+                .await
+        })
+    }
+
     fn delegated_questions<'a>(
         &'a self,
         thread: &'a stonetread_core::ThreadId,

@@ -135,7 +135,7 @@ pub(super) fn begin_step(
             // B2. A queued run with `continues` never sits beside a running run of its agent
             // and requester through the trait (C1, C3 pick the running run first); the check
             // stays as a safety net.
-            .filter(|queued| crate::rules::mergeable(queued))
+            .filter(|queued| crate::rules::mergeable(&record, queued))
             .map(|queued| queued.run_id.clone());
         let mut input_through_seq = record.input_through_seq;
         if !answers_read.is_empty() || merge.is_some() {
@@ -314,7 +314,7 @@ pub(super) fn start_tool_calls(
                     })
             })
         });
-    fenced(world, now, run, fence, |tx, _| {
+    fenced(world, now, run, fence, |tx, current| {
         let deadline =
             crate::invocation::deadline(&run.scope, tx.rows.receipts.get(crate::invocation::KEY))?;
         let stopped = stopped
@@ -329,7 +329,7 @@ pub(super) fn start_tool_calls(
                     .is_none_or(|r| r.cancel_requested_at.is_some());
         let mut started = Vec::new();
         for start in calls {
-            let grant_live = start.grant_id.is_some() && tx.grant_is_live(&start);
+            let grant_live = start.grant_id.is_some() && tx.grant_is_live(&start, &current.request);
             let Some(call) = tx.rows.call_mut(&start.tool_call_id) else {
                 return Err(Error::new(
                     stonetread_core::ErrorCode::ToolCallNotFound,

@@ -1,4 +1,4 @@
-//! A text reader follows one physical conversation run. Stream reattachment never
+//! A text reader follows one foreground run within its exact scope. Stream reattachment never
 //! resubmits the request or takes ownership of a different input.
 mod support;
 
@@ -71,9 +71,8 @@ async fn replay(
     let prior = a.last_event_seq(&t).await?;
     let run = a.run(request(&t, &by)).await?;
     hold.entered().await;
-    let id = &run.run_id;
     let mut early =
-        agui::subscribe_run_text(&b, &t, id, &by.clone().name("new name"), None).await?;
+        agui::subscribe_run_text(&b, &run.run_ref(), &by.clone().name("new name"), None).await?;
     let start = early.next().await.expect("start")?;
     let part = early.next().await.expect("first part")?;
     assert!(matches!(&part,Delta{delta,..} if delta=="Bl"));
@@ -83,7 +82,7 @@ async fn replay(
             .is_err()
     );
     drop(early);
-    let later = agui::subscribe_run_text(&b, &t, id, &by, part.cursor()).await?;
+    let later = agui::subscribe_run_text(&b, &run.run_ref(), &by, part.cursor()).await?;
     a.append(&t, [Message::user("unrelated news").author("writer")])
         .await?;
     hold.release();
@@ -93,7 +92,7 @@ async fn replay(
     );
     assert_eq!(run.wait().await?.text(), "Blue");
     a.run(request(&t, &by)).await?.wait().await?;
-    let all = collect(agui::subscribe_run_text(&b, &t, id, &by, None).await?).await?;
+    let all = collect(agui::subscribe_run_text(&b, &run.run_ref(), &by, None).await?).await?;
     assert_eq!(all[..2], [start, part]);
     assert_eq!(all[2..], rest[1..]);
     for (i, item) in all.iter().enumerate() {
@@ -103,7 +102,8 @@ async fn replay(
         assert!(cursor.seq > prior);
         let cursor = serde_json::from_str::<RunTextCursor>(&serde_json::to_string(cursor)?)?;
         let resumed =
-            collect(agui::subscribe_run_text(&b, &t, id, &by, Some(&cursor)).await?).await?;
+            collect(agui::subscribe_run_text(&b, &run.run_ref(), &by, Some(&cursor)).await?)
+                .await?;
         let tail = if let Start { message_id, .. } | Delta { message_id, .. } = item {
             assert_eq!(
                 resumed[0],
@@ -141,11 +141,11 @@ async fn check_invalid_cursors(
     original: RunId,
     prior: u64,
 ) {
-    let t = &good.thread_id;
+    let t = &good.scope;
     let id = &good.run_id;
     let bad = [
         RunTextCursor {
-            thread_id: ThreadId::generate(),
+            scope: ThreadId::generate().into(),
             ..good.clone()
         },
         RunTextCursor {
@@ -171,17 +171,17 @@ async fn check_invalid_cursors(
     ];
     for cursor in &bad {
         assert_eq!(
-            agui::subscribe_run_text(b, t, id, by, Some(cursor))
+            agui::subscribe_run_text(b, &RunRef::new(t, id), by, Some(cursor))
                 .await
                 .expect_err("invalid cursor")
                 .code(),
             ErrorCode::InvalidArgument
         );
     }
-    let missing = agui::subscribe_run_text(b, t, &RunId::generate(), by, None)
+    let missing = agui::subscribe_run_text(b, &RunRef::new(t, RunId::generate()), by, None)
         .await
         .expect_err("unknown run");
-    let wrong = agui::subscribe_run_text(b, t, id, &Author::user("other"), None)
+    let wrong = agui::subscribe_run_text(b, &RunRef::new(t, id), &Author::user("other"), None)
         .await
         .expect_err("other requester");
     assert_eq!(missing.code(), ErrorCode::InvalidArgument);
@@ -219,9 +219,9 @@ async fn questions_end_the_run() -> anyhow::Result<()> {
     let Outcome::Interrupted(asks) = first.wait().await?.outcome else {
         panic!("expected approval")
     };
-    let at_end = agui::subscribe_run_text(&rt, &t, &first.run_id, &who, None).await?;
+    let at_end = agui::subscribe_run_text(&rt, &first.run_ref(), &who, None).await?;
     let next = rt.answer(&t, [Answer::approve(&asks[0].id)], &who).await?;
-    let text = collect(agui::subscribe_run_text(&rt, &t, &next.run_id, &who, None).await?).await?;
+    let text = collect(agui::subscribe_run_text(&rt, &next.run_ref(), &who, None).await?).await?;
     assert!(
         matches!(text.as_slice(),[Start{..},Delta{delta,..},End{incomplete:false,..},Finished{status:RunStatus::Succeeded}] if delta=="Reserved")
     );
@@ -230,7 +230,7 @@ async fn questions_end_the_run() -> anyhow::Result<()> {
     }];
     assert_eq!(collect(at_end).await?, stop);
     assert_eq!(
-        collect(agui::subscribe_run_text(&rt, &t, &first.run_id, &who, None).await?).await?,
+        collect(agui::subscribe_run_text(&rt, &first.run_ref(), &who, None).await?).await?,
         stop
     );
     assert_eq!(model.requests().len(), 2);
@@ -253,7 +253,7 @@ async fn cancelled_and_failed() -> anyhow::Result<()> {
     let by = Author::user("visitor");
     let run = rt.run(request(&t, &by)).await?;
     timeout(Duration::from_secs(10), pause.entered()).await?;
-    let stream = agui::subscribe_run_text(&rt, &t, &run.run_id, &by, None).await?;
+    let stream = agui::subscribe_run_text(&rt, &run.run_ref(), &by, None).await?;
     run.cancel().await?;
     pause.release();
     let rows = collect(stream).await?;
@@ -263,7 +263,7 @@ async fn cancelled_and_failed() -> anyhow::Result<()> {
     );
     let error = rt.run(request(&t, &by)).await?;
     assert_eq!(
-        collect(agui::subscribe_run_text(&rt, &t, &error.run_id, &by, None).await?).await?,
+        collect(agui::subscribe_run_text(&rt, &error.run_ref(), &by, None).await?).await?,
         [Finished {
             status: RunStatus::Failed
         }]
@@ -281,11 +281,10 @@ async fn deleted_and_shutdown() -> anyhow::Result<()> {
         let by = Author::user("visitor");
         let run = rt.run(request(&t, &by)).await?;
         run.wait().await?;
-        let mut stream = agui::subscribe_run_text(&rt, &t, &run.run_id, &by, None).await?;
+        let mut stream = agui::subscribe_run_text(&rt, &run.run_ref(), &by, None).await?;
         let boundary = stream.next().await.expect("text start")?;
-        let resumed =
-            agui::subscribe_run_text(&rt, &t, &run.run_id, &by, boundary.cursor()).await?;
-        let unopened = agui::subscribe_run_text(&rt, &t, &run.run_id, &by, None).await?;
+        let resumed = agui::subscribe_run_text(&rt, &run.run_ref(), &by, boundary.cursor()).await?;
+        let unopened = agui::subscribe_run_text(&rt, &run.run_ref(), &by, None).await?;
         let code = if shutdown {
             rt.shutdown().await;
             ErrorCode::ShutDown
@@ -294,7 +293,7 @@ async fn deleted_and_shutdown() -> anyhow::Result<()> {
             ErrorCode::ThreadDeleted
         };
         assert_eq!(
-            agui::subscribe_run_text(&rt, &t, &run.run_id, &by, None)
+            agui::subscribe_run_text(&rt, &run.run_ref(), &by, None)
                 .await
                 .expect_err("deleted or closed")
                 .code(),
@@ -338,7 +337,7 @@ async fn merged() -> anyhow::Result<()> {
     let first = rt.run(request(&t, &by)).await?;
     timeout(Duration::from_secs(10), hold.entered()).await?;
     let second = rt.run(request(&t, &by)).await?;
-    let stream = agui::subscribe_run_text(&rt, &t, &second.run_id, &by, None).await?;
+    let stream = agui::subscribe_run_text(&rt, &second.run_ref(), &by, None).await?;
     hold.release();
     assert_eq!(
         collect(stream).await?,
@@ -361,8 +360,8 @@ async fn stale_cursor() -> anyhow::Result<()> {
     let by = Author::user("visitor");
     let first = rt.run(request(&t, &by)).await?;
     first.wait().await?;
-    let mut slow = agui::subscribe_run_text(&rt, &t, &first.run_id, &by, None).await?;
-    let rows = collect(agui::subscribe_run_text(&rt, &t, &first.run_id, &by, None).await?).await?;
+    let mut slow = agui::subscribe_run_text(&rt, &first.run_ref(), &by, None).await?;
+    let rows = collect(agui::subscribe_run_text(&rt, &first.run_ref(), &by, None).await?).await?;
     let cursor = rows[0].cursor();
     clock.advance(Duration::from_secs(1));
     let pruned = store
@@ -380,7 +379,7 @@ async fn stale_cursor() -> anyhow::Result<()> {
     assert!(slow.next().await.is_none());
     for after in [None, cursor] {
         assert_eq!(
-            agui::subscribe_run_text(&rt, &t, &first.run_id, &by, after)
+            agui::subscribe_run_text(&rt, &first.run_ref(), &by, after)
                 .await
                 .expect_err("expired cursor")
                 .code(),
@@ -388,7 +387,7 @@ async fn stale_cursor() -> anyhow::Result<()> {
         );
     }
     let next = rt.run(request(&t, &by)).await?;
-    let rows = collect(agui::subscribe_run_text(&rt, &t, &next.run_id, &by, None).await?).await?;
+    let rows = collect(agui::subscribe_run_text(&rt, &next.run_ref(), &by, None).await?).await?;
     assert!(matches!(&rows[1],Delta{delta,..} if delta=="Next"));
     rt.shutdown().await;
     Ok(())
@@ -414,7 +413,7 @@ async fn no_requester() -> anyhow::Result<()> {
         .await?;
     solo.wait().await?;
     for run in [nobody, solo] {
-        let err = agui::subscribe_run_text(&rt, &t, &run.run_id, &by, None)
+        let err = agui::subscribe_run_text(&rt, &RunRef::new(&t, &run.run_id), &by, None)
             .await
             .expect_err("unowned run");
         assert_eq!(err.code(), ErrorCode::InvalidArgument);
@@ -449,10 +448,10 @@ async fn takeover() -> anyhow::Result<()> {
     let h = a.run(request(&t, &by)).await?;
     timeout(Duration::from_secs(10), hold.entered()).await?;
     a.test_control().tick_flush().await;
-    let mut old = agui::subscribe_run_text(&b, &t, &h.run_id, &by, None).await?;
+    let mut old = agui::subscribe_run_text(&b, &h.run_ref(), &by, None).await?;
     let start = old.next().await.expect("first start")?;
     let part = old.next().await.expect("first piece")?;
-    let again = agui::subscribe_run_text(&b, &t, &h.run_id, &by, part.cursor()).await?;
+    let again = agui::subscribe_run_text(&b, &h.run_ref(), &by, part.cursor()).await?;
     a.test_control().kill().await;
     hold.release();
     clock.advance(Duration::from_secs(17));
@@ -493,9 +492,9 @@ async fn remote_deletion() -> anyhow::Result<()> {
     let by = Author::user("owner");
     let run = a.run(request(&t, &by)).await?;
     run.wait().await?;
-    let mut paused = agui::subscribe_run_text(&b, &t, &run.run_id, &by, None).await?;
+    let mut paused = agui::subscribe_run_text(&b, &run.run_ref(), &by, None).await?;
     let marker = paused.next().await.expect("first event")?;
-    let mut replay = agui::subscribe_run_text(&b, &t, &run.run_id, &by, marker.cursor()).await?;
+    let mut replay = agui::subscribe_run_text(&b, &run.run_ref(), &by, marker.cursor()).await?;
     a.delete_thread(&t).await?;
     // Resume checks the store even before a remote delete reaches the local tailer.
     assert_eq!(
@@ -532,7 +531,7 @@ async fn queued_cancellation() -> anyhow::Result<()> {
     let first = rt.run(request(&t, &Author::user("visitor"))).await?;
     timeout(Duration::from_secs(10), pause.entered()).await?;
     let second = rt.run(request(&t, &by)).await?;
-    let stream = agui::subscribe_run_text(&rt, &t, &second.run_id, &by, None).await?;
+    let stream = agui::subscribe_run_text(&rt, &second.run_ref(), &by, None).await?;
     second.cancel().await?;
     assert_eq!(
         collect(stream).await?,
@@ -595,9 +594,9 @@ async fn no_prior_run_reads() -> anyhow::Result<()> {
     )
     .await?;
     let full =
-        collect(agui::subscribe_run_text(&other, &t, &target.run_id, &by, None).await?).await?;
+        collect(agui::subscribe_run_text(&other, &target.run_ref(), &by, None).await?).await?;
     let tail =
-        collect(agui::subscribe_run_text(&other, &t, &target.run_id, &by, full[1].cursor()).await?)
+        collect(agui::subscribe_run_text(&other, &target.run_ref(), &by, full[1].cursor()).await?)
             .await?;
     assert!(
         matches!(full.as_slice(),[Start{..},Delta{delta,..},End{..},Finished{status:RunStatus::Succeeded}] if delta=="answer")
@@ -605,5 +604,44 @@ async fn no_prior_run_reads() -> anyhow::Result<()> {
     assert_eq!(tail[1..], full[2..]);
     rt.shutdown().await;
     other.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn standalone_cursor_is_bound_to_the_exact_scope() -> anyhow::Result<()> {
+    let model = ScriptedProvider::new()
+        .then_text("staff")
+        .then_text("private");
+    let rt = host(MemoryStore::new(), &model).await?;
+    let by = Author::user("visitor");
+    let room = rt.run(request(&"same".into(), &by).run_id("same")).await?;
+    room.wait().await?;
+    let solo = rt
+        .run(
+            RunRequest::threadless("desk")
+                .run_id("same")
+                .requested_by(&by)
+                .message(Message::user("lookup").author(&by)),
+        )
+        .await?;
+    solo.wait().await?;
+    let events = collect(agui::subscribe_run_text(&rt, &solo.run_ref(), &by, None).await?).await?;
+    assert!(matches!(&events[1], Delta { delta, .. } if delta=="private"));
+    let saved = events[1].cursor();
+    let rest = collect(agui::subscribe_run_text(&rt, &solo.run_ref(), &by, saved).await?).await?;
+    assert!(matches!(rest[0], Start { cursor: None, .. }));
+    assert_eq!(rest[1..], events[2..]);
+    assert!(
+        agui::subscribe_run_text(&rt, &room.run_ref(), &by, saved)
+            .await
+            .is_err()
+    );
+    assert!(
+        agui::subscribe_run_text(&rt, &solo.run_ref(), &Author::user("other"), saved)
+            .await
+            .is_err()
+    );
+    rt.shutdown().await;
+    model.assert_done();
     Ok(())
 }

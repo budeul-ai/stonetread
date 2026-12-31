@@ -7,8 +7,8 @@
 pub use crate::callbacks::BoxFuture;
 pub use crate::definition::{AgentSource, AgentStore, MemoryAgents};
 pub use crate::{
-    Agent, AgentCatalog, AgentKey, AgentResources, AgentSpec, Answer, Approval, Author,
-    Collaboration, Data, ErrorCode, ExecutionLimits, Input, MemoryStore, Message, Outcome,
+    Agent, AgentCatalog, AgentInstanceId, AgentKey, AgentResources, AgentSpec, Answer, Approval,
+    Author, Collaboration, Data, ErrorCode, ExecutionLimits, Input, MemoryStore, Message, Outcome,
     PermissionDecision, QuestionKind, ResolveError, RunHandle, RunId, RunRef, RunRequest,
     RunResult, RunStart, RunStatus, Runtime, Skill, Store, Subagent, TaskHandle, TaskRequest,
     TaskStatus, ThreadId, Tool, ToolCallStatus, ToolContext, ToolEffect, ToolError, ToolResult,

@@ -90,8 +90,20 @@ async fn visibility_timeout_and_exact_run(app: App) {
     let task = rt.start_task(app.mail("policies")).await.unwrap();
     let q = app.question(&task).await;
     let slow = Author::user("slow");
-    assert_eq!(rt.questions_for(&app.thread, &slow).await.unwrap(), []);
-    let run = RunRef::standalone_child(task.snapshot().await.unwrap().instance_id, &q.run_id);
+    assert_eq!(
+        rt.questions_for(&slow)
+            .thread(&app.thread)
+            .await
+            .unwrap()
+            .items,
+        []
+    );
+    let run = q.run_ref();
+    assert_eq!(
+        run,
+        RunRef::standalone_child(task.snapshot().await.unwrap().instance_id, &q.run_id)
+    );
+    assert!(rt.questions_for(&app.user).await.is_err());
     let error = rt
         .run_handle(&run)
         .answer([Answer::approve(&q.id)], &slow)
@@ -141,3 +153,104 @@ both!(
     separate_private_and_public_questions,
     visibility_timeout_and_exact_run
 );
+
+async fn inbox_scopes_and_keyset_pages(app: App) {
+    use stonetread::{AgentInstanceId, QuestionKind};
+    let owner = &app.user;
+    let other = Author::user("not-sam");
+    let alice = AgentInstanceId::from("alice");
+    let bob = AgentInstanceId::from("bob");
+    app.script(
+        "desk",
+        [
+            Reply::call("publish", json!({})),
+            Reply::call("publish", json!({})),
+            Reply::text("Done"),
+        ],
+    );
+    app.script("mail", [send("private")]);
+    let rt = app
+        .builder(&app.store)
+        .agent(
+            agent("desk")
+                .tool(support::approval_tool("publish"))
+                .build()
+                .unwrap(),
+        )
+        .build()
+        .await
+        .unwrap();
+    let ask = |request: RunRequest| {
+        request
+            .requested_by(owner)
+            .run_id("same-id")
+            .message(Message::user("publish?").author(owner))
+    };
+    let direct = rt
+        .run(ask(RunRequest::new(&app.thread, "desk")).agent_instance(&alice))
+        .await
+        .unwrap();
+    let a = direct.wait().await.unwrap().pending_questions.remove(0);
+    let single = rt
+        .run(ask(RunRequest::threadless("desk")).agent_instance(&bob))
+        .await
+        .unwrap();
+    let b = single.wait().await.unwrap().pending_questions.remove(0);
+    let task = rt
+        .start_task(app.mail("t").agent_instance(&alice))
+        .await
+        .unwrap();
+    let c = app.question(&task).await;
+    assert_eq!(a.run_ref(), direct.run_ref());
+    assert_eq!(b.run_ref(), single.run_ref());
+    assert_ne!(a.run_ref(), b.run_ref());
+    let page = || rt.questions_for(owner);
+    assert_eq!(rt.questions_for(&other).await.unwrap().items, []);
+    let all = page().await.unwrap();
+    assert_eq!(all.items, [a.clone(), b.clone(), c.clone()]);
+    assert!(all.next.is_none());
+    assert!(all.cursor_after(3).is_none());
+    let first = page().limit(1).await.unwrap();
+    assert_eq!(first.items, std::slice::from_ref(&a));
+    let bookmark = first.next.unwrap();
+    assert_eq!(Some(bookmark.as_str()), all.cursor_after(0));
+    assert!(rt.questions_for(&other).after(&bookmark).await.is_err());
+    assert!(page().thread(&app.thread).after(&bookmark).await.is_err());
+    assert!(page().after("invalid").await.is_err());
+    assert!(page().limit(0).await.is_err());
+    assert!(page().limit(101).await.is_err());
+    let developer = page().agent_instance(&alice).await.unwrap();
+    assert_eq!(developer.items, [a.clone(), c.clone()]);
+    let approvals = page()
+        .agent_instance(&bob)
+        .kind(QuestionKind::Approval)
+        .await
+        .unwrap();
+    assert_eq!(approvals.items, std::slice::from_ref(&b));
+    let inputs = page().kind(QuestionKind::Input).await.unwrap();
+    assert_eq!(inputs.items, []);
+    let by_task = page().task(task.id()).await.unwrap();
+    let by_run = page().run(&c.run_ref()).await.unwrap();
+    assert_eq!(by_task.items, std::slice::from_ref(&c));
+    assert_eq!(by_run.items, by_task.items);
+    let unrelated = page().thread(&app.thread).run(&b.run_ref()).await.unwrap();
+    assert_eq!(unrelated.items, []);
+    let handle = rt.run_handle(&a.run_ref());
+    for _ in 0..2 {
+        handle
+            .answer_once("approval", [Answer::approve(&a.id)], owner)
+            .await
+            .unwrap();
+    }
+    let resumed = handle.progress(owner).await.unwrap().current;
+    assert_eq!(resumed.wait().await.unwrap().text(), "Done");
+    let rest = rt.questions_for(owner).after(&bookmark).await.unwrap();
+    assert_eq!(rest.items, [b, c]);
+    assert!(rest.next.is_none());
+    single.cancel().await.unwrap();
+    task.cancel().await.unwrap();
+    assert_eq!(rt.questions_for(owner).await.unwrap().items, []);
+    app.finish(rt).await;
+}
+
+both!(inbox_scopes_and_keyset_pages);

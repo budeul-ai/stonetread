@@ -120,6 +120,10 @@ impl Questions {
         self.visibility.allows_target(target).await
     }
 
+    pub(crate) fn custom_question_policy(&self) -> bool {
+        self.may_answer.is_some() || self.visibility.check.is_some()
+    }
+
     pub(crate) fn has_approval_policy(&self) -> bool {
         self.may_answer.is_some() && self.visibility.check.is_some()
     }
@@ -658,6 +662,7 @@ pub(crate) fn gate_question(
         gates_call: true,
         tool_call_id: Some(call.id.clone()),
         body: stonetread_core::QuestionBody {
+            agent_instance: None,
             origin: stonetread_core::CallOrigin::default(),
             message: ask.message.clone(),
             choices: Vec::new(),
@@ -830,6 +835,7 @@ pub(crate) fn card(question: &QuestionId, author: &Author) -> Message {
 pub(crate) fn as_pending(
     question: &stonetread_core::NewQuestion,
     agent: &stonetread_core::AgentKey,
+    scope: &ExecutionScope,
     run: &stonetread_core::RunId,
 ) -> stonetread_core::PendingQuestion {
     let body = &question.body;
@@ -839,6 +845,8 @@ pub(crate) fn as_pending(
         agent.clone(),
         run.clone(),
     );
+    pending.scope.clone_from(scope);
+    pending.agent_instance.clone_from(&body.agent_instance);
     pending.origin.clone_from(&body.origin);
     pending.blocking = question.blocking;
     pending.gates_call = question.gates_call;

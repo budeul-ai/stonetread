@@ -159,9 +159,16 @@ pub(crate) fn judge(
 /// The immutable inputs of a standalone admission. The first call's message IDs are kept in
 /// storage. Retrying with freshly generated delivery IDs leaves the same messages in place.
 pub(crate) fn standalone_admission(request: &NewRun) -> Result<Option<[u8; 32]>> {
+    if request.scope.standalone_root() != Some(&request.run_id) {
+        return Ok(None);
+    }
+    request_proof(request).map(Some)
+}
+
+pub(crate) fn request_proof(request: &NewRun) -> Result<[u8; 32]> {
     fn as_json(value: impl serde::Serialize) -> Result<serde_json::Value> {
         serde_json::to_value(value).map_err(|error| {
-            Error::invalid_argument(format!("a standalone run's request is not JSON: {error}"))
+            Error::invalid_argument(format!("a run's request is not JSON: {error}"))
         })
     }
 
@@ -171,14 +178,16 @@ pub(crate) fn standalone_admission(request: &NewRun) -> Result<Option<[u8; 32]>>
         hash.update(b"\n");
     }
 
-    if request.scope.standalone_root() != Some(&request.run_id) {
-        return Ok(None);
-    }
     let mut hash = Sha256::new();
-    hash.update(b"stonetread standalone request v1\n");
-    // No browser participates in a standalone job. [] and omission both offer zero tools.
     let mut settings = request.request.clone();
-    settings.client_tools = None;
+    if request.scope.conversation_id().is_some() {
+        hash.update(b"stonetread assigned run v1\n");
+        hash_json(&mut hash, as_json(&request.starts_after)?);
+    } else {
+        hash.update(b"stonetread standalone request v1\n");
+        // No browser participates in a standalone job.
+        settings.client_tools = None;
+    }
     hash_json(
         &mut hash,
         as_json((
@@ -193,10 +202,12 @@ pub(crate) fn standalone_admission(request: &NewRun) -> Result<Option<[u8; 32]>>
                 "a serialized message must be a JSON object",
             ));
         };
-        message.remove("id");
+        if request.scope.conversation_id().is_none() || message.get("parts").is_none() {
+            message.remove("id");
+        }
         hash_json(&mut hash, serde_json::Value::Object(message));
     }
-    Ok(Some(hash.finalize().into()))
+    Ok(hash.finalize().into())
 }
 
 pub(crate) fn check_standalone_replay(
@@ -269,9 +280,44 @@ pub(crate) fn bind_files(request: &mut StoredRunRequest, rows: &[stonetread_core
     }));
 }
 
+/// The role's private messages and compactions in one conversation share
+/// (scope, agent). Never let another instance adopt that history. The first
+/// run survives retention for the lifetime of the conversation.
+pub(crate) fn check_assignee(request: &StoredRunRequest, prior: &str) -> Result<()> {
+    if request
+        .agent_instance
+        .as_ref()
+        .map_or("", stonetread_core::AgentInstanceId::as_str)
+        == prior
+    {
+        Ok(())
+    } else {
+        Err(Error::invalid_argument(
+            "agent already bound to a different instance in this conversation",
+        ))
+    }
+}
+
+fn check_merge(kept: &StoredRunRequest, next: &StoredRunRequest) -> Result<()> {
+    if kept.agent_instance != next.agent_instance
+        || kept.delegate_instances != next.delegate_instances
+        || ((kept.agent_instance.is_some() || !kept.delegate_instances.is_empty())
+            && kept.skills != next.skills)
+    {
+        return Err(Error::invalid_argument(
+            "queued request has a different instance binding or skill",
+        ));
+    }
+    Ok(())
+}
+
 /// R3: two admissions share a model turn. Neither message is its sole
 /// source. Each admission keeps its own immutable replay proof.
-pub(crate) fn absorb_request(kept: &mut StoredRunRequest, request: &StoredRunRequest) {
+pub(crate) fn absorb_request(
+    kept: &mut StoredRunRequest,
+    request: &StoredRunRequest,
+) -> Result<()> {
+    check_merge(kept, request)?;
     kept.source = None;
     kept.file_inputs.extend_from_slice(&request.file_inputs);
     for skill in &request.skills {
@@ -283,11 +329,13 @@ pub(crate) fn absorb_request(kept: &mut StoredRunRequest, request: &StoredRunReq
     if let Some(tools) = &request.client_tools {
         kept.client_tools = Some(tools.clone());
     }
+    Ok(())
 }
 
 /// C1: a queued carrier may already have files of its own. Repeated
 /// answers to the same asking run must not duplicate the inherited inputs.
-pub(crate) fn carry_inputs(queued: &mut RunRecord, asking: &RunRecord) {
+pub(crate) fn carry_inputs(queued: &mut RunRecord, asking: &RunRecord) -> Result<()> {
+    check_merge(&queued.request, &asking.request)?;
     if queued.continues.as_ref() != Some(&asking.run_id) {
         queued.request.source = None;
         let files = &mut queued.request.file_inputs;
@@ -295,12 +343,14 @@ pub(crate) fn carry_inputs(queued: &mut RunRecord, asking: &RunRecord) {
         files.sort_unstable();
         files.dedup();
     }
+    Ok(())
 }
 
 /// B2: the worker already owns a prepared request. A queued run with its
 /// own file selection must get a separate turn.
-pub(crate) fn mergeable(queued: &RunRecord) -> bool {
-    queued.starts_after.is_none()
+pub(crate) fn mergeable(running: &RunRecord, queued: &RunRecord) -> bool {
+    check_merge(&running.request, &queued.request).is_ok()
+        && queued.starts_after.is_none()
         && queued.request.skills.is_empty()
         && queued.request.file_inputs.is_empty()
         && queued.continues.is_none()

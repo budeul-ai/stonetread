@@ -8,10 +8,15 @@ use time::UtcDateTime;
 /// An active team can resume a waiting task or reuse a finished worker's journal.
 pub(super) fn held(world: &World, rows: &ScopeRows, cutoff: UtcDateTime) -> bool {
     unsettled(&world.teams, rows)
-        || rows
-            .runs
-            .iter()
-            .any(|row| row.run.finished_at.is_some_and(|at| at >= cutoff))
+        || rows.runs.iter().any(|row| {
+            row.run.finished_at.is_some_and(|at| at >= cutoff)
+                || row
+                    .run
+                    .request
+                    .task_roots
+                    .values()
+                    .any(|root| world.teams.get(root).is_some_and(|team| team.active))
+        })
 }
 
 // A turn can be terminal while its task is waiting. Both retention paths

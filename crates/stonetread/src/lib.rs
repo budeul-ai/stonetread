@@ -157,10 +157,10 @@ pub use runtime::Runtime;
 pub use signal::shutdown_signal;
 pub use stonetread_core::{CallOrigin, Collaboration, RunKind, RunUsage, TaskUsage, ThreadUsage};
 pub use stonetread_engine::{
-    ExecutionLimits, FinishedTask, RetryAccess, RunRelations, RunToolOutcome, TaskHandle,
-    TaskRequest, TaskSnapshot, TaskStatus, TokenCounter, ToolDispatch, ToolInvocationSnapshot,
-    ToolOutcomeReason, ToolResultRef, VerifiedToolResult, WaitingTask, WorkerSettings,
-    WorkerStatus,
+    ExecutionLimits, FinishedTask, QuestionPage, QuestionsFor, RetryAccess, RunRelations,
+    RunToolOutcome, TaskHandle, TaskRequest, TaskSnapshot, TaskStatus, TokenCounter, ToolDispatch,
+    ToolInvocationSnapshot, ToolOutcomeReason, ToolResultRef, VerifiedToolResult, WaitingTask,
+    WorkerSettings, WorkerStatus,
 };
 pub use subagent::SubagentRun;
 
@@ -197,21 +197,21 @@ pub use stonetread_core::{
     ToolsetCallError, ToolsetListing, ToolsetOutput, ToolsetSnapshot,
 };
 pub use stonetread_core::{
-    Agent, AgentBuilder, AgentKey, AgentResolver, Answer, Approval, Author, CacheWrites,
-    ClientToolResult, ClockOffset, Compaction, ContextAddition, ContextError, ContextPolicy,
-    ContextSource, CustomCompaction, CustomSummary, DEFAULT_TOOL_RESULT_LIMIT, Data, Error,
-    ErrorCode, ExecutionScope, FinishedRun, GateDecision, GateError, Grant, GrantId, GrantQuery,
-    Input, Instruction, Interrupt, IntoStore, IntoTool, Message, MessageId, ModelParams,
-    ModelProvider, ModelSpec, NewGrant, ObserverError, Outcome, OutputSpeed, PendingQuestion,
-    PermissionDecision, PermissionInfo, PermissionMode, PermissionSource, PostedQuestion, Question,
-    QuestionId, QuestionKind, QuestionStatus, RecentRuns, Remember, RememberInfo, RememberOffer,
-    ResolveError, Result, Role, RunId, RunRef, RunRequest, RunResult, RunStart, RunStatus,
-    RunSummary, RunSummaryQuery, Skill, SkillBuilder, SkillToolset, Store, StoredMessage, Subagent,
-    SubagentContext, SubagentParent, SubagentSnapshot, SubagentTask, SummaryPolicy, Thinking,
-    ThreadActivity, ThreadId, Tool, ToolAdmission, ToolAttempt, ToolBuilder, ToolCall, ToolCallId,
-    ToolConnection, ToolContext, ToolContextParts, ToolEffect, ToolError, ToolEvent, ToolGroup,
-    ToolInvocation, ToolMember, ToolResult, ToolTarget, Toolset, ToolsetPolicy, ToolsetTool,
-    ToolsetToolBuilder, Usage, UsageSource, load_skills_from_dir,
+    Agent, AgentBuilder, AgentInstanceId, AgentKey, AgentResolver, Answer, Approval, Author,
+    CacheWrites, ClientToolResult, ClockOffset, Compaction, ContextAddition, ContextError,
+    ContextPolicy, ContextSource, CustomCompaction, CustomSummary, DEFAULT_TOOL_RESULT_LIMIT, Data,
+    Error, ErrorCode, ExecutionScope, FinishedRun, GateDecision, GateError, Grant, GrantId,
+    GrantQuery, Input, Instruction, Interrupt, IntoStore, IntoTool, Message, MessageId,
+    ModelParams, ModelProvider, ModelSpec, NewGrant, ObserverError, Outcome, OutputSpeed,
+    PendingQuestion, PermissionDecision, PermissionInfo, PermissionMode, PermissionSource,
+    PostedQuestion, Question, QuestionId, QuestionKind, QuestionStatus, RecentRuns, Remember,
+    RememberInfo, RememberOffer, ResolveError, Result, Role, RunId, RunRef, RunRequest, RunResult,
+    RunStart, RunStatus, RunSummary, RunSummaryQuery, Skill, SkillBuilder, SkillToolset, Store,
+    StoredMessage, Subagent, SubagentContext, SubagentParent, SubagentSnapshot, SubagentTask,
+    SummaryPolicy, Thinking, ThreadActivity, ThreadId, Tool, ToolAdmission, ToolAttempt,
+    ToolBuilder, ToolCall, ToolCallId, ToolConnection, ToolContext, ToolContextParts, ToolEffect,
+    ToolError, ToolEvent, ToolGroup, ToolInvocation, ToolMember, ToolResult, ToolTarget, Toolset,
+    ToolsetPolicy, ToolsetTool, ToolsetToolBuilder, Usage, UsageSource, load_skills_from_dir,
 };
 pub use stonetread_engine::{
     AcceptedMessage, ExternalMessage, RunHandle, RunProgress, current_run_data,

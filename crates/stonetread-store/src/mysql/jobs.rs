@@ -1,21 +1,36 @@
 //! A claim is a short transaction. No database lock survives into application code.
-use std::time::Duration;
+use std::{
+    fmt,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 
-use sqlx::{AssertSqlSafe, MySql, Row, Transaction};
+use sqlx::{Acquire, AssertSqlSafe, MySql, Row, Transaction};
 use stonetread_core::{Error, Result};
 
 use super::{Failure, MysqlStore, Res, store_failed, tx};
 use crate::jobs::{Batch, Claim, Commit, JobPoll, JobState, JobStatus, Pending, conflict};
 use crate::rules::later;
 
+type DatabaseKey = (String, String);
+const DATABASE_KEY: &str = "SELECT CAST(@@server_uuid AS CHAR), DATABASE()";
+
 /// Background jobs in the same database as a migrated `MysqlStore`.
-#[derive(Clone, Debug)]
-pub struct MysqlJobs(MysqlStore);
+#[derive(Clone)]
+pub struct MysqlJobs(MysqlStore, Arc<OnceLock<DatabaseKey>>);
+
+impl fmt::Debug for MysqlJobs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MysqlJobs")
+            .field("store", &self.0)
+            .finish_non_exhaustive()
+    }
+}
 
 impl MysqlStore {
     #[must_use]
     pub fn jobs(&self) -> MysqlJobs {
-        MysqlJobs(self.clone())
+        MysqlJobs(self.clone(), Arc::default())
     }
 }
 
@@ -32,7 +47,7 @@ fn state_name(state: JobState) -> &'static str {
 // Claim the primary keys in a stable order, then stamp only this transaction's
 // inserts. A no-op upsert's affected-row count depends on CLIENT_FOUND_ROWS.
 async fn insert(
-    tx: &mut Transaction<'static, MySql>,
+    tx: &mut Transaction<'_, MySql>,
     requests: Batch<'_>,
     clock: &stonetread_core::ClockOffset,
 ) -> Res<time::UtcDateTime> {
@@ -91,8 +106,47 @@ impl MysqlJobs {
     pub(crate) async fn check(&self) -> Result<()> {
         sqlx::query("SELECT id,route,fingerprint,payload,depth,max_attempts,timeout_ms,attempt,state,failure,lease,due_at,finished_at FROM st_jobs LIMIT 0")
             .execute(&self.0.pool).await.map_err(store_failed)?;
+        // Bind the queue before the host borrows a transaction. Submitting
+        // must never acquire a second connection from a possibly full pool.
+        let key: DatabaseKey = sqlx::query_as(DATABASE_KEY)
+            .fetch_one(&self.0.pool)
+            .await
+            .map_err(store_failed)?;
+        if self.1.get_or_init(|| key.clone()) != &key {
+            return Err(Error::invalid_argument("job database changed"));
+        }
         Ok(())
     }
+
+    /// Only used by a queue whose startup check succeeded.
+    #[doc(hidden)]
+    pub async fn enqueue_in(
+        &self,
+        tx: &mut Transaction<'_, MySql>,
+        requests: &[Pending],
+    ) -> Result<()> {
+        let key: DatabaseKey = sqlx::query_as(DATABASE_KEY)
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(store_failed)?;
+        if self.1.get() != Some(&key) {
+            return Err(Error::invalid_argument(
+                "transaction and queue use different databases",
+            ));
+        }
+        // One event can match several handlers. A later key conflict must
+        // undo earlier inserts even if the caller catches the error.
+        let mut batch = tx.begin().await.map_err(store_failed)?;
+        if let Err(error) = insert(&mut batch, Batch::Immediate(requests), &self.0.clock).await {
+            batch.rollback().await.map_err(store_failed)?;
+            return Err(match error {
+                Failure::Contract(e) => e,
+                Failure::Db(e) => store_failed(e),
+            });
+        }
+        batch.commit().await.map_err(store_failed)
+    }
+
     pub(crate) async fn enqueue(&self, batch: Batch<'_>) -> Result<()> {
         self.0
             .retry(|| {

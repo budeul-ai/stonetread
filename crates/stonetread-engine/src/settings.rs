@@ -292,6 +292,8 @@ pub struct EngineSettings {
     pub limits: ExecutionLimits,
     /// Require an explicit decision on every local tool, including skill candidates.
     pub require_declared_permissions: bool,
+    /// Allow authenticated standalone runs to propose starts to a background task policy.
+    pub allow_threadless_tasks: bool,
     /// Observer names explicitly retired by the application after draining their old workers.
     pub retired_observers: Vec<String>,
     /// How often the sweep and the observer round run. Default 2 s.
@@ -305,6 +307,7 @@ impl Default for EngineSettings {
             worker: WorkerSettings::default(),
             limits: ExecutionLimits::default(),
             require_declared_permissions: false,
+            allow_threadless_tasks: false,
             retired_observers: Vec::new(),
             sweep_interval: Duration::from_secs(2),
         }

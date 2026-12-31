@@ -1,4 +1,4 @@
-//! A normal conversation can launch a preconfigured, independent team. Only
+//! A foreground run can launch an authorized independent team. Only
 //! addresses and status cross into the public transcript. In particular, an
 //! instruction from the team's private inbox never becomes a tool result.
 use super::{
@@ -16,16 +16,20 @@ use stonetread_core::{
     AgentKey, Author, Collaboration, Error, ResolveError, Result, ThreadId, ToolSpec,
 };
 
-pub(crate) fn foreground_specs() -> Vec<ToolSpec> {
+pub(crate) fn foreground_specs(scope: &stonetread_core::ExecutionScope) -> Vec<ToolSpec> {
     let text = json!({"type":"string","minLength":1,"maxLength":16384});
     let id = json!({"type":"string","minLength":1,"maxLength":128});
+    let start = spec(
+        "start_task",
+        "Launch the configured background team. Pass a self-contained instruction. Returns immediately. The requester sees progress and results separately. Do not poll, repeat the launch or claim completion.",
+        json!({"instruction":text}),
+        &["instruction"],
+    );
+    if scope.conversation_id().is_none() {
+        return vec![start];
+    }
     vec![
-        spec(
-            "start_task",
-            "Launch the configured background team. Pass a self-contained instruction. Returns immediately. The requester sees progress and results separately. Do not poll, repeat the launch or claim completion.",
-            json!({"instruction":text}),
-            &["instruction"],
-        ),
+        start,
         spec(
             "list_tasks",
             "List up to 64 background tasks belonging to this requester and lead, active first. Use their task_id to update or stop one. Private results remain in the task view.",
@@ -186,7 +190,13 @@ impl BackgroundRequest {
     // Dynamic lead keys identify individual assignments. Match their stable
     // launcher and logical lead before the host sees even a task identifier.
     fn matches(&self, engine: &Engine, team: &Team, root: &str) -> bool {
-        if team.by.id() != self.requested_by.id() {
+        let launcher_instance = team.origin.as_ref().map_or_else(
+            || team.options.agent_instance.as_ref(),
+            |origin| origin.agent_instance.as_ref(),
+        );
+        if team.by.id() != self.requested_by.id()
+            || launcher_instance != self.origin.agent_instance.as_ref()
+        {
             return false;
         }
         if engine.inner.collaborators.background.is_none() {
@@ -345,7 +355,9 @@ pub(super) async fn execute(live: &Live, exec: &Exec) -> Result<String> {
         return Err(denied());
     }
     let record = &live.owned.record;
-    record.scope.validate_conversation()?;
+    if record.scope.conversation_id().is_none() && exec.name != "start_task" {
+        return Err(denied());
+    }
     let owner = record.requested_by.as_ref().ok_or_else(denied)?;
     let lead = live.snapshot.background_agent.as_ref().ok_or_else(denied)?;
     let engine = Engine {
@@ -355,6 +367,7 @@ pub(super) async fn execute(live: &Live, exec: &Exec) -> Result<String> {
         &record.agent,
         lead,
         live.snapshot.definition_revision.is_some(),
+        &record.scope,
     ) {
         return Err(denied());
     }

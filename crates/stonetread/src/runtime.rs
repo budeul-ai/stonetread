@@ -306,15 +306,13 @@ impl Runtime {
             .await
     }
 
-    /// The open tool approvals, policy inputs and retries visible to `by` in
-    /// this conversation and its delegated work. Authenticate `by` and check
-    /// access before calling. Submitting an answer checks permission again.
-    pub async fn questions_for(
-        &self,
-        thread: &ThreadId,
-        by: &Author,
-    ) -> Result<Vec<stonetread_core::PendingQuestion>> {
-        self.inner.engine.questions_for(thread, by).await
+    /// Pending approvals, policy inputs and retries for one authenticated user.
+    /// The host checks tenant access and current audience before displaying
+    /// each card. Additional filters only narrow that selection. Use an
+    /// explicit thread or run with custom visibility or answer callbacks.
+    /// The engine rechecks answer authority at submission.
+    pub fn questions_for(&self, by: &Author) -> crate::QuestionsFor {
+        self.inner.engine.questions_for(by)
     }
 
     /// Answers questions as `by`. Conversation answers return the handle of

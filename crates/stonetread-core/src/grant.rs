@@ -36,6 +36,9 @@ pub struct Grant {
     pub id: GrantId,
     /// The agent it holds for.
     pub agent: AgentKey,
+    /// The stable assignee. Unassigned grants never apply to a named instance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_instance: Option<crate::AgentInstanceId>,
     /// The key the asking code chose (SQL `grant_key`).
     pub key: String,
     /// The account. `None`: a call without an account (SQL '').
@@ -85,6 +88,8 @@ impl Grant {
 pub struct NewGrant {
     /// The agent it holds for.
     pub agent: AgentKey,
+    /// The stable assignee. Unassigned grants never apply to a named instance.
+    pub agent_instance: Option<crate::AgentInstanceId>,
     /// The grant key.
     pub key: String,
     /// The account, if any.
@@ -108,10 +113,18 @@ pub struct NewGrant {
 }
 
 impl NewGrant {
+    /// Restrict this grant to a host-selected assignee.
+    #[must_use]
+    pub fn agent_instance(mut self, id: impl Into<crate::AgentInstanceId>) -> Self {
+        self.agent_instance = Some(id.into());
+        self
+    }
+
     /// A remembered approval of `key` for `agent`.
     pub fn new(agent: impl Into<AgentKey>, key: impl Into<String>) -> Self {
         Self {
             agent: agent.into(),
+            agent_instance: None,
             key: key.into(),
             account: None,
             account_owner: None,
@@ -235,6 +248,9 @@ impl NewGrant {
         if let Some(requester) = &self.requested_by {
             requester.validate()?;
         }
+        if let Some(id) = &self.agent_instance {
+            id.validate()?;
+        }
         if let Some(thread) = &self.thread {
             thread.validate()?;
         }
@@ -252,6 +268,8 @@ pub struct GrantQuery {
     pub granted_by: Option<Author>,
     /// Those of this agent. `None`: any.
     pub agent: Option<AgentKey>,
+    /// Only grants bound to this host-assigned instance.
+    pub agent_instance: Option<crate::AgentInstanceId>,
     /// Those that hold in this named conversation only. `None`: any.
     pub thread: Option<ThreadId>,
     /// Include both revoked and expired approvals.
@@ -259,6 +277,13 @@ pub struct GrantQuery {
 }
 
 impl GrantQuery {
+    /// Restrict this grant to a host-selected assignee.
+    #[must_use]
+    pub fn agent_instance(mut self, id: impl Into<crate::AgentInstanceId>) -> Self {
+        self.agent_instance = Some(id.into());
+        self
+    }
+
     /// Every live remembered approval.
     #[must_use]
     pub fn new() -> Self {
@@ -301,6 +326,9 @@ impl GrantQuery {
         if let Some(agent) = &self.agent {
             agent.validate()?;
         }
+        if let Some(id) = &self.agent_instance {
+            id.validate()?;
+        }
         if let Some(thread) = &self.thread {
             thread.validate()?;
         }
@@ -313,6 +341,8 @@ impl GrantQuery {
 pub struct GrantLookup {
     /// The asking agent.
     pub agent: AgentKey,
+    /// The stable assignee. Unassigned grants never apply to a named instance.
+    pub agent_instance: Option<crate::AgentInstanceId>,
     /// The key the gate offered.
     pub key: String,
     /// The call's account. `None`: a call without one.

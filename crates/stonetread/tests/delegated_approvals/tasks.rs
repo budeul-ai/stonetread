@@ -112,7 +112,14 @@ async fn answers_are_bound_to_one_task(app: App) {
     rt.append(&other, [Message::user("Hi").author(&app.user)])
         .await
         .unwrap();
-    assert_eq!(rt.questions_for(&other, &app.user).await.unwrap(), []);
+    assert_eq!(
+        rt.questions_for(&app.user)
+            .thread(&other)
+            .await
+            .unwrap()
+            .items,
+        []
+    );
     assert_eq!(
         rt.answer(&other, [Answer::approve(&a.id)], &app.user)
             .await

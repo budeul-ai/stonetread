@@ -35,6 +35,7 @@ fn narrow(thread: &ThreadId) -> NewGrant {
 
 fn lookup(account: Option<&str>, requested_by: Option<&str>, scope: &str) -> GrantLookup {
     GrantLookup {
+        agent_instance: None,
         agent: NOTE.into(),
         key: "notion.write".into(),
         account: account.map(Into::into),

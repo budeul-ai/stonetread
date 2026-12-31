@@ -159,7 +159,20 @@ async fn admit(
     let message = if job.turn == 0 && view.parent_id.is_none() {
         messages.clone_from(&team.background);
         let message = Message::user(&job.input).author(team.by.clone());
-        if team.question_hash.is_some()
+        if team.options.inherit_attachments {
+            let source = team
+                .origin
+                .as_ref()
+                .and_then(|o| o.source.as_ref())
+                .ok_or_else(|| super::invalid("missing background source"))?;
+            let message = message
+                .id(&source.message_id)
+                .with_parts(team.question_parts.clone());
+            let cx = job.file_context(record, &team.by, FilePurpose::Delegate);
+            let files = message.attachments().cloned().collect::<Vec<_>>();
+            crate::files::check(inner, &cx, &files).await?;
+            message
+        } else if team.question_hash.is_some()
             && let Some(id) = &team.source_id
         {
             message
@@ -200,6 +213,7 @@ async fn admit(
         requested_by: Some(team.by.clone()),
         messages,
         request: StoredRunRequest {
+            agent_instance: view.agent_instance.clone(),
             skills: if view.id == record.root {
                 team.options.skills.clone()
             } else {
@@ -222,7 +236,8 @@ async fn admit(
 // adopt, read results from, or interrupt a run on the strength of its ID alone.
 pub(super) fn owns(row: &TeamRecord, job: &Job, run: &RunRecord) -> bool {
     run.request.team.as_ref().is_some_and(|link| {
-        link.task == job.view.id
+        run.request.agent_instance == job.view.agent_instance
+            && link.task == job.view.id
             && link.root == row.root
             && link.instance == job.view.instance_id
             && link.thread == row.thread

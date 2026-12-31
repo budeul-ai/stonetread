@@ -129,6 +129,36 @@ async fn stored_admission(tx: &mut Tx) -> Res<Option<[u8; 32]>> {
     Ok(stored)
 }
 
+// Check the immutable role binding in the existing admission round trip.
+// The scope lock serializes concurrent first calls. The leading pair of
+// ix_runs_agent identifies the first run without scanning the history.
+async fn prior_run(tx: &mut Tx, request: &NewRun) -> Res<Option<RunRow>> {
+    use sqlx::{AssertSqlSafe, Row};
+    if request.scope.conversation_id().is_none() {
+        return tx.run(&request.run_id).await;
+    }
+    let sql = format!(
+        "SELECT {}, (SELECT COALESCE(h.request->>'$.agent_instance', '') \
+         FROM st_runs h FORCE INDEX (ix_runs_agent) \
+         WHERE h.agent_key = ? AND h.scope_id = t.id ORDER BY h.id LIMIT 1) AS assignee \
+         FROM st_execution_scopes t LEFT JOIN st_runs r ON r.scope_id = t.id AND r.run_key = ? \
+         WHERE t.id = ?",
+        rows::RUN_COLUMNS
+    );
+    let row = sqlx::query(AssertSqlSafe(sql))
+        .bind(request.agent.as_str())
+        .bind(request.run_id.as_str())
+        .bind(tx.scope.id)
+        .fetch_one(&mut *tx.conn)
+        .await?;
+    if let Some(previous) = row.try_get::<Option<String>, _>("assignee")? {
+        crate::rules::check_assignee(&request.request, &previous)?;
+    }
+    row.try_get::<Option<u64>, _>("id")?
+        .map(|_| rows::run_row(&row))
+        .transpose()
+}
+
 pub(super) async fn request_in(
     tx: &mut Tx,
     mut request: NewRun,
@@ -138,15 +168,15 @@ pub(super) async fn request_in(
     // This transaction holds the scope lock even on the first admission. Workers can
     // therefore compare and persist the original input without racing an initial insert.
     let admission = crate::rules::standalone_admission(&request)?;
-    let files = crate::receipt::RunFiles::new(&request);
+    let proof = crate::receipt::RunProof::new(&request)?;
     // R2: asking again with a run id the thread has attaches to that run.
-    if let Some(existing) = tx.run(&request.run_id).await? {
+    if let Some(existing) = prior_run(tx, &request).await? {
         if let Some(admission) = admission {
             let stored = stored_admission(tx).await?;
             crate::rules::check_standalone_replay(&request, admission, stored)?;
         } else {
-            let prior = super::input::read_entry(tx, &files.key).await?;
-            files.verify(prior.as_ref())?;
+            let prior = super::input::read_entry(tx, &proof.key).await?;
+            proof.verify(prior.as_ref())?;
         }
         return Ok(RunRequested {
             how: RequestOutcome::Existing,
@@ -216,7 +246,7 @@ pub(super) async fn request_in(
         (RequestOutcome::Queued, run.run_id)
     };
     if (request.run_id_given || how == RequestOutcome::Queued)
-        && let Some((key, entry)) = files.into_entry()
+        && let Some((key, entry)) = proof.into_entry()
     {
         super::input::save_receipt(tx, &key, &entry).await?;
     }
@@ -248,7 +278,7 @@ async fn absorb(
     starts_after: Option<&RunRow>,
 ) -> Res<()> {
     let mut kept = queued.run.request.clone();
-    crate::rules::absorb_request(&mut kept, request);
+    crate::rules::absorb_request(&mut kept, request)?;
     let dependency =
         starts_after.filter(|after| queued.run.continues.is_none() && after.id != queued.id);
     if let Some(after) = dependency {

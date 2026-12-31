@@ -348,7 +348,7 @@ async fn a_pending_retry_survives_restart_and_yields_one_private_observation() -
     let task = next.task_handle(&app.thread, &id).await?;
     let question = app.question(&task, QuestionKind::Retry).await?;
     assert_eq!(
-        next.questions_for(&app.thread, owner).await?,
+        next.questions_for(owner).thread(&app.thread).await?.items,
         std::slice::from_ref(&question)
     );
     assert_eq!(
@@ -361,7 +361,10 @@ async fn a_pending_retry_survives_restart_and_yields_one_private_observation() -
     assert!(task.reconcile_retry(owner, &target, &note).await?);
     let done = app.completed(&task).await?;
     assert_eq!(done.id, id);
-    assert_eq!(next.questions_for(&app.thread, owner).await?, []);
+    assert_eq!(
+        next.questions_for(owner).thread(&app.thread).await?.items,
+        []
+    );
     assert_eq!(
         next.grants(GrantQuery::new().thread(&app.thread)).await?,
         []
@@ -485,7 +488,14 @@ async fn a_different_owner_run_arguments_or_task_cannot_close_the_retry() -> Res
         app.question(&other, QuestionKind::Retry).await?,
         second.retry
     );
-    assert_eq!(rt.questions_for(&app.thread, owner).await?.len(), 2);
+    assert_eq!(
+        rt.questions_for(owner)
+            .thread(&app.thread)
+            .await?
+            .items
+            .len(),
+        2
+    );
     app.model.queue(Reply::text(FINAL));
     assert!(task.reconcile_retry(owner, &target, &proof).await?);
     app.completed(&task).await?;
@@ -589,7 +599,7 @@ async fn expired_cancelled_and_declined_retries_never_become_observations() -> R
         }
         assert!(!task.reconcile_retry(owner, &target, &note).await?);
         assert!(task.retry_target(owner, &target.retry).await?.is_none());
-        assert_eq!(rt.questions_for(&app.thread, owner).await?, []);
+        assert_eq!(rt.questions_for(owner).thread(&app.thread).await?.items, []);
         let call = task.tool_outcomes(owner).await?.remove(0);
         assert_eq!(call.reason, Some(ToolOutcomeReason::ResultUnknown));
         assert!(task.tool_observation(owner, &call).await?.is_none());
@@ -759,7 +769,7 @@ async fn closing_one_retry_in_a_batch_does_not_answer_or_resume_its_sibling() ->
     assert!(task.reconcile_retry(owner, &target, &observed()?).await?);
     assert_eq!(app.question(&task, QuestionKind::Retry).await?, *two);
     assert_eq!(
-        rt.questions_for(&app.thread, owner).await?,
+        rt.questions_for(owner).thread(&app.thread).await?.items,
         std::slice::from_ref(two)
     );
     assert_eq!(app.model.requests().len(), 1);

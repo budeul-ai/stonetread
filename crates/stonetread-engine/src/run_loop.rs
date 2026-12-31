@@ -501,6 +501,12 @@ async fn finish(mut live: Live, outcome: Result<RunStatus, Exit>) -> RunEnd {
     finish.model_call = live.pending.open_model_call.take();
     if matches!(status, RunStatus::Succeeded | RunStatus::Interrupted) {
         finish.questions = std::mem::take(&mut live.pending.questions);
+        for question in &mut finish.questions {
+            question
+                .body
+                .agent_instance
+                .clone_from(&live.owned.record.request.agent_instance);
+        }
     }
     // A stop leaves the calls still running `unknown` (runtime.md "멈출 수 없는 도구는...
     // `unknown`으로 적는다"), with their result: a stop is final for them.

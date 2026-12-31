@@ -124,7 +124,9 @@ impl Pending {
     ) -> Result<Vec<StoredCall>, Exit> {
         let boundary = live.progress.boundary();
         let mut window = read_window(live, boundary, std::mem::take(history)).await?;
-        let (mut request, mut marks, mut parts) = request_of(live, &window);
+        let capture = ModelToolContext::for_step(live.model_start());
+        let mut context = capture.clone();
+        let (mut request, mut marks, mut parts) = request_of(live, &window, &mut context);
         let mut input_estimate = None;
         if !matches!(live.compaction, CompactionMode::Off) {
             let (measured, tokens) = live
@@ -134,16 +136,14 @@ impl Pending {
                 .map_err(Exit::Failed)?;
             if compactor::maybe_compact(live, &window, tokens).await? {
                 window = read_window(live, boundary, window.into_history()).await?;
-                (request, marks, parts) = request_of(live, &window);
+                (request, marks, parts) = request_of(live, &window, &mut context);
             } else {
                 request = measured;
                 input_estimate = Some(tokens);
             }
         }
-        // Clone the empty context before attaching history so only the provider owns its input.
-        let capture = ModelToolContext::for_step(live.model_start());
         let context = tool_history
-            .context(live, &window, &request, capture.clone())
+            .context(live, &window, &request, context)
             .await?;
         let (context, deliverables) =
             crate::files::prepare(live, &window, &request, context, &mut parts, self.id()).await?;
@@ -414,6 +414,7 @@ async fn read_window(
             .map(|question| (question.question_id.clone(), question))
             .collect()
     };
+    crate::files::restore_root(live, &messages).await?;
     let kept = match &compaction {
         Some(summary) => {
             Window::restore_inputs(live, boundary, summary.through_seq.min(boundary), &messages)
@@ -468,28 +469,32 @@ async fn kept_input(
 pub(crate) fn request_of(
     live: &Live,
     window: &Window,
+    context: &mut ModelToolContext,
 ) -> (ModelRequest, Vec<String>, crate::files::Parts) {
     let mut messages: Vec<_> = window.kept.iter().chain(&window.messages).collect();
     if let Some(turns) = &live.progress.turns {
         turns.order(&mut messages);
     }
-    build_request(&ContextInput {
-        snapshot: &live.snapshot,
-        agent: live.key(),
-        run_id: &live.owned.record.run_id,
-        compaction: window.compaction.as_ref(),
-        file_inputs: &live.owned.record.request.file_inputs,
-        messages: &messages,
-        results: &window.results,
-        calls: &window.calls,
-        questions: &window.questions,
-        tools: live.table.offered().cloned().collect(),
-        table: &live.table,
-        subagent: live.owned.record.request.subagent_parent.is_some(),
-        can_ask: !live.approval.origin.is_delegated() || live.approval.ask,
-        model: &live.model().model,
-        params: live.snapshot.params.clone(),
-    })
+    build_request(
+        &ContextInput {
+            snapshot: &live.snapshot,
+            agent: live.key(),
+            run_id: &live.owned.record.run_id,
+            compaction: window.compaction.as_ref(),
+            file_inputs: &live.owned.record.request.file_inputs,
+            messages: &messages,
+            results: &window.results,
+            calls: &window.calls,
+            questions: &window.questions,
+            tools: live.table.offered().cloned().collect(),
+            table: &live.table,
+            subagent: live.owned.record.request.subagent_parent.is_some(),
+            can_ask: !live.approval.origin.is_delegated() || live.approval.ask,
+            model: &live.model().model,
+            params: live.snapshot.params.clone(),
+        },
+        &mut context.input_positions,
+    )
 }
 
 /// The assistant message and tool calls must share the same server-assigned IDs.

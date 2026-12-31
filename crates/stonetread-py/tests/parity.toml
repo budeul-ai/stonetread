@@ -1701,3 +1701,19 @@ rust = "crates/stonetread/tests/task_origin.rs::mysql_origins"
 [[pair]]
 python = "crates/stonetread-py/tests/test_background.py::test_continuation_preserves_origin_and_publication_identity"
 rust = "crates/stonetread/tests/task_origin.rs::memory_origins"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_delegated_approvals.py::test_user_inbox_memory"
+rust = "crates/stonetread/tests/delegated_approvals/lookup.rs::inbox_scopes_and_keyset_pages"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_delegated_approvals.py::test_user_inbox_mysql"
+rust = "crates/stonetread/tests/delegated_approvals/lookup.rs::inbox_scopes_and_keyset_pages"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_background.py::test_authorized_threadless_task_and_subscription"
+rust = "crates/stonetread/tests/task_origin.rs::memory_independent_origin"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_files.py::test_automatic_task_inherits_verified_files_only_when_selected"
+rust = "crates/stonetread/tests/teams/attachments.rs::host_handoff_uses_only_the_launching_input"

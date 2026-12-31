@@ -16,6 +16,7 @@ from stonetread import (
     MemoryStore,
     Message,
     Runtime,
+    RunRef,
     tool,
 )
 from stonetread.agui import RunTextCursor, RunTextEvent
@@ -46,18 +47,18 @@ async def replay(writer: MemoryStore | MysqlStore, reader: MemoryStore | MysqlSt
             failures = []
             for thread, key, by in [("room", run.run_id, "other"), ("room", "missing", "ann"), ("other", run.run_id, "ann")]:
                 with pytest.raises(InvalidArgumentError) as caught:
-                    await agui.subscribe_run_text(observer, thread, key, by=by).open()
+                    await agui.subscribe_run_text(observer, RunRef(thread, key), by=by).open()
                 failures.append(str(caught.value))
             assert len(set(failures)) == 1
-            current = await agui.subscribe_run_text(observer, "room", run.run_id, by=Author("ann", "Ann")).open()
+            current = await agui.subscribe_run_text(observer, run.run_ref, by=Author("ann", "Ann")).open()
             start, first = await anext(current), await anext(current)
             assert start.kind == "start" and start.cursor is not None
             assert first.kind == "delta" and first.delta == "Dr" and first.message_id == start.message_id
             cursor = first.cursor
             assert cursor is not None and cursor.seq > start.cursor.seq
-            assert (cursor.thread_id, cursor.run_id) == ("room", run.run_id)
+            assert cursor.run == run.run_ref
             await current.aclose()
-            resume = await agui.subscribe_run_text(observer, "room", run.run_id, by="ann", after=cursor).open()
+            resume = await agui.subscribe_run_text(observer, run.run_ref, by="ann", after=cursor).open()
             assert await anext(resume) == RunTextEvent("start", message_id=start.message_id)
             with pytest.raises(TimeoutError):
                 await asyncio.wait_for(anext(resume), 0.04)
@@ -72,21 +73,21 @@ async def replay(writer: MemoryStore | MysqlStore, reader: MemoryStore | MysqlSt
         assert end.kind == "end" and end.incomplete is False
         assert finished == RunTextEvent("finished", status="succeeded")
         assert (await run.wait()).text == "Draft"
-        complete = [item async for item in agui.subscribe_run_text(rt, "room", run.run_id, by="ann")]
+        complete = [item async for item in agui.subscribe_run_text(rt, run.run_ref, by="ann")]
         assert complete == [start, first, *tail]
         assert all(item.message_id == start.message_id and item.cursor is not None for item in complete[:-1])
         positions = [item.cursor.seq for item in complete if item.cursor is not None]
         assert positions == sorted(set(positions))
         for i, piece in enumerate(pieces):
-            rest = agui.subscribe_run_text(rt, "room", run.run_id, by="ann", after=piece.cursor)
+            rest = agui.subscribe_run_text(rt, run.run_ref, by="ann", after=piece.cursor)
             assert [item async for item in rest] == [
                 RunTextEvent("start", message_id=start.message_id), *tail[i + 1:]
             ]
-        assert [item async for item in agui.subscribe_run_text(rt, "room", run.run_id, by="ann", after=end.cursor)] == [finished]
-        for bad in (replace(cursor, thread_id="other"), replace(cursor, run_id=previous.run_id),
+        assert [item async for item in agui.subscribe_run_text(rt, run.run_ref, by="ann", after=end.cursor)] == [finished]
+        for bad in (replace(cursor, run=RunRef("other", run.run_id)), replace(cursor, run=previous.run_ref),
                     replace(cursor, seq=0), replace(cursor, seq=2**64 - 1)):
             with pytest.raises(InvalidArgumentError):
-                await agui.subscribe_run_text(rt, "room", run.run_id, by="ann", after=bad).open()
+                await agui.subscribe_run_text(rt, run.run_ref, by="ann", after=bad).open()
         assert len(model.requests) == 2
     model.assert_done()
 
@@ -106,12 +107,12 @@ async def test_replay_and_resume_mysql(mysql_url: str) -> None:
 async def test_cursor_conversion() -> None:
     async with desk(MemoryStore(), ScriptedProvider()) as rt:
         with pytest.raises(TypeError, match="RunTextCursor"):
-            agui.subscribe_run_text(rt, "room", "a", by="ann", after=1)  # type: ignore[arg-type]
+            agui.subscribe_run_text(rt, RunRef("room", "a"), by="ann", after=1)  # type: ignore[arg-type]
         with pytest.raises(TypeError, match="seq"):
-            agui.subscribe_run_text(rt, "room", "a", by="ann", after=RunTextCursor("room", "a", True))
+            agui.subscribe_run_text(rt, RunRef("room", "a"), by="ann", after=RunTextCursor(RunRef("room", "a"), True))
         for seq in (-1, 2**64):
             with pytest.raises(InvalidArgumentError):
-                agui.subscribe_run_text(rt, "room", "a", by="ann", after=RunTextCursor("room", "a", seq))
+                agui.subscribe_run_text(rt, RunRef("room", "a"), by="ann", after=RunTextCursor(RunRef("room", "a"), seq))
 
 
 async def test_questions_end_the_run() -> None:
@@ -132,13 +133,13 @@ async def test_questions_end_the_run() -> None:
         run = await rt.run("room", "desk", requested_by="ann", messages=[Message.user("Check")])
         question = (await run.wait()).interrupts[0]
         stopped = [RunTextEvent("finished", status="interrupted")]
-        assert [item async for item in agui.subscribe_run_text(rt, "room", run.run_id, by="ann")] == stopped
+        assert [item async for item in agui.subscribe_run_text(rt, run.run_ref, by="ann")] == stopped
         resumed = await run.answer([Answer.approve(question.id)], by="ann")
         assert resumed.run_id != run.run_id
-        new = [item async for item in agui.subscribe_run_text(rt, "room", resumed.run_id, by="ann")]
+        new = [item async for item in agui.subscribe_run_text(rt, resumed.run_ref, by="ann")]
         assert [item.delta for item in new if item.kind == "delta"] == ["Ready"]
         assert "internal-" not in repr(new)
-        assert [item async for item in agui.subscribe_run_text(rt, "room", run.run_id, by="ann")] == stopped
+        assert [item async for item in agui.subscribe_run_text(rt, run.run_ref, by="ann")] == stopped
         assert calls == ["internal-input"]
     model.assert_done()
 
@@ -150,7 +151,7 @@ async def test_aclose_ends_the_pending_read_without_stopping_the_run() -> None:
         run = await rt.run("room", "desk", requested_by="ann", messages=[Message.user("Check")])
         try:
             await pause.entered()
-            stream = await agui.subscribe_run_text(rt, "room", run.run_id, by="ann").open()
+            stream = await agui.subscribe_run_text(rt, run.run_ref, by="ann").open()
             pending = asyncio.create_task(anext(stream))
             await asyncio.sleep(0)
             assert not pending.done()
@@ -168,12 +169,12 @@ async def test_deleted_and_shutdown() -> None:
     async with asyncio.timeout(10), desk(MemoryStore(), model) as rt:
         deleted = await rt.run("room", "desk", requested_by="ann", messages=[Message.user("Check")])
         await deleted.wait()
-        open_stream = await agui.subscribe_run_text(rt, "room", deleted.run_id, by="ann").open()
+        open_stream = await agui.subscribe_run_text(rt, deleted.run_ref, by="ann").open()
         first = await anext(open_stream)
-        resumed = await agui.subscribe_run_text(rt, "room", deleted.run_id, by="ann", after=first.cursor).open()
+        resumed = await agui.subscribe_run_text(rt, deleted.run_ref, by="ann", after=first.cursor).open()
         await rt.delete_thread("room")
         with pytest.raises(ThreadDeletedError):
-            await agui.subscribe_run_text(rt, "room", deleted.run_id, by="ann").open()
+            await agui.subscribe_run_text(rt, deleted.run_ref, by="ann").open()
         for pending in (open_stream, resumed):
             with pytest.raises(ThreadDeletedError):
                 await anext(pending)
@@ -181,7 +182,7 @@ async def test_deleted_and_shutdown() -> None:
                 await anext(pending)
         run = await rt.run("next", "desk", requested_by="ann", messages=[Message.user("Check")])
         await run.wait()
-        stream = await agui.subscribe_run_text(rt, "next", run.run_id, by="ann").open()
+        stream = await agui.subscribe_run_text(rt, run.run_ref, by="ann").open()
         await rt.shutdown()
         with pytest.raises(ShutDownError):
             await anext(stream)
@@ -197,7 +198,7 @@ async def test_cancelled_and_failed() -> None:
         run = await rt.run("room", "desk", requested_by="ann", messages=[Message.user("Check")])
         try:
             await pause.entered()
-            stream = agui.subscribe_run_text(rt, "room", run.run_id, by="ann")
+            stream = agui.subscribe_run_text(rt, run.run_ref, by="ann")
             assert (await anext(stream)).kind == "start"
             assert (await anext(stream)).kind == "delta"
             await run.cancel()
@@ -208,7 +209,7 @@ async def test_cancelled_and_failed() -> None:
         assert tail[-1] == RunTextEvent("finished", status="cancelled")
         # An exhausted script fails the next run. Its internal error must stay private.
         failed = await rt.run("room", "desk", requested_by="ann", messages=[Message.user("Again")])
-        assert [item async for item in agui.subscribe_run_text(rt, "room", failed.run_id, by="ann")] == [
+        assert [item async for item in agui.subscribe_run_text(rt, failed.run_ref, by="ann")] == [
             RunTextEvent("finished", status="failed")
         ]
 
@@ -227,7 +228,7 @@ async def test_merged() -> None:
         try:
             await pause.entered()
             merged = await rt.run("room", "desk", requested_by="ann", messages=[Message.user("And summarize", author="ann")])
-            events = await agui.subscribe_run_text(rt, "room", merged.run_id, by="ann").open()
+            events = await agui.subscribe_run_text(rt, merged.run_ref, by="ann").open()
         finally:
             pause.release()
         assert first.run_id != merged.run_id
@@ -242,7 +243,7 @@ async def test_no_requester() -> None:
         run = await rt.run("room", "desk", messages=[Message.user("Read")])
         assert (await run.wait()).text == "Private"
         with pytest.raises(InvalidArgumentError):
-            await agui.subscribe_run_text(rt, "room", run.run_id, by="ann").open()
+            await agui.subscribe_run_text(rt, run.run_ref, by="ann").open()
     model.assert_done()
 
 
@@ -254,7 +255,7 @@ async def test_queued_cancellation() -> None:
         try:
             await pause.entered()
             second = await rt.run("room", "desk", requested_by="ben", messages=[Message.user("Second")])
-            stream = await agui.subscribe_run_text(rt, "room", second.run_id, by="ben").open()
+            stream = await agui.subscribe_run_text(rt, second.run_ref, by="ben").open()
             await second.cancel()
             assert [item async for item in stream] == [RunTextEvent("finished", status="cancelled")]
         finally:
@@ -271,11 +272,11 @@ async def test_remote_deletion(mysql_url: str) -> None:
     async with asyncio.timeout(30), desk(writer, model) as rt, desk(MysqlStore(mysql_url), model) as reader:
         run = await rt.run("room", "desk", requested_by="ann", messages=[Message.user("Check")])
         await run.wait()
-        original = await agui.subscribe_run_text(reader, "room", run.run_id, by="ann").open()
+        original = await agui.subscribe_run_text(reader, run.run_ref, by="ann").open()
         start = await anext(original)
         assert start.cursor is not None
-        resumed = await agui.subscribe_run_text(reader, "room", run.run_id, by="ann", after=start.cursor).open()
-        pending = await agui.subscribe_run_text(reader, "room", run.run_id, by="ann").open()
+        resumed = await agui.subscribe_run_text(reader, run.run_ref, by="ann", after=start.cursor).open()
+        pending = await agui.subscribe_run_text(reader, run.run_ref, by="ann").open()
         await rt.delete_thread("room")
         for stream in (resumed, pending):
             with pytest.raises(ThreadDeletedError):

@@ -134,10 +134,11 @@ async fn restart(store: Arc<dyn Store>, peer: Arc<dyn Store>) -> anyhow::Result<
     let (first, second) = cards(&offered);
     let run = handle.run_ref();
     stale_cards(&rt, &run, first).await?;
-    assert_eq!(rt.questions_for(&thread, &owner()).await?.len(), 2);
+    let pending = rt.questions_for(&owner()).thread(&thread).await?;
+    assert_eq!(pending.items.len(), 2);
     assert!(handle.withdraw_approval(first).await?);
     assert_eq!(
-        rt.questions_for(&thread, &owner()).await?,
+        rt.questions_for(&owner()).thread(&thread).await?.items,
         std::slice::from_ref(second)
     );
     assert_eq!(model.requests().len(), 1);
@@ -176,7 +177,7 @@ async fn restart(store: Arc<dyn Store>, peer: Arc<dyn Store>) -> anyhow::Result<
     let reopened = rt.run_handle(&run);
     assert!(reopened.withdraw_approval(first).await?);
     assert_eq!(
-        rt.questions_for(&thread, &owner()).await?,
+        rt.questions_for(&owner()).thread(&thread).await?.items,
         std::slice::from_ref(second)
     );
     // The first answer reserved a run, but the second is still open.
@@ -274,7 +275,7 @@ async fn delegated(store: Arc<dyn Store>, peer: Arc<dyn Store>) -> anyhow::Resul
     let run = RunRef::standalone_child(task.snapshot().await?.instance_id, &first.run_id);
     assert!(rt.run_handle(&run).withdraw_approval(first).await?);
     assert_eq!(
-        rt.questions_for(&thread, &owner()).await?,
+        rt.questions_for(&owner()).thread(&thread).await?.items,
         std::slice::from_ref(second)
     );
     assert_eq!(task.snapshot().await?.status, TaskStatus::WaitingInput);
@@ -358,7 +359,7 @@ async fn race(store: Arc<dyn Store>, peer: Arc<dyn Store>) -> anyhow::Result<()>
         withdrawn
     );
     assert_eq!(
-        rt.questions_for(&thread, &curator).await?,
+        rt.questions_for(&curator).thread(&thread).await?.items,
         std::slice::from_ref(second)
     );
     let next = remote
@@ -409,7 +410,7 @@ async fn an_approval_only_dispatch_can_resume_after_both_policies_change() -> an
         )
         .await?;
     assert_eq!(job.wait().await?.status, DispatchStatus::WaitingInput);
-    let offered = rt.questions_for(&thread, &owner()).await?;
+    let offered = rt.questions_for(&owner()).thread(&thread).await?.items;
     let (first, second) = cards(&offered);
     let run = RunRef::new(&thread, &first.run_id);
     let handle = rt.run_handle(&run);
@@ -736,7 +737,7 @@ async fn unobserved_pause(
     let rt = build(peer).build().await?;
     let reopened = rt.run_handle(&run);
     assert_eq!(
-        rt.questions_for(&thread, &owner()).await?,
+        rt.questions_for(&owner()).thread(&thread).await?.items,
         std::slice::from_ref(open)
     );
     rt.answer(&thread, [Answer::approve(&open.id)], &owner())

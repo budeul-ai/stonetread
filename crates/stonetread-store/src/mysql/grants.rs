@@ -15,6 +15,7 @@ use crate::rules::later;
 /// A remembered approval to write, in the schema's terms.
 pub(super) struct GrantPut<'a> {
     pub agent: &'a str,
+    pub agent_instance: Option<&'a stonetread_core::AgentInstanceId>,
     pub key: &'a str,
     /// '' for a call without an account.
     pub account: &'a str,
@@ -38,13 +39,14 @@ pub(super) async fn upsert(
     put: GrantPut<'_>,
 ) -> Res<u64> {
     let done = sqlx::query(
-        "INSERT INTO st_grants (agent_key, grant_key, account, account_owner, tool_target, requested_by, any_requester, \
+        "INSERT INTO st_grants (agent_key, agent_instance, grant_key, account, account_owner, tool_target, requested_by, any_requester, \
          scope_id, granted_by, question_id, created_at, expires_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) AS new \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) AS new \
          ON DUPLICATE KEY UPDATE id = LAST_INSERT_ID(st_grants.id), \
          granted_by = new.granted_by, expires_at = new.expires_at, question_id = new.question_id",
     )
     .bind(put.agent)
+    .bind(put.agent_instance.map_or("", stonetread_core::AgentInstanceId::as_str))
     .bind(put.key)
     .bind(put.account)
     .bind(rows::author_column(put.account_owner))
@@ -65,13 +67,19 @@ pub(super) async fn upsert(
 pub(super) async fn find_grant(store: &MysqlStore, lookup: &GrantLookup) -> Res<Option<Grant>> {
     let sql = format!(
         "SELECT {GRANT_COLUMNS} FROM st_grants g \
-         WHERE g.agent_key = ? AND g.grant_key = ? AND g.account = ? AND g.account_owner = ? AND g.tool_target = ? \
+         WHERE g.agent_key = ? AND g.agent_instance = ? AND g.grant_key = ? AND g.account = ? AND g.account_owner = ? AND g.tool_target = ? \
            AND g.requested_by IN (?, '') AND g.grant_scope IN ((SELECT id FROM st_execution_scopes WHERE scope_key = ?), 0) AND g.live = 1 \
            AND (g.expires_at IS NULL OR g.expires_at > UTC_TIMESTAMP(6) + INTERVAL ? MICROSECOND) \
          ORDER BY g.grant_scope DESC, g.requested_by DESC LIMIT 1"
     );
     let found = sqlx::query(AssertSqlSafe(sql))
         .bind(lookup.agent.as_str())
+        .bind(
+            lookup
+                .agent_instance
+                .as_ref()
+                .map_or("", stonetread_core::AgentInstanceId::as_str),
+        )
         .bind(lookup.key.as_str())
         .bind(lookup.account.as_deref().unwrap_or_default())
         .bind(rows::author_column(lookup.account_owner.as_ref()))
@@ -123,6 +131,10 @@ pub(super) async fn grants(store: &MysqlStore, query: &GrantQuery) -> Res<Vec<Gr
     if let Some(agent) = &query.agent {
         condition.push_str(" AND g.agent_key = ?");
         binds.push(agent.to_string());
+    }
+    if let Some(id) = &query.agent_instance {
+        condition.push_str(" AND g.agent_instance = ?");
+        binds.push(id.to_string());
     }
     if let Some(thread) = &query.thread {
         condition.push_str(
@@ -185,6 +197,7 @@ pub(super) async fn put_grant(store: &MysqlStore, grant: NewGrant) -> Res<Grant>
             now,
             GrantPut {
                 agent: grant.agent.as_str(),
+                agent_instance: grant.agent_instance.as_ref(),
                 key: &grant.key,
                 account: grant.account.as_deref().unwrap_or_default(),
                 account_owner: grant.account_owner.as_ref(),
@@ -241,7 +254,8 @@ pub(super) async fn revoke_grant(store: &MysqlStore, grant_id: GrantId, by: &Aut
 
 /// Whether a remembered approval is live by the store's clock (S3), read in the statement
 /// that starts the call.
-pub(super) const LIVE_GRANT: &str = "EXISTS (SELECT 1 FROM st_grants g WHERE g.id = ? \
+pub(super) const LIVE_GRANT: &str = "EXISTS (SELECT 1 FROM st_grants g JOIN st_runs r ON r.id = ? \
+     WHERE g.id = ? AND g.agent_instance = CONVERT(COALESCE(r.request->>'$.agent_instance', '') USING ascii) COLLATE ascii_bin \
      AND g.account = ? AND g.account_owner = ? AND g.tool_target = ? \
      AND ((st_tool_calls.account IS NULL AND st_tool_calls.account_owner IS NULL AND st_tool_calls.tool_target IS NULL) \
           OR (st_tool_calls.account <=> ? AND st_tool_calls.account_owner <=> ? AND st_tool_calls.tool_target <=> ?)) \

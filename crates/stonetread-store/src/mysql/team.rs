@@ -19,6 +19,27 @@ fn team_row((root, thread, version, active, Json(state)): Row) -> TeamRecord {
     }
 }
 
+pub(super) async fn active_roots(store: &MysqlStore, roots: Vec<&str>) -> Res<Vec<TeamRecord>> {
+    if roots.is_empty() {
+        return Ok(Vec::new());
+    }
+    let sql = format!(
+        "SELECT CONVERT(root_key USING utf8mb4), CONVERT(thread_key USING utf8mb4), \
+        revision, active, state FROM st_agent_teams WHERE active=1 AND root_key IN ({})",
+        super::tx::marks(roots.len())
+    );
+    let mut query = sqlx::query_as::<_, Row>(sqlx::AssertSqlSafe(sql));
+    for root in super::tx::padded(roots) {
+        query = query.bind(root);
+    }
+    Ok(query
+        .fetch_all(&store.pool)
+        .await?
+        .into_iter()
+        .map(team_row)
+        .collect())
+}
+
 impl TeamStore for MysqlStore {
     fn team<'a>(&'a self, root: &'a str) -> StoreFuture<'a, Option<TeamRecord>> {
         Box::pin(async move {
@@ -167,8 +188,9 @@ async fn authorize_writer(
         tx.run(&origin.run_id).await?
     } else {
         use super::rows::{RUN_COLUMNS, run_row};
-        // A private turn must belong to this room. For a distinct
-        // foreground conversation also lock and check its tombstone.
+        // A private team turn must belong to this room. A foreground
+        // writer locks its own open scope. Only initial launches can
+        // originate in an independent journal (see foreground_writer).
         let sql = format!(
             "SELECT {RUN_COLUMNS} FROM st_runs r JOIN st_execution_scopes t ON t.id=r.scope_id \
                      WHERE t.scope_key=? AND r.run_key=? AND (t.parent_scope_id=? OR \
@@ -178,7 +200,7 @@ async fn authorize_writer(
             .bind(origin.scope.storage_key())
             .bind(origin.run_id.as_str())
             .bind(tx.scope.id)
-            .bind(origin.conversation_id().is_some())
+            .bind(origin.conversation_id().is_some() || record.version == 0)
             .fetch_optional(&mut *tx.conn)
             .await?;
         row.as_ref().map(run_row).transpose()?
@@ -318,7 +340,7 @@ async fn admit(
                 .bind(&link.instance)
                 .fetch_optional(&mut *tx.conn)
                 .await?;
-        crate::checks::team_owner(&link, &request.run_id, owner.as_deref())?;
+        crate::checks::team_owner(&link, &request, owner.as_deref())?;
         request::request_in(&mut tx, request, plan).await.map(Some)
     }
     .await;
