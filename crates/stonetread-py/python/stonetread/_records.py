@@ -12,18 +12,21 @@ from __future__ import annotations
 import datetime
 import json
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import KW_ONLY, dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, NotRequired, TypedDict
 
 if TYPE_CHECKING:
     from ._errors import StoneTreadError
-    from ._native import OutputSpeed, Pause, RunHandle, VerifiedToolResult, ToolTarget, ToolConnection
+    from ._native import Collaboration, OutputSpeed, Pause, RunHandle, VerifiedToolResult, ToolTarget, ToolConnection
 
 __all__ = [
     "AcceptedMessage",
     "Activity",
     "AguiRunOptions",
     "Author",
+    "BackgroundAccess",
+    "BackgroundRequest",
+    "BackgroundStart",
     "Call",
     "CallOrigin",
     "ChatMessage",
@@ -66,6 +69,7 @@ __all__ = [
     "TaskInputReceipt",
     "TaskNode",
     "TaskObservation",
+    "TaskOrigin",
     "TaskPlan",
     "TaskSnapshot",
     "TaskSource",
@@ -324,10 +328,68 @@ class TeamLink:
 
 @dataclass(frozen=True, slots=True)
 class TaskSource:
-    """The root task's original user message in the shared conversation."""
+    """Verified user message position in its owning conversation."""
 
     message_id: str
     seq: int
+
+
+@dataclass(frozen=True, slots=True)
+class TaskOrigin:
+    """The original request and the exact foreground run and call that launched a private task.
+
+    source identifies one verified input in the run's conversation when unambiguous.
+    The task's destination can be a different conversation.
+    """
+
+    request: RunRef
+    run: RunRef
+    tool_call_id: str
+    source: TaskSource | None
+    lead: str
+    launcher: str
+
+
+@dataclass(frozen=True, slots=True)
+class BackgroundRequest:
+    """A model-proposed action. Only the host may select the destination and limits."""
+
+    origin: TaskOrigin
+    requested_by: Author
+    request_id: str
+    action: Literal["start", "list", "inspect", "steer", "cancel"]
+    instruction: str | None = None
+    task_id: str | None = None
+    agent: str | None = None
+    message: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class BackgroundAccess:
+    """Permit one listing, inspection or control action in this conversation."""
+
+    thread: str
+
+
+@dataclass(frozen=True, slots=True)
+class BackgroundStart:
+    """Authorize one private root. An omitted instruction preserves the proposal.
+
+    Choose a stable request_id for a stricter per-input limit, or keep the
+    runtime's call identity. No publishing or remembered grants are enabled.
+    """
+
+    thread: str
+    agent: str
+    _: KW_ONLY
+    instruction: str | None = None
+    request_id: str | None = None
+    reply_to: int | None = None
+    inherit_context: bool = False
+    refuse_questions: bool = False
+    skills: Sequence[str] = ()
+    task_timeout: float | datetime.timedelta | None = None
+    subtree_limits: Mapping[str, Collaboration] | None = None
 
 
 @dataclass(frozen=True, slots=True)

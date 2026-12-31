@@ -73,6 +73,10 @@ impl PySpec {
         self.0.key.as_str()
     }
     #[getter]
+    fn background_agent(&self) -> Option<&str> {
+        self.0.background_agent.as_ref().map(AgentKey::as_str)
+    }
+    #[getter]
     fn instructions(&self) -> &str {
         &self.0.instructions
     }
@@ -378,7 +382,8 @@ struct PyAgentCatalog(AgentCatalog);
 #[pymethods]
 impl PyAgentCatalog {
     #[new]
-    #[pyo3(signature=(*,tools=None,toolsets=None,skills=None,skill_only=None,models=None,toolset_providers=None))]
+    #[allow(clippy::too_many_arguments)] // Keyword-only registrations mirror the public catalog builder.
+    #[pyo3(signature=(*,tools=None,toolsets=None,skills=None,skill_only=None,models=None,toolset_providers=None,background_agents=None))]
     fn new(
         py: Python<'_>,
         tools: Option<&Bound<'_, PyAny>>,
@@ -387,8 +392,14 @@ impl PyAgentCatalog {
         skill_only: Option<&Bound<'_, PyAny>>,
         models: Option<&Bound<'_, PyDict>>,
         toolset_providers: Option<&Bound<'_, PyDict>>,
+        background_agents: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         let mut catalog = AgentCatalog::builder();
+        if let Some(agents) = background_agents {
+            for key in convert::strings(agents, "background_agents")? {
+                catalog = catalog.background_agent(key);
+            }
+        }
         if let Some(tools) = tools {
             for item in tools.try_iter()? {
                 catalog = catalog.tool(tool_from_py(&item?)?);
@@ -576,6 +587,12 @@ fn layer_from_py(obj: &Bound<'_, PyAny>) -> PyResult<AgentLayer> {
                 hook: Hook::method_or_callable(&item, "before_run", "context_source")?,
             })
         };
+    }
+    if let Some(key) = obj
+        .getattr("background_agent")?
+        .extract::<Option<String>>()?
+    {
+        layer = layer.background_agent(key);
     }
     if let Some(model) = obj.getattr("model")?.extract::<Option<String>>()? {
         layer = layer.model(model);

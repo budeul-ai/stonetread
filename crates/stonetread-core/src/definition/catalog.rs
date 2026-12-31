@@ -4,8 +4,8 @@ use super::{
     narrow::Narrowed,
 };
 use crate::{
-    Agent, AgentBuilder, Author, ContextSource, DataMap, Instruction, IntoTool, ModelParams,
-    ResolveError, RunStart, Skill, SkillToolset, Subagent, Tool, ToolGroup, Toolset,
+    Agent, AgentBuilder, AgentKey, Author, ContextSource, DataMap, Instruction, IntoTool,
+    ModelParams, ResolveError, RunStart, Skill, SkillToolset, Subagent, Tool, ToolGroup, Toolset,
 };
 use futures::{
     FutureExt,
@@ -78,6 +78,7 @@ pub struct AgentLayer {
     sets: Vec<Set>,
     skills: Vec<Skill>,
     sources: Vec<Arc<dyn ContextSource>>,
+    background_agents: Vec<AgentKey>,
     model: Option<String>,
     params: Option<ModelParams>,
 }
@@ -105,6 +106,12 @@ impl AgentLayer {
         self.sources.push(Arc::new(v));
         self
     }
+    /// Bind a host-approved lead for this assembly. It need not be selectable
+    /// in a shared definition. A conflicting declaration fails at build time.
+    pub fn background_agent(mut self, lead: impl Into<AgentKey>) -> Self {
+        self.background_agents.push(lead.into());
+        self
+    }
     pub fn model(mut self, v: impl Into<String>) -> Self {
         self.model = Some(v.into());
         self
@@ -116,6 +123,9 @@ impl AgentLayer {
     #[must_use]
     pub fn apply(self, mut b: AgentBuilder) -> AgentBuilder {
         b.add_sources(self.sources);
+        for key in self.background_agents {
+            b = b.background_agent(key);
+        }
         if let Some(m) = self.model {
             b = b.model(m);
         }
@@ -141,6 +151,7 @@ struct Entries {
     skills: BTreeMap<String, SkillToolset>,
     skill_only: BTreeSet<String>,
     models: BTreeMap<String, ModelRef>,
+    background_agents: BTreeSet<AgentKey>,
 }
 /// Implementations that an agent definition can select by name.
 /// Store the definitions and their revisions in [`super::AgentStore`].
@@ -222,6 +233,19 @@ impl AgentCatalogBuilder {
                     .boxed()
             })),
         )
+    }
+    /// Allow definitions to select this logical background lead. Registration
+    /// is independent of the runtime's model-initiated task admission policy.
+    pub fn background_agent(mut self, lead: impl Into<AgentKey>) -> Self {
+        let key = lead.into();
+        if key.validate().is_err() || !self.entries.background_agents.insert(key) {
+            self.errors.push(AgentIssue {
+                path: "background_agent".into(),
+                code: "INVALID_REGISTRATION".into(),
+                message: "duplicate or invalid background lead".into(),
+            });
+        }
+        self
     }
     pub fn model(
         mut self,
@@ -350,6 +374,7 @@ impl AgentCatalog {
             .collect();
         CatalogInventory {
             models: &entries.models,
+            background_agents: &entries.background_agents,
             tools,
             skills,
             toolsets,
@@ -367,6 +392,14 @@ impl AgentCatalog {
                 });
             }
         };
+        if let Some(lead) = &s.background_agent {
+            check(
+                self.0.background_agents.contains(lead),
+                "background_agent".into(),
+                "UNKNOWN_AGENT",
+                lead.as_str(),
+            );
+        }
         for (i, r) in s.tools.iter().enumerate() {
             check(
                 self.0.tools.contains_key(r.name()) && !self.0.skill_only.contains(r.name()),
@@ -480,6 +513,9 @@ impl AgentCatalog {
             .params((&s.params).into());
         uses.model = Some(model);
         uses.tools.clear();
+        if let Some(lead) = &s.background_agent {
+            b = b.background_agent(lead.clone());
+        }
         if let Some(n) = &s.name {
             b = b.name(n);
         }
@@ -804,7 +840,8 @@ fn validate_limits(s: &AgentSpec, uses: &AgentResources) -> SpecResult<()> {
         });
         let builtin = (matches!(name.as_str(), "read_skill" | "read_skill_file")
             && !s.skills.is_empty())
-            || (name == "delegate_task" && !s.subagents.is_empty());
+            || (name == "delegate_task" && !s.subagents.is_empty())
+            || (s.background_agent.is_some() && crate::agent::is_background_tool(name));
         if !uses.tools.contains(name) && !remote && !builtin {
             return Err(AgentSpecError::one(
                 format!("tool_call_limits.{name}"),

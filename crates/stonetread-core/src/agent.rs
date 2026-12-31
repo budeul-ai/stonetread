@@ -105,6 +105,7 @@ impl Agent {
     pub fn builder(key: impl Into<AgentKey>) -> AgentBuilder {
         AgentBuilder {
             skill_only: BTreeSet::new(),
+            conflicting_lead: false,
             agent: Self {
                 tool_only: false,
                 definition_revision: None,
@@ -493,6 +494,7 @@ impl fmt::Debug for SkillToolset {
 /// Builds an [`Agent`]; [`build`](Self::build) checks it.
 #[derive(Clone)]
 pub struct AgentBuilder {
+    conflicting_lead: bool,
     skill_only: BTreeSet<String>,
     agent: Agent,
 }
@@ -513,7 +515,13 @@ impl AgentBuilder {
     /// this agent itself. Synchronous `delegate_task` remains available.
     #[must_use]
     pub fn background_agent(mut self, lead: impl Into<AgentKey>) -> Self {
-        self.agent.background_lead = Some(lead.into());
+        let lead = lead.into();
+        self.conflicting_lead |= self
+            .agent
+            .background_lead
+            .as_ref()
+            .is_some_and(|key| key != &lead);
+        self.agent.background_lead = Some(lead);
         self
     }
 
@@ -743,6 +751,11 @@ impl AgentBuilder {
     /// policy breaks its rules, or a sub-agent has a bad key, no description, one longer than
     /// 1,024 characters, a timeout outside 1 s to 24 h, or the key of another sub-agent.
     pub fn build(self) -> Result<Agent> {
+        if self.conflicting_lead {
+            return Err(Error::invalid_argument(
+                "conflicting background agent bindings",
+            ));
+        }
         let mut agent = self.agent;
         agent.key.validate()?;
         agent.check_model()?;
@@ -825,6 +838,13 @@ impl AgentBuilder {
     }
 }
 
+pub(crate) fn is_background_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "start_task" | "list_tasks" | "steer_task" | "cancel_task"
+    )
+}
+
 /// Each sub-agent on its own, no key twice, and none of the agent's own tools under the name of
 /// the tool that hands the tasks out: an agent with sub-agents gets that tool from the framework
 /// (subagents.md "선언"). A toolset's and a client's tools are known only when a run is put
@@ -832,12 +852,7 @@ impl AgentBuilder {
 fn check_subagents(agent: &Agent) -> Result<()> {
     if let Some(key) = &agent.background_lead {
         key.validate()?;
-        if let Some(tool) = agent.tools.iter().find(|t| {
-            matches!(
-                t.name(),
-                "start_task" | "list_tasks" | "steer_task" | "cancel_task"
-            )
-        }) {
+        if let Some(tool) = agent.tools.iter().find(|t| is_background_tool(t.name())) {
             return Err(Error::invalid_argument(format!(
                 "tool `{}` is reserved for background work",
                 tool.name()
@@ -981,6 +996,7 @@ impl fmt::Debug for AgentBuilder {
         f.debug_struct("AgentBuilder")
             .field("agent", &self.agent)
             .field("skill_only", &self.skill_only)
+            .field("conflicting_lead", &self.conflicting_lead)
             .finish()
     }
 }

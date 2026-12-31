@@ -41,7 +41,7 @@ pub async fn r2_asking_again_with_an_existing_run_id_returns_that_run_and_stores
     h: &Harness,
 ) {
     let mut first = new_run("t-1", "r-1", AGENT, Some(KIM));
-    first.messages.push(said("m-1", "안녕"));
+    first.messages.push(said("m-1", "안녕").author(KIM));
     h.store.request_run(first, &quiet).await.unwrap();
     let recorder = Recorder::default();
     let plan = recorder.news();
@@ -49,6 +49,8 @@ pub async fn r2_asking_again_with_an_existing_run_id_returns_that_run_and_stores
     again.messages.push(said("m-2", "또"));
     let accepted = h.store.request_run(again, &plan).await.unwrap();
 
+    let input = accepted.run.request.source.as_ref().expect("caller input");
+    assert_eq!((input.message_id.as_str(), input.seq), ("m-1", 1));
     assert_eq!(accepted.how, RequestOutcome::Existing);
     assert_eq!(accepted.run.run_id, RunId::from("r-1"));
     none(&accepted.stored);
@@ -62,12 +64,16 @@ pub async fn r2_asking_again_with_an_existing_run_id_returns_that_run_and_stores
 /// run, and its messages are stored. Check group 3 (one queued run per thread, agent,
 /// requester).
 pub async fn r3_a_second_request_of_the_same_agent_and_requester_is_absorbed(h: &Harness) {
-    queued(h, "t-1", "r-1", AGENT, Some(KIM)).await;
+    let mut first = new_run("t-1", "r-1", AGENT, Some(KIM));
+    first.messages.push(said("m-0", "첫 요청").author(KIM));
+    let queued = h.store.request_run(first, &quiet).await.unwrap();
+    assert!(queued.run.request.source.is_some());
     let mut second = new_run("t-1", "r-2", AGENT, Some(KIM));
     second.run_id_given = false;
-    second.messages.push(said("m-1", "하나 더"));
+    second.messages.push(said("m-1", "하나 더").author(KIM));
     let accepted = h.store.request_run(second, &quiet).await.unwrap();
 
+    assert!(accepted.run.request.source.is_none());
     assert_eq!(accepted.how, RequestOutcome::Absorbed);
     assert_eq!(accepted.run.run_id, RunId::from("r-1"));
     assert_eq!(accepted.stored.len(), 1);

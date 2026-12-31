@@ -95,6 +95,65 @@ Agent를 해석하거나 문맥을 추가할 때 `start.team`으로 이 실행�
 
 `agui.subscribe_task(runtime, thread, task_id, by=owner, after=cursor)`는 [한 작업의 비공개 기록](collaboration.md#task-events)을 읽는 `Stream[Frame]`을 반환한다. 처음에는 `after`를 생략한다. 대화 구독과 달리 현재 상태를 재구성하지 않는다. `await stream.open()`에서 잘못된 작업이나 보존 범위를 벗어난 커서가 확인되면 `InvalidArgumentError`가 발생한다. 읽기 취소 후 같은 스트림에서 다음 프레임을 받을 수 있다. 더 읽지 않을 때는 `await stream.aclose()`로 닫는다.
 
+## 대화에서 독립 업무 시작하기 {#background-tasks}
+
+[도서관 예제](../../examples/handbook/python/library-chat.py)는 [Rust와 같은 YAML](../../examples/handbook/fixtures/library-chat.yaml)을 읽어 판본 1을 발행한다. `subagents`는 대화 중 결과를 기다리는 `delegate_task` 후보이고 `background_agent`는 비공개 Task를 맡길 논리 이름 하나다.
+
+```python
+from stonetread import AgentCatalog, AgentSpec
+from stonetread.task import BackgroundRequest, BackgroundStart
+
+catalog = AgentCatalog(models={"desk": ("scripted", "chat")}, background_agents=["research"])
+spec = AgentSpec.from_yaml("""
+key: librarian
+model: desk
+instructions: Help visitors.
+background_agent: research
+""")
+assert catalog.check(spec)["background_agent"] == "research"
+
+def authorize(request: BackgroundRequest) -> BackgroundStart | None:
+    origin = request.origin
+    if request.action != "start" or request.requested_by != "visitor":
+        return None
+    if origin.run.thread_id != "desk" or origin.launcher != "librarian" or origin.lead != "research":
+        return None
+    return BackgroundStart("desk", "research", instruction="Check the public catalog only.", task_timeout=60)
+```
+
+- `AgentCatalog(background_agents=...)`에 정의에서 선택할 이름을 등록한다. 편집기는 `catalog.inventory()["background_agents"]`를 조회한다. 신뢰하는 앱에서 실행 시 선택할 때는 `source_layer`로 `AgentLayer(background_agent="research")`를 준다. 정의에 이미 지정한 대상을 레이어에서 중복 지정하지 않는다. `agent_policy`는 `resources["background_agent"]`로 선택과 변경을 검사한다.
+- 발행한 Agent에는 `Runtime(background_task_policy=authorize, ...)`를 별도로 설정한다. 고정 Agent의 기존 고정 리더 등록은 그대로 동작한다. 동적 실행 키의 협업 한도는 `task_leads`나 `task_lead_policy`에서 별도로 확인한다. 이 한도를 지정하는 것만으로는 모델의 시작 요청을 허용하지 않는다.
+- 인증한 요청자의 일반 대화에서만 `start_task`, `list_tasks`, `steer_task`, `cancel_task`를 제공한다. 대화 없는 Run, 동기 위임을 받은 자식, Task 내부와 순차 실행 단계에는 제공하지 않는다.
+
+### 접수와 제어 시 권한 검사
+
+`BackgroundRequest`는 서버가 확인한 `requested_by`, 호출별 `request_id`, 호출 출처 `origin`과 `action`을 전달한다. 앱은 아래 결정을 반환하거나 `None`으로 거절한다. 비동기 함수도 가능하다. SDK가 최초 저장 직전에 다시 검사하므로 정책 함수는 같은 입력에서 권한이 유지되면 같은 결정을 돌려주고, 호출 자체로 변경을 수행하지 않는다.
+
+| `action` | 검사할 값과 반환값 |
+|---|---|
+| `start` | 모델의 `instruction`은 제안이다. 허용한 목적과 금지 조건을 반영해 `BackgroundStart(thread, agent, instruction=...)`를 반환한다. 생략한 지시문은 제안 원문을 사용한다. |
+| `list` | 현재 요청자가 접근할 수 있는 표시 대화에만 `BackgroundAccess(thread)`를 반환한다. |
+| `inspect` | 목록에 넣을 각 루트의 `task_id`와 실제 리더 `agent`를 검사한다. 허용하는 항목에만 같은 대화의 `BackgroundAccess`를 반환한다. |
+| `steer`, `cancel` | 해당 `task_id`와 실제 루트 `agent` 및 추가 지시의 `message`를 확인한다. 허용하는 조작에만 `BackgroundAccess(thread)`를 반환한다. |
+
+`BackgroundStart`에는 앱이 선택한 `skills`, `subtree_limits`, `task_timeout`, `refuse_questions`, `inherit_context`, `reply_to`를 줄 수 있다. 표시 대화에서 허용한 원문 순번만 `reply_to`로 사용한다. 실행과 결과는 기본적으로 비공개이며 도구 승인·전송 시 현재 권한 검사가 따로 필요하다. 같은 요청의 서로 다른 도구 호출도 하나의 루트로 제한하려면 인증한 요청자와 원 의뢰에 고유하고 재시도에 안정적인 `request_id`를 앱에서 지정한다.
+
+### 재시작 후 원 의뢰 찾기
+
+[두 열람실 예제](../../examples/handbook/python/library-origins.py)는 두 업무가 역순으로 끝난 뒤 저장소를 다시 열어 연결을 확인한다. 원래 대화와 표시 대화 양쪽의 현재 열람 권한을 확인한 뒤 아래 메서드를 호출한다.
+
+```python
+roots = await runtime.run_handle(request_ref).launched_tasks(display_thread, by=owner)
+for root in roots:
+    origin = await root.origin(by=owner)
+    if origin and origin.source:
+        print(origin.request.run_id, origin.source.message_id)
+```
+
+`TaskOrigin.request`는 승인 후 이어진 실행까지 묶는 최초 요청, `run`과 `tool_call_id`는 실제로 업무를 시작한 실행과 호출이다. `launcher`는 요청한 Agent, `lead`는 선언된 논리 이름이다. 원 대화 입력이 하나로 확정될 때만 `source`에 메시지 ID와 순번이 있다. 앱이 직접 접수한 Task는 `origin()`에서 `None`을 받는다.
+
+대화의 접수 답변, 루트 완료, 외부 서비스 반영 확인을 구분한다. `task_observers`에서 최신 권한과 공개 범위, 필요한 외부 증거를 확인한 뒤 공개를 허용한 결과만 `await root.publish_result(by=owner)`로 게시한다. 재전달에도 같은 `root.result_message_id`를 사용한다.
+
 ## 독립 Task와 하위 Agent의 도구 승인
 
 `await rt.start_task(thread, agent, message, by=owner)`는 `Message.user(..., id=...)`와 비공개 업무를 함께 접수한다. 문자열 지시에는 `request_id`를 명시한다. 두 형태 모두 필요한 키워드만 선택한다. [회의실 예제](../../examples/handbook/python/runtime-tasks.py)에서 첫 업무만 공개 대화를 읽고 결과를 자동 게시한다.

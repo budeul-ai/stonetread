@@ -33,6 +33,7 @@ class AgentResources(TypedDict):
     preloaded_skills: list[str]
     skills: list[str]
     subagents: list[str]
+    background_agent: str | None
 
 
 class ToolSelection(TypedDict):
@@ -84,3 +85,4 @@ class CatalogInventory(TypedDict):
     tools: list[_CatalogTool]
     skills: list[_CatalogSkill]
     toolsets: list[_CatalogToolset]
+    background_agents: list[str]

@@ -148,6 +148,7 @@ async def test_runtime_forwards_every_native_setting() -> None:
         "agents": [agent],
         "task_leads": {"dynamic": Collaboration(max_tasks=1)},
         "task_lead_policy": lambda thread, key, by: None,
+        "background_task_policy": lambda request: None,
         "agent_resolver": lambda start: agent,
         "catalog": None,
         "agent_source": None,

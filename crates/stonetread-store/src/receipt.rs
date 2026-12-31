@@ -486,7 +486,9 @@ impl ResponseInput {
             return Ok(None);
         }
         crate::checks::new_run(&self.request)?;
-        Ok(Some(self.request.clone()))
+        let mut run = self.request.clone();
+        run.request.source = crate::rules::input_source(run.requested_by.as_ref(), &input.messages);
+        Ok(Some(run))
     }
 
     /// Collect the evidence needed to verify the accepted input. Only one prior

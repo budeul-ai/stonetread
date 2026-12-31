@@ -10,6 +10,8 @@ use stonetread::{
 use crate::convert::{self, Record};
 use crate::errors;
 
+pub(crate) mod background;
+
 /// Opt-in task tools and limits for one tree, checked when the parent agent is built.
 #[pyclass(frozen, module = "stonetread", eq, name = "Collaboration")]
 #[derive(PartialEq)]
@@ -109,6 +111,21 @@ impl PyTaskHandle {
     fn wait<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let task = self.inner.clone();
         errors::coroutine(py, async move { Ok(task.wait().await?) }, snapshot_to_py)
+    }
+
+    /// The authenticated foreground origin, or None for an explicit submission.
+    #[pyo3(signature = (*, by))]
+    fn origin<'py>(&self, py: Python<'py>, by: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+        let task = self.inner.clone();
+        let by = convert::author(by, "by")?;
+        errors::coroutine(
+            py,
+            async move { Ok(task.origin(&by).await?) },
+            |py, origin| match origin {
+                Some(origin) => background::origin_to_py(py, &origin),
+                None => Ok(py.None().into_bound(py)),
+            },
+        )
     }
 
     /// Return this requester's task and subtree totals after checking thread access.

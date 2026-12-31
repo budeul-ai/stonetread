@@ -56,15 +56,10 @@ pub(super) fn request_run(
 
 pub(super) fn request_in(
     tx: &mut Tx<'_>,
-    request: NewRun,
+    mut request: NewRun,
     plan: EventPlan<'_>,
 ) -> Result<RunRequested> {
-    let admission = request
-        .scope
-        .standalone_root()
-        .filter(|root| **root == request.run_id)
-        .map(|_| standalone_admission(&request))
-        .transpose()?;
+    let admission = standalone_admission(&request)?;
     // R2: asking again with a run id the thread has attaches to that run.
     if let Some(existing) = tx.rows.run(&request.run_id) {
         if let Some(admission) = admission {
@@ -82,28 +77,33 @@ pub(super) fn request_in(
         tx.rows.admission = admission;
     }
     // R5.
-    let starts_after = match &request.starts_after {
-        Some(after) => Some(waited_for(tx, after)?),
-        None => None,
-    };
+    let starts_after = request
+        .starts_after
+        .as_ref()
+        .map(|id| waited_for(tx, id))
+        .transpose()?;
+    let single = request.scope.conversation_id().is_some() && request.messages.len() == 1;
     let mut stored = Vec::new();
     for message in request.messages {
         stored.extend(tx.store_message(message, None)?);
     }
+    if single {
+        request.request.source = crate::rules::input_source(request.requested_by.as_ref(), &stored);
+    }
     let requested_by = request.requested_by.as_ref().map(id_only);
-    let queued = if admission.is_none() {
-        tx.rows
-            .queued_run_of(&request.agent, requested_by.as_ref())
-            .map(|run| run.run_id.clone())
-    } else {
-        None
-    };
+    let queued = admission
+        .is_none()
+        .then(|| tx.rows.queued_run_of(&request.agent, requested_by.as_ref()))
+        .flatten()
+        .map(|run| run.run_id.clone());
     let (how, run_id) = if let Some(queued) = queued {
         // R3: the queued run of the same agent and requester takes the request.
         validate_dependency(tx, &queued, starts_after.as_ref())?;
         let Some(run) = tx.rows.run_mut(&queued) else {
             return Err(Error::store("the queued run went missing"));
         };
+        // Two admissions share one model turn. Neither message is authoritative alone.
+        run.request.source = None;
         for skill in &request.request.skills {
             if !run.request.skills.contains(skill) {
                 run.request.skills.push(skill.clone());

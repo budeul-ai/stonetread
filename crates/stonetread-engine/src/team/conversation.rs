@@ -239,7 +239,7 @@ pub(super) fn completed_text(task: &TaskSnapshot) -> Result<&str> {
         .ok_or_else(|| invalid("task has no completed result"))
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(super) enum TaskInput {
     Instruction(String, String),
     Question(Box<Message>),
@@ -286,6 +286,8 @@ pub(super) fn verify_replay(original: &Team, candidate: &Team, root: &str) -> Re
     if old.agent != new.agent
         || old.instruction != new.instruction
         || original.by.id() != candidate.by.id()
+        || original.launched_by != candidate.launched_by
+        || original.origin != candidate.origin
         || original.question_hash != candidate.question_hash
         || options != candidate.options
     {

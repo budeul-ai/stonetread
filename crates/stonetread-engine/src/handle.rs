@@ -64,7 +64,7 @@ impl RunHandle {
         }
     }
 
-    fn engine(&self) -> crate::Engine {
+    pub(crate) fn engine(&self) -> crate::Engine {
         crate::Engine {
             inner: self.inner.clone(),
         }

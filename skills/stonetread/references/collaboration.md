@@ -13,6 +13,10 @@ Check who may read the thread and use the selected agent. Enable the role as a t
 
 Replays use the same requester, thread, agent, question or instruction, key and options. Do not restart a task because a watcher disconnected. Check pending questions, tool outcomes and the final status. Use `publish_result` only for a result that everyone in the destination may read.
 
+## Model-initiated tasks
+
+Use `background_agent` to offer the existing conversation commands. For published roles or dynamic leads, add `background_task_policy`. Resolve the trusted requester, origin, logical lead and current permissions before selecting a private task request. The SDK checks this decision again before admission. Use a stable input key to cap duplicate calls at one root. Leading a dynamic task also requires `task_lead_policy` or a registered lead. Filter listings and authorize each targeted command against the actual stored lead. Keep task completion, publication and confirmation of external effects separate.
+
 ## Enable collaboration
 
 Register allowed subagents with meaningful descriptions. The model can select `spawn_agent`, `wait_agent` and `followup_task` when the lead's collaboration configuration permits them.

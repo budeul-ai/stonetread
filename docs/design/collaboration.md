@@ -18,7 +18,7 @@
 
 ## 일반 대화에서 팀 시작하기
 
-일반 대화에서 `delegate_task`와 독립 조사 중 하나를 모델이 고르게 하려면 대화 Agent에 `background_agent`를 지정한다. 지시문에는 바로 결과를 써야 하는 일과 별도 팀으로 진행할 일의 기준을 적는다. 등록된 팀 리더만 지정할 수 있고, 같은 Agent 키를 두 역할에 쓸 수도 있다.
+일반 대화에서 `delegate_task`와 독립 조사 중 하나를 모델이 고르게 하려면 대화 Agent에 `background_agent`를 지정한다. 지시문에는 바로 결과를 써야 하는 일과 별도 팀으로 진행할 일의 기준을 적는다. 고정 설정에서는 `Collaboration`을 켠 등록 리더를 사용한다. 같은 Agent 키를 두 역할에 쓸 수도 있다.
 
 ```rust
 let chat = Agent::builder("chat")
@@ -36,6 +36,44 @@ let research = Agent::builder("research")
 일반 대화 안에서 모델이 `start_task(instruction)`를 부르면 저장을 마친 뒤 작업 ID를 받는다. 이후 대화는 그대로 계속된다. `list_tasks()`는 이 대화에서 같은 요청자와 지정한 리더에 속한 작업의 주소와 상태를 최대 64개까지 보여준다. `steer_task(task_id, message)`와 `cancel_task(task_id)`로 대상을 지정한다. 호출을 재시도할 때 실행 ID와 도구 호출 ID로 같은 작업과 추가 지시를 찾는다. 대화에서 시작한 업무도 독립된 기한과 취소 범위를 갖는다.
 
 이 도구들은 요청자가 명시된 일반 대화에만 제공한다. 동기 자식, 팀 내부, dispatch 단계, 대화 없는 실행에 다시 제공하지 않는다. 대화에서 입력한 지시문과 도구 인자는 해당 대화의 다른 참여자에게도 보인다. 모델 도구로 만든 작업의 결과와 진행 보고는 비공개다. 앱은 [상속과 결과 공개 옵션](task-and-run.md)으로 공개 대화를 복사하거나 완료된 답을 명시적으로 게시할 수 있다.
+
+### 요청마다 실행 권한과 대상 정하기 {#background-authorization}
+
+등록된 고정 리더를 쓰는 대화에서는 별도 콜백이 필요 없다. 발행한 정의에서 `background_agent`를 선택하거나 실행마다 실제 리더를 결정할 때는 `background_task_policy`를 등록한다. 콜백을 등록하면 고정 리더에 대한 모델 명령도 검사한다. 사용자가 직접 시작하는 Task의 `task_lead_policy`만으로는 모델에 동적 배정 권한을 주지 않는다.
+
+| 모델 요청 | 호스트에서 결정할 내용 |
+|---|---|
+| `Start` | 원 요청자와 대화, 원문, 실행 역할과 논리 리더를 검증하고 `BackgroundDecision::start(TaskRequest::new(...))`를 반환한다. 모델 지시문은 제안으로 취급한다. |
+| `List` | 현재 사용자가 볼 수 있는 한 대화방을 `BackgroundDecision::Access(thread)`로 지정한다. |
+| `Inspect` | 해당 요청자와 발신 대화·역할·논리 리더에 속하는 각 루트에서 실제 실행 키와 현재 열람 범위를 검증한다. 거부한 트리는 목록에서 제외한다. |
+| `Steer`, `Cancel` | 저장된 루트의 실행 키와 실제 작업 ID를 검사한다. 새 지시도 허용 범위 안에 있어야 한다. 승인한 방이 원래 소유한 방과 다르면 거부한다. |
+
+동적 실행 키는 `task_lead` 등록 또는 `task_lead_policy`를 추가로 통과해야 한다. 모델이 제출한 신원·대상·권한·기한을 그대로 복사하지 않는다. 호스트는 `TaskRequest`에 Skill, 하위 한도, 시간 제한, 질문 허용 여부를 설정할 수 있다. 문맥은 명시적으로 선택한 경우에만 상속한다. 모델이 시작하는 경로에서는 새 공개 질문 추가, 자동 결과 공개, 대화·자원 동의 재사용을 거절한다. 별도 동의를 받아야 하는 작업에는 [일반 접수](task-and-run.md)와 도구별 승인을 사용한다.
+
+요청 키를 정할 때 `request.request_id`는 모델의 한 도구 호출을 식별한다. 도구 호출이 여러 번이어도 사용자 입력 하나당 한 루트만 허용하려면 대상 대화에서 유일한 원 입력 키를 쓴다. 최초 작업을 저장할 때 발신 Run과 호출 ID를 함께 고정한다. 같은 호출과 같은 선택은 원 작업을 돌려준다. 다른 호출이 그 키를 재사용하면 거절한다. `origin.source`가 없으면 최근 메시지를 임의로 연결하지 않는다.
+
+SDK는 실행 리더와 문맥을 확인한 뒤 저장 직전에 같은 `Start` 정책을 다시 호출한다. 정책은 부수 효과 없이 현재 허용 상태를 확인해야 한다. 선택한 실행 키나 옵션이 달라지면 접수하지 않는다. 이후의 권한 회수는 실행 시점의 Agent 정책과 도구별 전송·승인 검사에도 적용한다.
+
+[Rust 예제](../../examples/handbook/src/bin/background-check.rs)는 모델이 두 번 예약을 제안해도 사용자 요청대로 조회 한 건만 실행한다. [Python 예제](../../examples/handbook/python/library-origins.py)는 발신 대화가 다른 작업을 한 방에 접수하고 재시작 후 결과의 원 요청을 찾는다.
+
+### 모델이 시작한 업무의 원 요청 찾기 {#task-origin}
+
+모델이 대화에서 `start_task`를 호출하면 SDK가 같은 트랜잭션에 루트와 `TaskOrigin`을 기록한다. 앱이 직접 시작한 Task는 `origin`이 없다. 원 요청자의 현재 접근 권한을 두 대화에서 모두 확인한 뒤 다음 API를 사용한다.
+
+| 찾으려는 정보 | Rust | Python |
+|---|---|---|
+| 원 요청이 시작한 루트 전체 | `run.launched_tasks(&room, &by).await?` | `await run.launched_tasks(room, by=by)` |
+| 대기·종료된 Task와 그 자식이 속한 루트의 출처 | `task.origin(&by).await?` | `await task.origin(by=by)` |
+| 호스트가 지정한 요청 키 한 건 | `runtime.task_for_request(&room, key, &by).await?` | `await runtime.task_for_request(room, key, by=by)` |
+
+`room`은 호스트가 지정한 Task 소유 대화다. 별도 모델 대화가 있다면 `origin.run`은 모델이 실제 도구를 호출한 대화와 Run을 나타낸다. `origin.request`는 승인이 이어지기 전의 최초 요청이고, `origin.call`은 도구 호출 ID다. `launcher`는 대화 Agent, `lead`는 허용된 논리 리더다. 실행할 때 호스트가 선택한 실제 리더는 루트의 `snapshot`에서 확인한다.
+
+- `origin.source`에는 모델 대화에서 접수한 요청자 본인의 공개 메시지 ID와 순번이 들어간다. 입력이 여러 건이거나 다른 요청이 합쳐졌다면 비워 둔다. 최근 메시지나 본문 일치로 원 요청을 추정하지 않는다.
+- 표시 방에서 사용자가 이미 쓴 메시지에 연결할 때는 그 방의 검증한 순번을 `TaskRequest::reply_to`에 지정한다. 모델 대화의 순번을 그대로 복사하지 않는다. 이 연결로 대화 내용이나 도구 권한이 넘어가지는 않는다.
+- 작업을 접수한 뒤 도구 응답이 유실되면 원 요청의 핸들로 다시 조회한다. 최초 접수 시 발신 Run의 호출 ID에 루트 키를 같은 트랜잭션으로 고정한다. 워커가 교체된 뒤 목적지나 접수 키가 달라지면 거절한다. `launched_tasks`는 검증된 후속 실행 경로에서 연결된 루트만 직접 찾아 표시 방과 대조한다. 앱에 안정적인 키가 있다면 `task_for_request`가 한 건을 바로 찾는다. 두 조회 모두 업무를 시작하지 않는다.
+- 대화의 접수 답변은 작업 완료를 뜻하지 않는다. `TaskObserver`의 종료 알림에서 결과와 현재 공개 권한을 검사하고 필요한 외부 변경은 서비스 원본에서 확인한다. 공개가 허용된 완료 결과만 `publish_result`로 게시한다. 중복 알림에는 같은 `result_message_id`가 적용된다.
+
+[도서 조회 예제](../../examples/handbook/src/bin/catalogue-origin.rs)는 두 건을 역순으로 끝내도 표시 방의 원 글에 한 번씩만 답한다. [저장소 통합 시험](../../crates/stonetread/tests/task_origin.rs)에서는 승인 중 워커를 바꾸고 같은 결과를 반복 전달한다. [인계 시험](../../crates/stonetread-engine/tests/team_retry.rs)은 Task가 커밋되고 도구 결과는 저장되지 않은 시점에 다른 워커가 원 요청을 찾는지 확인한다.
 
 ## 독립 Task에서 사람의 답을 받기
 

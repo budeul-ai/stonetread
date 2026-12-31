@@ -1,5 +1,10 @@
+constructible_struct_adds_field field AgentSpec.background_agent
 constructible_struct_adds_field field EngineSettings.limits
 constructible_struct_adds_field field EngineSettings.worker
+constructible_struct_adds_field field StoredRunRequest.source
+constructible_struct_adds_field field StoredRunRequest.source
+constructible_struct_adds_field field StoredRunRequest.task_roots
+constructible_struct_adds_field field StoredRunRequest.task_roots
 enum_missing enum stonetread::TaskAction
 enum_missing enum stonetread::prelude::TaskAction
 function_missing function stonetread::agent_resolver_fn

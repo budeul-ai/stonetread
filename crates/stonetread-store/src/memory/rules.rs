@@ -25,6 +25,7 @@ fn carrying_run(tx: &Tx<'_>, asking: &RunRecord) -> RunRecord {
                 // C1: not given, so the engine resolves them when the run starts (those of
                 // the run it continues).
                 client_tools: None,
+                task_roots: std::collections::BTreeMap::new(),
                 ..asking.request.clone()
             },
             tx.now,
@@ -67,6 +68,9 @@ pub(super) fn pick_carrier(tx: &mut Tx<'_>, asking: &RunId) -> Result<Option<Run
             .rows
             .run_mut(&queued)
             .ok_or_else(crate::dispatch::missing)?;
+        if run.continues.as_ref() != Some(&asking.run_id) {
+            run.request.source = None;
+        }
         run.continues = Some(asking.run_id.clone());
         // storage.md "다른 run 뒤에 시작하는 run": the carrying run waits for nothing (O5).
         run.starts_after = None;

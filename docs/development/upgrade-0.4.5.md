@@ -57,6 +57,10 @@ let task = runtime.start_task(request).await?;
 
 연결을 끊은 뒤 Run은 `runtime.run_handle(&run_ref)`로, Task는 `runtime.task_handle(&thread, task_id).await?`로 다시 연다. Run 핸들 생성은 동기 호출이며 저장소를 읽지 않는다. `RunHandle.status`는 `Option<RunStatus>`다. 접수와 진행 조회 때는 `Some`에 당시 상태가 담기고, 식별자로 다시 열면 `None`이다. 정확한 Run의 존재와 상태는 `run.current_status().await?`로 확인한다. 원 요청에서 이어진 현재 Run과 사용량은 `run.progress(&by).await?`로 읽는다. 메시지를 함께 저장할 때는 메시지 ID가 접수 키다. 추가 지시와 승인 응답은 각 실행이 제공하는 별도 연산으로 보낸다.
 
+### 모델이 시작한 Task의 출처
+
+기존 앱은 `RunRequest`와 `TaskRequest`를 그대로 사용한다. 저장소 구현에서 `StoredRunRequest`를 직접 구성할 때는 `source: None`과 빈 `task_roots`로 시작한다. 저장소가 접수한 공개 메시지 한 건의 ID와 순번만 같은 트랜잭션에 기록한다. 이미 저장된 요청에서 출처가 빠져 있으면 최근 대화로 추정하지 않는다. 별도 표시 방을 허용하는 사용자 저장소는 `TeamStore::save_team_for_run`에서 발신 Run과 대상 대화를 함께 검사하고, 최초 호출의 루트 키를 `task_roots`에 같은 트랜잭션으로 기록한다. 기본 구현은 대화를 넘는 쓰기를 거절한다. [원 요청 조회](../design/collaboration.md#task-origin)
+
 ### Rust AG-UI
 
 `use stonetread::agui;`를 추가한다. 기존 `Runtime`의 HTTP 요청, 대화 구독, 화면 이력 함수는 `agui`에서 호출하며, 첫 인자는 `&runtime`이다. `Received`, `Subscribe`, `SubscribeStart`, `Subscription`과 `RunText*` 타입도 같은 모듈에서 가져온다.
@@ -95,3 +99,11 @@ let task = runtime.start_task(request).await?;
 `respond_run`, `respond_thread`, `respond_with`, `subscribe_run_text`, `subscribe_task`, `sse`, `watch`, `run_snapshot`도 같은 방식으로 옮긴다. `Received`, `ResponseStream`, `RunTextCursor`, `RunTextEvent`는 `stonetread.agui`에서 가져온다. 일반 메시지의 순차 계획은 `runtime.dispatch`로 접수한다. [재접속 예제](../../examples/handbook/python/trail-notice.py)와 [Run 텍스트 구독 예제](../../examples/handbook/python/run-text.py)에서 기존 커서와 요청 ID를 유지하는 방법을 확인한다.
 
 [패키지 소비자 시험](../../scripts/release/consumer.rs) · [Python 설치 시험](../../scripts/release/smoke.py) · [릴리스 절차](release.md)
+
+## 대화에서 독립 업무 시작하기
+
+고정 Agent가 고정 리더를 쓰는 경우 기존 설정을 유지한다. 소스에서 읽는 정의는 카탈로그에 등록한 `background_agent`를 선택하거나 서버가 조립 시 대상을 지정한다. `task_lead_policy`로 직접 업무 접수를 허용한 앱도 모델의 시작·목록·추가 지시·중단은 `background_task_policy`에서 별도로 승인해야 한다. Rust의 `AgentSpec` 구조체 리터럴은 `background_agent`를 지정한다. 직접 저장 어댑터를 구현한 경우 `StoredRunRequest.source`와 `task_roots`를 보존한다. 처음에는 원 입력이 없는 상태와 빈 매핑으로 두고, 원 Run의 호출 ID와 Task 키는 업무 접수와 같은 트랜잭션에서만 확정한다. 기존 저장 요청에서 해당 정보가 없을 때는 원본을 추정하지 않는다.
+
+- [대화와 동시 검색](../../examples/handbook/src/bin/library-chat.rs) · [Python](../../examples/handbook/python/library-chat.py)
+- [동적 리더와 접수 상한](../../examples/handbook/src/bin/background-check.rs)
+- [재시작 후 실행과 업무 연결](../../examples/handbook/src/bin/catalogue-origin.rs) · [Python](../../examples/handbook/python/library-origins.py)

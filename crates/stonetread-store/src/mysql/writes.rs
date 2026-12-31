@@ -232,8 +232,9 @@ pub(super) async fn begin_step(
                 .execute(&mut *tx.conn)
                 .await?;
             }
-            sqlx::query("UPDATE st_runs SET input_through_seq = ? WHERE id = ?")
+            sqlx::query("UPDATE st_runs SET input_through_seq = ?, request = IF(?, JSON_REMOVE(request, '$.source'), request) WHERE id = ?")
                 .bind(input_through_seq)
+                .bind(merge.is_some())
                 .bind(record.id)
                 .execute(&mut *tx.conn)
                 .await?;

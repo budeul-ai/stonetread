@@ -214,6 +214,28 @@ pub(super) struct GrantPut {
 }
 
 impl World {
+    /// The destination writes have been staged. The caller commits both
+    /// journals and the team under this lock with no remaining fallible work.
+    pub(super) fn bind_launch(
+        &mut self,
+        destination: &ExecutionScope,
+        changes: &mut Changes,
+        run: &stonetread_core::RunRef,
+        call: stonetread_core::ToolCallId,
+        root: String,
+    ) -> Result<()> {
+        let source = if &run.scope == destination {
+            Some(&mut changes.rows)
+        } else {
+            self.scopes.get_mut(&run.scope).map(|s| &mut s.rows)
+        };
+        let row = source
+            .and_then(|rows| rows.run_mut(&run.run_id))
+            .ok_or_else(|| stonetread_core::Error::store("missing launch writer"))?;
+        row.request.task_roots.insert(call, root);
+        Ok(())
+    }
+
     /// Runs `f` on a copy of one thread and keeps what it did only if it succeeds. A thread
     /// that does not exist starts empty and is made by the commit (K1).
     pub(super) fn transact<T>(

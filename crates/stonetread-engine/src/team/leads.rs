@@ -1,6 +1,6 @@
-//! Admission is separate from execution. The task persists the winning limits;
-//! the resolver still assembles the agent for each turn.
-use super::{invalid, policies};
+//! Admission is separate from execution. A model command needs an explicit
+//! host binding before the dynamic lead's existing collaboration check.
+use super::{BackgroundTaskPolicyFn, policies};
 use futures::{FutureExt, future::BoxFuture};
 use std::{
     collections::{HashMap, HashSet},
@@ -21,12 +21,26 @@ pub type TaskLeadPolicyFn = dyn Fn(
 
 pub(crate) struct Leads {
     registered: HashMap<AgentKey, Collaboration>,
-    dynamic: Option<Dynamic>,
+    fixed: HashSet<AgentKey>,
+    dynamic: Option<Arc<TaskLeadPolicyFn>>,
+    pub(super) background: Option<Arc<BackgroundTaskPolicyFn>>,
 }
 
-struct Dynamic {
-    fixed: HashSet<AgentKey>,
-    policy: Arc<TaskLeadPolicyFn>,
+pub(super) async fn lookup<T>(
+    timeout: Option<Duration>,
+    call: impl Future<Output = Result<Option<T>, ResolveError>>,
+) -> Result<Option<T>> {
+    let lookup = AssertUnwindSafe(call).catch_unwind();
+    let result = if let Some(limit) = timeout {
+        tokio::time::timeout(limit, lookup)
+            .await
+            .map_err(|_| ResolveError::new("task policy timed out"))?
+    } else {
+        lookup.await
+    };
+    result
+        .map_err(|_| ResolveError::new("task policy panicked"))?
+        .map_err(Into::into)
 }
 
 impl Leads {
@@ -34,18 +48,28 @@ impl Leads {
         agents: &[Agent],
         resolved: Vec<(AgentKey, Collaboration)>,
         policy: Option<Arc<TaskLeadPolicyFn>>,
+        background: Option<Arc<BackgroundTaskPolicyFn>>,
     ) -> Result<Self> {
         Ok(Self {
-            registered: policies(agents, resolved)?,
-            dynamic: policy.map(|policy| Dynamic {
-                fixed: agents.iter().map(|a| a.key().clone()).collect(),
-                policy,
-            }),
+            registered: policies(agents, resolved, background.is_some())?,
+            fixed: agents.iter().map(|a| a.key().clone()).collect(),
+            dynamic: policy,
+            background,
         })
     }
 
     pub(super) fn is_empty(&self) -> bool {
         self.registered.is_empty() && self.dynamic.is_none()
+    }
+
+    pub(crate) fn permits_background(
+        &self,
+        launcher: &AgentKey,
+        lead: &AgentKey,
+        sourced: bool,
+    ) -> bool {
+        self.background.is_some()
+            || ((!sourced || self.fixed.contains(launcher)) && self.registered.contains_key(lead))
     }
 
     pub(super) async fn resolve(
@@ -55,33 +79,23 @@ impl Leads {
         by: &Author,
         explicit: bool,
         timeout: Option<Duration>,
-    ) -> Result<Collaboration> {
+    ) -> Result<Option<Collaboration>> {
         if let Some(policy) = self.registered.get(agent) {
-            return Ok(policy.clone());
+            return Ok(Some(policy.clone()));
         }
-        // A fixed agent without collaboration and a foreground agent's
-        // background target both require explicit static configuration.
-        let denied = || invalid("enable collaboration on the team lead");
-        let dynamic = self
-            .dynamic
-            .as_ref()
-            .filter(|source| explicit && !source.fixed.contains(agent))
-            .ok_or_else(denied)?;
-        let lookup = AssertUnwindSafe(async {
-            (dynamic.policy)(thread.clone(), agent.clone(), by.clone()).await
-        })
-        .catch_unwind();
-        let result = if let Some(limit) = timeout {
-            tokio::time::timeout(limit, lookup)
-                .await
-                .map_err(|_| ResolveError::new("task lead policy timed out"))?
-        } else {
-            lookup.await
+        if self.fixed.contains(agent) || !(explicit || self.background.is_some()) {
+            return Ok(None);
+        }
+        let Some(policy) = &self.dynamic else {
+            return Ok(None);
         };
-        let policy = result
-            .map_err(|_| ResolveError::new("task lead policy panicked"))??
-            .ok_or_else(denied)?;
-        policy.validate()?;
-        Ok(policy)
+        let permitted = lookup(timeout, async {
+            policy(thread.clone(), agent.clone(), by.clone()).await
+        })
+        .await?;
+        if let Some(allowed) = &permitted {
+            allowed.validate()?;
+        }
+        Ok(permitted)
     }
 }

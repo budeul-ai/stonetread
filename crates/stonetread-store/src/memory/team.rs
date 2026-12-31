@@ -145,12 +145,20 @@ impl MemoryStore {
                 return Ok(true);
             }
             // Only a live writer may retry a revision conflict.
+            let mut launch = None;
             if let Some((run, attempt)) = origin {
+                if run.scope != scope && run.conversation_id().is_some() {
+                    request::refuse_closed(world, &run.scope)?;
+                }
                 let row = world
                     .scopes
                     .get(&run.scope)
                     .and_then(|s| s.rows.run(&run.run_id));
-                crate::checks::team_writer(&record, row, attempt, now)?;
+                match crate::checks::team_writer(&record, row, attempt, now)? {
+                    crate::checks::TeamWrite::Change => {}
+                    crate::checks::TeamWrite::Replay => return Ok(false),
+                    crate::checks::TeamWrite::Bind(call) => launch = Some((run, call)),
+                }
             }
             if world
                 .teams
@@ -171,7 +179,7 @@ impl MemoryStore {
             {
                 return Ok(false);
             }
-            world.transact(&scope, now, |tx| {
+            let ((), mut changes) = world.stage(&scope, now, |tx| {
                 if let Some(change) = result {
                     let stored = match change {
                         TeamMessage::Question { message, .. } => {
@@ -193,6 +201,10 @@ impl MemoryStore {
                 }
                 Ok(())
             })?;
+            if let Some((run, call)) = launch {
+                world.bind_launch(&scope, &mut changes, run, call, record.root.clone())?;
+            }
+            world.commit(&scope, changes);
             record.version += 1;
             world.teams.insert(record.root.clone(), record);
             Ok(true)

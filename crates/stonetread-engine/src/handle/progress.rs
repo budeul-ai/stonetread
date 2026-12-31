@@ -112,6 +112,16 @@ impl RunHandle {
     /// Reads only committed state. A caller can present a merged ID or any
     /// carrier in the chain. The host authorizes access to the scope.
     pub async fn progress(&self, by: &Author) -> Result<RunProgress> {
+        self.read_progress(by, |_| {}).await
+    }
+
+    // Collect links only from the verified chain. A merged alias, a dispatch
+    // sibling or a later non-blocking reader is not a separate launch.
+    pub(crate) async fn read_progress(
+        &self,
+        by: &Author,
+        mut inspect: impl FnMut(&RunRecord),
+    ) -> Result<RunProgress> {
         let run = &self.run_ref();
         by.validate()?;
         let store = &self.inner.reads();
@@ -133,6 +143,7 @@ impl RunHandle {
 
         // For an observer of the last run, walk back only over canonical edges.
         // A later non-blocking reader may share the same continuation parent.
+        inspect(&row);
         let mut origin = row.run_ref();
         let mut previous = row.continues.clone();
         let mut usage = Usage::default();
@@ -149,6 +160,7 @@ impl RunHandle {
                 Step::Reserved(id) if id == row.run_id && row.status == RunStatus::Queued => true,
                 _ => break,
             };
+            inspect(&parent);
             usage.add(parent.totals.map_or_default(|t| t.usage));
             origin = parent.run_ref();
             previous = parent.continues.take();
@@ -176,6 +188,7 @@ impl RunHandle {
                     if child.continues.as_ref() != Some(&row.run_id) {
                         return Err(Error::store("invalid continuation link"));
                     }
+                    inspect(&child);
                     row = child;
                 }
             }

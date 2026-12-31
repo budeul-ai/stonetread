@@ -158,7 +158,7 @@ pub(crate) fn judge(
 
 /// The immutable inputs of a standalone admission. The first call's message IDs are kept in
 /// storage. Retrying with freshly generated delivery IDs leaves the same messages in place.
-pub(crate) fn standalone_admission(request: &NewRun) -> Result<[u8; 32]> {
+pub(crate) fn standalone_admission(request: &NewRun) -> Result<Option<[u8; 32]>> {
     fn as_json(value: impl serde::Serialize) -> Result<serde_json::Value> {
         serde_json::to_value(value).map_err(|error| {
             Error::invalid_argument(format!("a standalone run's request is not JSON: {error}"))
@@ -171,6 +171,9 @@ pub(crate) fn standalone_admission(request: &NewRun) -> Result<[u8; 32]> {
         hash.update(b"\n");
     }
 
+    if request.scope.standalone_root() != Some(&request.run_id) {
+        return Ok(None);
+    }
     let mut hash = Sha256::new();
     hash.update(b"stonetread standalone request v1\n");
     // No browser participates in a standalone job. [] and omission both offer zero tools.
@@ -193,7 +196,7 @@ pub(crate) fn standalone_admission(request: &NewRun) -> Result<[u8; 32]> {
         message.remove("id");
         hash_json(&mut hash, serde_json::Value::Object(message));
     }
-    Ok(hash.finalize().into())
+    Ok(Some(hash.finalize().into()))
 }
 
 pub(crate) fn check_standalone_replay(
@@ -692,6 +695,25 @@ pub(crate) fn result_id_taken(call: &ToolCallId, message: &Message) -> Error {
 /// the call row, not in the question.
 pub(crate) fn result_answer(question: &QuestionRecord) -> serde_json::Value {
     Answer::reply(question.question_id.clone(), serde_json::Value::Null).to_stored()
+}
+
+/// Only the transaction that stored one new public user message can bind it.
+/// A conversation high-water mark can also include other people's messages.
+pub(crate) fn input_source(
+    by: Option<&Author>,
+    rows: &[stonetread_core::StoredMessage],
+) -> Option<stonetread_core::TaskSource> {
+    let [row] = rows else { return None };
+    if row.author.as_ref()? != by?
+        || row.role != stonetread_core::Role::User
+        || !row.is_public_task_text()
+    {
+        return None;
+    }
+    Some(stonetread_core::TaskSource {
+        message_id: row.id.clone(),
+        seq: row.seq,
+    })
 }
 
 /// Build the response candidate once per call. The input transaction owns message insertion.

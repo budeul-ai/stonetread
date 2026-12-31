@@ -29,6 +29,7 @@ use crate::store::{PyMemoryStore, PyMysqlStore};
 use crate::stream::{
     Opening, ResponseSubscription, RunTextSubscription, TaskSubscription, WatchSubscription,
 };
+use crate::tasks::background;
 use crate::tool::PyData;
 
 // ---- durable plans ----
@@ -181,6 +182,30 @@ impl PyRunHandle {
     #[getter]
     fn run_ref<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         convert::run_ref_to_py(py, &self.handle.run_ref())
+    }
+
+    /// Read the caller's private roots launched from this run into this thread.
+    #[pyo3(signature = (thread, *, by))]
+    fn launched_tasks<'py>(
+        &self,
+        py: Python<'py>,
+        thread: &str,
+        by: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let handle = self.handle.clone();
+        let thread = thread_id(thread);
+        let by = author(by, "by")?;
+        errors::coroutine(
+            py,
+            async move { Ok(handle.launched_tasks(&thread, &by).await?) },
+            |py, tasks| {
+                let list = PyList::empty(py);
+                for task in tasks {
+                    list.append(crate::tasks::handle_to_py(py, task)?)?;
+                }
+                Ok(list.into_any())
+            },
+        )
     }
 
     /// Read the caller's effective run, current continuation and committed usage.
@@ -547,6 +572,15 @@ fn task_leads(
     value: &Bound<'_, PyAny>,
     handed: &mut Handed,
 ) -> PyResult<RuntimeBuilder> {
+    if key == "background_task_policy" {
+        let hook = handed.policy_hook(
+            value,
+            key,
+            "(request) -> BackgroundStart, BackgroundAccess or None",
+        )?;
+        return Ok(builder
+            .background_task_policy(move |request| background::authorize(hook.clone(), request)));
+    }
     if key == "task_lead_policy" {
         let hook =
             handed.policy_hook(value, key, "(thread, agent, by) -> Collaboration or None")?;
@@ -655,7 +689,9 @@ fn builder_from(
                 }
                 builder
             }
-            "task_leads" | "task_lead_policy" => task_leads(builder, &key, &value, &mut handed)?,
+            "task_leads" | "task_lead_policy" | "background_task_policy" => {
+                task_leads(builder, &key, &value, &mut handed)?
+            }
             "agents" => {
                 let mut builder = builder;
                 for agent in value.try_iter()? {
@@ -1420,20 +1456,7 @@ impl NativeRuntime {
         if let Some(seq) = reply_to {
             task = task.reply_to(seq);
         }
-        if let Some(timeout) = convert::opt_duration(task_timeout, "task_timeout")? {
-            task = task.task_timeout(timeout);
-        }
-        if let Some(limits) = subtree_limits {
-            for (agent, policy) in limits.copy()?.iter() {
-                let policy = policy.cast::<crate::tasks::PyCollaboration>()?;
-                task = task.subtree_limits(
-                    convert::name(&agent, "subtree agent")?,
-                    policy.get().value.clone(),
-                );
-            }
-        }
-        let task = task
-            .skills(convert::strings(skills, "skills")?)
+        let task = background::with_limits(task, skills, task_timeout, subtree_limits)?
             .inherit_context(inherit_context)
             .publish_result(publish_result)
             .refuse_questions(refuse_questions)

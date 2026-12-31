@@ -172,7 +172,7 @@ async fn takers(
         ("sujin", sujin()),
         ("jiyoung", jiyoung()),
     ] {
-        let (h, t, question, model) = asked(kind, may_answer.clone()).await;
+        let (h, t, question, model) = Box::pin(asked(kind, may_answer.clone())).await;
         // The carrying run of a taken answer takes this reply.
         model.queue(Reply::text("ok"));
         match answer_by(&h, &t, path, yes(&question), &by).await {

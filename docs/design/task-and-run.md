@@ -159,7 +159,7 @@ runtime = Runtime(store=store, model_providers=[model], agent_source=source,
                   task_lead_policy=task_lead_policy)
 ```
 
-- `start_task`로 제출한 미등록 키에만 호출한다. 고정 Agent와 `task_lead`의 설정은 그대로다. 모델이 호출하는 `start_task` 도구의 대상은 미리 등록해야 한다.
+- 고정 Agent와 `task_lead`로 등록한 키에는 이 콜백을 호출하지 않는다. 모델이 시작한 업무에는 [별도의 호스트 정책](collaboration.md#background-authorization)이 필요하다. 동적 리더를 쓰면 접수와 목록 조회·제어 때마다 실제 키에 `task_lead_policy`도 적용한다.
 - 기본값은 거부다. 허용할 때만 Rust는 `Ok(Some(Collaboration))`, Python은 `Collaboration`을 반환한다. 거부는 각각 `Ok(None)`, `None`이다. 거부, 조회 오류, 잘못된 한도, `limits.hook_timeout` 초과 시 새 메시지와 Task를 저장하지 않는다.
 - 재전송도 권한을 확인한다. 같은 요청이면 기존 Task를 반환하며 최초 접수 때 저장한 한도를 유지한다. 복구 워커에도 정책을 등록한다. 이미 접수한 작업의 복구는 저장한 한도를 사용하므로 권한 회수 시 앱이 해당 작업을 취소하고 resolver와 도구에서 현재 권한을 확인한다.
 

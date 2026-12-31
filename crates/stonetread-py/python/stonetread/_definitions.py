@@ -73,3 +73,4 @@ class AgentLayer:
     context_sources: Sequence[Any] = ()
     model: str | None = None
     params: ModelParams | None = None
+    background_agent: str | None = None

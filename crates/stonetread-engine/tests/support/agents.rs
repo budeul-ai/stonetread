@@ -22,6 +22,8 @@ pub struct Parts {
     pub agents: Vec<Agent>,
     pub resolver: Option<Arc<dyn AgentResolver>>,
     pub gate: Option<Arc<AppGateFn>>,
+    pub background: Option<Arc<stonetread_engine::BackgroundTaskPolicyFn>>,
+    pub lead_policy: Option<Arc<stonetread_engine::TaskLeadPolicyFn>>,
     pub data: Option<DataMap>,
     pub policy: Option<ContextPolicy>,
     pub speed: Option<OutputSpeed>,
@@ -36,6 +38,8 @@ impl Parts {
             agents: Vec::new(),
             resolver: None,
             gate: None,
+            background: None,
+            lead_policy: None,
             data: None,
             policy: None,
             speed: None,
@@ -100,7 +104,12 @@ impl Parts {
     }
 
     pub fn apply(&self, builder: EngineBuilder) -> EngineBuilder {
-        let mut builder = builder.model_provider(Arc::new(self.provider.clone()));
+        let mut builder = builder
+            .model_provider(Arc::new(self.provider.clone()))
+            .background_task_policy(self.background.clone());
+        if let Some(policy) = &self.lead_policy {
+            builder = builder.task_lead_policy(policy.clone());
+        }
         for provider in &self.providers {
             builder = builder.model_provider(provider.clone());
         }

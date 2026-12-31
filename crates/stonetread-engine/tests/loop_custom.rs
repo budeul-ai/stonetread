@@ -448,12 +448,8 @@ async fn taken_over_with_on(
     let h = Harness::agents_on(backend, 2, Parts::new(&model).resolver(resolver.clone())).await?;
     let t = thread("t");
     thread_of(&h, &t, 30).await;
-    let run = h
-        .a()
-        .engine
-        .run(ask(&t, "a").message(said("minsu", "hi")))
-        .await
-        .unwrap();
+    let request = ask(&t, "a").message(said("minsu", "hi"));
+    let run = Box::pin(h.a().engine.run(request)).await.unwrap();
     pause.entered().await;
     resolver.set(vec![then]);
     h.a().kill();

@@ -1,8 +1,8 @@
 //! Borrowed, serializable catalog declarations. No provider calls or account lookups.
 use super::ModelRef;
-use crate::{PermissionMode, ToolsetPolicy};
+use crate::{AgentKey, PermissionMode, ToolsetPolicy};
 use serde::{Serialize, Serializer, ser::SerializeStruct};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Names and declarations available to an editor. Filter by the caller's access
 /// before displaying or serializing them. This is not an execution grant.
@@ -12,6 +12,8 @@ pub struct CatalogInventory<'a> {
     pub tools: Vec<CatalogTool<'a>>,
     pub skills: Vec<CatalogSkill<'a>>,
     pub toolsets: Vec<CatalogToolset<'a>>,
+    /// Registered logical names. No per-request lead or identity is included.
+    pub background_agents: &'a BTreeSet<AgentKey>,
 }
 
 /// A local tool or group, registered under one selectable name.

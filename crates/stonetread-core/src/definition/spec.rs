@@ -210,6 +210,10 @@ pub struct AgentSpec {
     pub skills: Vec<Reference<SkillRef>>,
     #[serde(default)]
     pub subagents: Vec<SubagentRef>,
+    /// Registered logical lead for opt-in task tools on conversation turns.
+    /// The host authorizes each use separately.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub background_agent: Option<AgentKey>,
     pub max_steps: Option<u32>,
     pub max_tool_calls: Option<u32>,
     #[serde(default)]
@@ -268,6 +272,8 @@ pub struct AgentResources {
     pub preloaded_skills: BTreeSet<String>,
     pub skills: BTreeSet<String>,
     pub subagents: BTreeSet<AgentKey>,
+    /// Declared or host-bound lead, independent of synchronous delegation.
+    pub background_agent: Option<AgentKey>,
 }
 
 impl AgentResources {
@@ -358,6 +364,7 @@ impl AgentSpec {
             tools: self.tools.iter().map(|v| v.name().to_owned()).collect(),
             skills: self.skills.iter().map(|v| v.name().to_owned()).collect(),
             subagents: self.subagents.iter().map(|v| v.key.clone()).collect(),
+            background_agent: self.background_agent.clone(),
         }
     }
     fn check_references(&self, check: &mut impl FnMut(bool, &str, &str)) {
@@ -366,6 +373,13 @@ impl AgentSpec {
                 *limit > 0 && crate::limits::check_tool_name(name).is_ok(),
                 &format!("tool_call_limits.{name}"),
                 "invalid name or limit",
+            );
+        }
+        if let Some(lead) = &self.background_agent {
+            check(
+                lead.validate().is_ok(),
+                "background_agent",
+                "invalid lead key",
             );
         }
         for (i, s) in self.subagents.iter().enumerate() {

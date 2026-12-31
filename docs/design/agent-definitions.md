@@ -105,6 +105,7 @@ HTTP 예제는 [handbook 실행 방법](https://github.com/budeul-ai/stonetread/
 | `toolsets` | | MCP 연결의 이름, 또는 `{ use, account, tools, approval }`. |
 | `skills` | | Skill 이름, 또는 `{ use, preload }`. |
 | `subagents` | | `{ key, description, timeout, context }`의 목록. 이름은 `Subagent` 빌더와 같다. |
+| `background_agent` | | [독립 업무](#background)를 맡길 논리 이름 하나. 생략하면 기본으로 꺼진다. |
 | `max_steps`, `max_tool_calls`, `tool_call_limits` | | Agent 빌더의 같은 설정. |
 | `metadata` | | 앱이 쓰는 JSON 객체. 16 KB 이하. 모델에 보내지 않는다. |
 
@@ -121,7 +122,7 @@ subagents:
 
 - `model`의 문자열은 별칭으로만 읽는다. `office:example-model` 형태는 받지 않는다. 콜론이 들어간 모델 이름과 구분할 수 없기 때문이다.
 - `ModelParams`의 `extra`는 받지 않는다. 검사하지 않은 값이 모델 API로 그대로 전달된다.
-- `context_policy`, `output_speed`, `collaboration`, `background_agent`는 첫 버전에서 뺀다. 필요한 앱은 [직접 조립](#custom-resolver)한다.
+- `context_policy`, `output_speed`, `collaboration`은 앱에서 정한다. 필요한 앱은 [직접 조립](#custom-resolver)한다.
 - 모르는 필드는 거절한다. 새 필드를 추가한 뒤에는 모든 워커를 배포하고 나서 그 필드를 쓰는 정의를 저장한다. 이전 워커가 새 제한을 무시하고 실행하는 일을 막는다.
 
 ### 읽기 규칙 {#parsing}
@@ -161,6 +162,7 @@ subagents:
 | `.skill(s)`, `.skills(ss)` | `skills`. 명시적인 `SkillToolset`을 전달하면 묶인 도구도 함께 붙는다. |
 | `.skill_only(name)` | 등록한 도구·그룹·공유 Toolset·공급자를 Skill 참조로 제한한다. 기본 선택은 거부한다. |
 | `.model(alias, provider, name)` | `model` |
+| `.background_agent(key)` | `background_agent`에서 선택할 수 있는 이름을 등록한다. |
 
 `build()`는 이름이 겹치는 항목을 모두 찾아 오류로 돌려준다. `toolset`과 `toolset_provider`는 같은 이름 공간을 쓴다. 도구와 도구 그룹도 마찬가지다.
 
@@ -182,6 +184,27 @@ names = [tool["name"] for tool in inventory["tools"] if not tool["skill_only"]]
 ```
 
 조회 시 공급자를 호출하지 않는다. 연결 ID, 자격, Skill 본문과 파일은 포함하지 않는다. 공유 Toolset의 `policy`는 선언이 없으면 `null`로 직렬화된다. 실행 때 연결되는 Toolset은 `connector`가 참이고 직렬화한 결과에서 `policy`를 생략한다. 실행 시에는 실제 연결의 현재 권한을 다시 검사한다.
+
+### 대화 중 독립 업무 맡기기 {#background}
+
+[도서관 YAML](https://github.com/budeul-ai/stonetread/blob/main/examples/handbook/fixtures/library-chat.yaml)은 개관 시간에 바로 답하거나, `reader`에게 책 제목을 확인한 뒤 답하거나, `research`에 독립 검색을 맡길 수 있다. [Rust](https://github.com/budeul-ai/stonetread/blob/main/examples/handbook/src/bin/library-chat.rs)와 [Python](https://github.com/budeul-ai/stonetread/blob/main/examples/handbook/python/library-chat.py) 예제가 같은 YAML을 검사하고 첫 판본을 발행한다.
+
+```yaml
+key: librarian
+model: desk
+instructions: Help visitors.
+background_agent: research
+subagents:
+  - key: reader
+    description: Check a title.
+```
+
+1. 편집자가 선택할 이름은 `AgentCatalog::builder().background_agent("research")` 또는 Python의 `AgentCatalog(background_agents=["research"])`로 등록한다. `inventory()`의 `background_agents`에는 이 논리 이름만 들어간다. 모르는 이름은 발행 전에 거절한다. 자기 자신에게 독립 업무를 맡길 수 있다.
+2. 사용자의 현재 권한에 따라 서버가 직접 정할 때는 YAML 필드를 생략하고 `source_layer`에서 `AgentLayer::new().background_agent(lead)`를 반환한다. 서버 전용 이름은 편집 목록에 등록할 필요가 없다. 이미 선언한 이름을 다른 이름으로 바꾸면 조립에 실패한다.
+3. `agent_policy`가 `AgentResources.background_agent`로 선언 및 서버 선택을 검사한다. `AgentSource`에서 조립한 대화 Agent가 독립 업무 도구를 사용하려면 호스트의 `background_task_policy`도 필요하다. [독립 작업과 Agent 간 통신](collaboration.md)에서 실제 요청자, 실행 대상과 허용 옵션을 검사하는 방법을 확인한다.
+4. 요청자가 있는 일반 대화에서만 `start_task`, `list_tasks`, `steer_task`, `cancel_task`를 제공한다. 단발 실행, 동기 위임을 받은 자식, Task 내부 실행, Dispatch 단계에는 제공하지 않는다. 워커 인계 시 원래 허용한 대상이 사라지거나 바뀌면 그 대상에 대한 실행을 거절한다.
+
+같은 정의에서 `subagents`는 동기 위임을 위한 별도 후보 목록이다. `background_agent`로 독립 업무를 지정해도 동기 위임 후보가 추가되지 않는다. 공유 YAML에는 사용자 식별자, 연결 ID, 개인 자격을 저장하지 않는다.
 
 ### Skill에서 등록된 도구를 직접 참조하기
 

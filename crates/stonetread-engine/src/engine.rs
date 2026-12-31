@@ -157,6 +157,7 @@ pub struct EngineBuilder {
     manual: bool,
     task_leads: Vec<(stonetread_core::AgentKey, stonetread_core::Collaboration)>,
     task_lead_policy: Option<Arc<crate::TaskLeadPolicyFn>>,
+    background_task_policy: Option<Arc<crate::BackgroundTaskPolicyFn>>,
     agent_loop: AgentLoop,
 }
 
@@ -283,6 +284,15 @@ impl EngineBuilder {
     /// Fallback admission for explicit task requests to unregistered, resolved keys.
     pub fn task_lead_policy(mut self, policy: Arc<crate::TaskLeadPolicyFn>) -> Self {
         self.task_lead_policy = Some(policy);
+        self
+    }
+
+    /// Bind foreground commands to the authenticated host's decisions.
+    pub fn background_task_policy(
+        mut self,
+        policy: Option<Arc<crate::BackgroundTaskPolicyFn>>,
+    ) -> Self {
+        self.background_task_policy = policy;
         self
     }
 
@@ -528,6 +538,7 @@ impl EngineBuilder {
             &self.agent_loop.agents,
             self.task_leads,
             self.task_lead_policy,
+            self.background_task_policy,
         )?;
         let body = match self.body {
             Some(body) => body,
@@ -773,6 +784,7 @@ impl Engine {
             manual: false,
             task_leads: Vec::new(),
             task_lead_policy: None,
+            background_task_policy: None,
             agent_loop: AgentLoop {
                 cancel_grace: CANCEL_GRACE,
                 ..AgentLoop::default()

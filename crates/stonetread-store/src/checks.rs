@@ -428,6 +428,11 @@ pub(crate) fn team_owner(
 }
 
 pub(crate) fn new_run(request: &NewRun) -> Result<()> {
+    if request.request.source.is_some() || !request.request.task_roots.is_empty() {
+        return Err(Error::invalid_argument(
+            "input and task identities can only be bound by the store",
+        ));
+    }
     if request
         .scope
         .standalone_root()
@@ -837,6 +842,48 @@ pub(crate) fn answer_fits(kind: QuestionKind, answer: &Answer) -> Result<()> {
     }
 }
 
+// A host may direct a foreground command to a different display room. Require
+// the authenticated launcher and logical lead pinned by the originating call.
+// Private turn journals never use this exception to their parent-scope fence.
+fn foreground_writer(team: &stonetread_core::TeamRecord, run: &stonetread_core::RunRecord) -> bool {
+    let Some(thread) = run.scope.conversation_id() else {
+        return false;
+    };
+    if thread == &team.thread {
+        return true;
+    }
+    let Some(by) = run.requested_by.as_ref() else {
+        return false;
+    };
+    let Some(lead) = run
+        .agent_snapshot
+        .as_ref()
+        .and_then(|a| a.background_agent.as_ref())
+    else {
+        return false;
+    };
+    let Some(origin) = team.state.get("origin") else {
+        return false;
+    };
+    let Ok(source) = serde_json::from_value::<stonetread_core::RunRef>(origin["run"].clone())
+    else {
+        return false;
+    };
+    run.request.subagent_parent.is_none()
+        && run.request.dispatch_id.is_none()
+        && team.state["by"]["id"].as_str() == Some(by.id())
+        && origin["launcher"].as_str() == Some(run.agent.as_str())
+        && origin["lead"].as_str() == Some(lead.as_str())
+        && source.scope == run.scope
+        && (team.version != 0 || source.run_id == run.run_id)
+}
+
+pub(crate) enum TeamWrite {
+    Change,
+    Replay,
+    Bind(stonetread_core::ToolCallId),
+}
+
 /// A late command from an old owner cannot create work after a thread-wide stop.
 /// The caller holds the conversation lock through the team write and event plan.
 pub(crate) fn team_writer(
@@ -844,10 +891,10 @@ pub(crate) fn team_writer(
     run: Option<&stonetread_core::RunRecord>,
     attempt: u32,
     now: time::UtcDateTime,
-) -> Result<()> {
-    if run.is_some_and(|r| {
+) -> Result<TeamWrite> {
+    if let Some(writer) = run.filter(|r| {
         let belongs = match &r.request.team {
-            None => r.scope.conversation_id() == Some(&team.thread),
+            None => foreground_writer(team, r),
             Some(link) => {
                 team.version != 0
                     && link.root == team.root
@@ -864,7 +911,20 @@ pub(crate) fn team_writer(
             && r.cancel_requested_at.is_none()
             && r.lease_until.is_some_and(|until| until > now)
     }) {
-        Ok(())
+        if team.version != 0 || team.state.get("origin").is_none() {
+            return Ok(TeamWrite::Change);
+        }
+        let call = team.state["origin"]["call"]
+            .as_str()
+            .ok_or_else(|| Error::invalid_argument("missing launch identity"))?;
+        let call = stonetread_core::ToolCallId::parse(call)?;
+        match writer.request.task_roots.get(&call) {
+            None => Ok(TeamWrite::Bind(call)),
+            Some(root) if root == &team.root => Ok(TeamWrite::Replay),
+            Some(_) => Err(Error::invalid_argument(
+                "background call already reserved another task",
+            )),
+        }
     } else {
         let expired = stonetread_core::store::ExpiredTeamLease;
         let error = Error::invalid_argument(expired.to_string());

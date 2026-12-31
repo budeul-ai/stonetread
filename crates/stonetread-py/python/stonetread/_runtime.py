@@ -41,6 +41,9 @@ if TYPE_CHECKING:
     from ._native import Agent, ContextPolicy, MemoryStore, MysqlStore, ToolContext, ToolConnection, ToolTarget
     from ._records import (
         AcceptedMessage,
+        BackgroundAccess,
+        BackgroundRequest,
+        BackgroundStart,
         ClientToolResult,
         ExternalMessage,
         OutputCursor,
@@ -446,6 +449,11 @@ class Runtime:
     supplied by an agent source or resolver. Return Collaboration to allow the
     request, or None to deny it. Fixed agents and task_leads take precedence.
 
+    `background_task_policy(request)` separately authorizes model-initiated
+    background actions. Return a BackgroundStart for a private launch, a
+    BackgroundAccess for one control action, or None to deny it. A dynamic
+    lead still needs its own collaboration limits. Ordinary tool gates apply.
+
     `agent_policy(start, resources)` authorizes the resources of fixed, sourced
     and custom-resolved agents. Return True to allow this step. A changed model,
     added resources or a selected connection can trigger another check.
@@ -479,6 +487,10 @@ class Runtime:
         task_leads: Mapping[str, Collaboration] | None = None,
         task_lead_policy: Callable[
             [str, str, Author], Collaboration | None | Awaitable[Collaboration | None]
+        ] | None = None,
+        background_task_policy: Callable[
+            [BackgroundRequest],
+            BackgroundStart | BackgroundAccess | None | Awaitable[BackgroundStart | BackgroundAccess | None],
         ] | None = None,
         catalog: AgentCatalog | None = None,
         agent_source: AgentSource | None = None,
@@ -530,6 +542,7 @@ class Runtime:
             "agents": list(agents),
             "task_leads": dict(task_leads) if task_leads is not None else None,
             "task_lead_policy": task_lead_policy,
+            "background_task_policy": background_task_policy,
             "catalog": catalog,
             "agent_source": agent_source,
             "source_layer": source_layer,

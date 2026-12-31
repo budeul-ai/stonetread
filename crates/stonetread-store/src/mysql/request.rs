@@ -131,18 +131,13 @@ async fn stored_admission(tx: &mut Tx) -> Res<Option<[u8; 32]>> {
 
 pub(super) async fn request_in(
     tx: &mut Tx,
-    request: NewRun,
+    mut request: NewRun,
     plan: EventPlan<'_>,
 ) -> Res<RunRequested> {
     tx.refuse_closed()?;
     // This transaction holds the scope lock even on the first admission. Workers can
     // therefore compare and persist the original input without racing an initial insert.
-    let admission = request
-        .scope
-        .standalone_root()
-        .filter(|root| **root == request.run_id)
-        .map(|_| crate::rules::standalone_admission(&request))
-        .transpose()?;
+    let admission = crate::rules::standalone_admission(&request)?;
     // R2: asking again with a run id the thread has attaches to that run.
     if let Some(existing) = tx.run(&request.run_id).await? {
         if let Some(admission) = admission {
@@ -173,7 +168,11 @@ pub(super) async fn request_in(
         Some(after) => Some(waited_for(tx, after).await?),
         None => None,
     };
+    let single = request.scope.conversation_id().is_some() && request.messages.len() == 1;
     let stored = tx.store_messages(request.messages, None).await?;
+    if single {
+        request.request.source = crate::rules::input_source(request.requested_by.as_ref(), &stored);
+    }
     let requester = rows::author_column(request.requested_by.as_ref());
     let queued = tx.queued_run_of(&request.agent, &requester).await?;
     let (how, run_id) = if let Some(queued) = queued {
@@ -239,6 +238,7 @@ async fn absorb(
     starts_after: Option<&RunRow>,
 ) -> Res<()> {
     let mut kept = queued.run.request.clone();
+    kept.source = None;
     for skill in &request.skills {
         if !kept.skills.contains(skill) {
             kept.skills.push(skill.clone());

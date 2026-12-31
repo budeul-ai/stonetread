@@ -6,7 +6,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use stonetread_core::{
-    Agent, AgentSnapshot, Error, ErrorCode, ResolvedModel, RunPreparation, RunStart, ToolSpec,
+    Agent, AgentKey, AgentSnapshot, Error, ErrorCode, ResolvedModel, RunPreparation, RunStart,
+    ToolSpec,
 };
 
 use super::{
@@ -74,8 +75,28 @@ pub(super) async fn load(
         Some(snapshot) => restore(parts, owned, agent, model, snapshot, start, child).await?,
         None => prepare_new(parts, owned, agent, model, start, child).await?,
     };
-    let approval = Box::pin(prepared.bind_team_tools(owned, child)).await?;
+    let approval = Box::pin(prepared.bind_team_tools(owned)).await?;
     Ok((prepared, approval))
+}
+
+// A catalog declaration or a host layer can select a lead, but only an
+// authenticated foreground conversation may offer the admission tools.
+fn background_agent<'a>(agent: &'a Agent, owned: &OwnedRun, child: bool) -> Option<&'a AgentKey> {
+    let lead = agent.background_agent()?;
+    let record = &owned.record;
+    if child
+        || record.requested_by.is_none()
+        || record.scope.conversation_id().is_none()
+        || record.request.dispatch_id.is_some()
+    {
+        return None;
+    }
+    owned
+        .engine
+        .upgrade()?
+        .collaborators
+        .permits_background(agent.key(), lead, agent.definition_revision().is_some())
+        .then_some(lead)
 }
 
 async fn restore(
@@ -87,6 +108,9 @@ async fn restore(
     start: RunStart,
     child: bool,
 ) -> Result<PreparedAgent, Exit> {
+    if snapshot.background_agent.as_ref() != background_agent(&agent, owned, child) {
+        return Err(setup_failed("background agent binding changed".into()));
+    }
     // A new delegation may not use a removed target or a revoked conversation grant.
     // Already parked calls recover against the durable original snapshot.
     let enabled = subagents::approvals_enabled(owned);
@@ -191,15 +215,7 @@ async fn prepare_new(
         max_steps: agent.max_steps(),
         read_messages_while_running: agent.read_messages_while_running(),
         client_tools: Vec::new(),
-        background_agent: if child
-            || record.requested_by.is_none()
-            || record.scope.conversation_id().is_none()
-            || record.request.dispatch_id.is_some()
-        {
-            None
-        } else {
-            agent.background_agent().cloned()
-        },
+        background_agent: background_agent(&agent, owned, child).cloned(),
         subagents: subagents::snapshots(&agent, owned),
     };
     snapshot_tools(&agent, &mut snapshot);
@@ -289,12 +305,8 @@ impl PreparedAgent {
     async fn bind_team_tools(
         &mut self,
         owned: &OwnedRun,
-        child: bool,
     ) -> Result<crate::run_loop::ApprovalContext, Exit> {
-        if let Some(target) = &self.snapshot.background_agent {
-            if child || self.agent.background_agent() != Some(target) {
-                return Err(setup_failed("background agent binding changed".into()));
-            }
+        if self.snapshot.background_agent.is_some() {
             self.table
                 .add_team_tools(team::foreground_specs(), |name| {
                     format!("tool `{name}` is reserved for background work")

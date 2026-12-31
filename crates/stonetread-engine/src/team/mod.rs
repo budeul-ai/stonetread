@@ -23,7 +23,12 @@ mod conversation;
 mod wait;
 pub(crate) use wait::wait_for_tasks;
 mod foreground;
+mod origin;
 pub(crate) use foreground::foreground_specs;
+pub use foreground::{
+    BackgroundAction, BackgroundDecision, BackgroundRequest, BackgroundTaskPolicyFn,
+};
+pub use origin::TaskOrigin;
 mod leads;
 pub(crate) use leads::Leads;
 pub use leads::TaskLeadPolicyFn;
@@ -49,6 +54,7 @@ use stonetread_core::{
 pub(crate) fn policies(
     agents: &[stonetread_core::Agent],
     resolved: Vec<(AgentKey, stonetread_core::Collaboration)>,
+    mapped: bool,
 ) -> Result<std::collections::HashMap<AgentKey, stonetread_core::Collaboration>> {
     let mut collaborators: std::collections::HashMap<_, _> = agents
         .iter()
@@ -70,6 +76,7 @@ pub(crate) fn policies(
     }
     for agent in agents {
         if let Some(target) = agent.background_agent()
+            && !mapped
             && !collaborators.contains_key(target)
         {
             return Err(Error::invalid_argument(format!(
@@ -279,7 +286,7 @@ fn root_key(thread: &ThreadId, key: &str) -> String {
 
 /// One submission to a conversation's independent task tree. The application
 /// authorizes the conversation and requester before submission.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct TaskRequest {
     thread: ThreadId,
     agent: AgentKey,
@@ -512,8 +519,11 @@ impl Engine {
     async fn start_task_from(
         &self,
         request: TaskRequest,
-        source: Option<(&stonetread_core::RunRef, u32, &AgentKey)>,
+        source: Option<(&BackgroundRequest, u32)>,
     ) -> Result<TaskHandle> {
+        let check = source
+            .filter(|_| self.inner.collaborators.background.is_some())
+            .map(|(call, _)| (call, request.clone()));
         let TaskRequest {
             ref thread,
             agent,
@@ -521,7 +531,7 @@ impl Engine {
             mut input,
             options,
         } = request;
-        let origin = source.map(|(run, attempt, _)| (run, attempt));
+        let origin = source.map(|(call, attempt)| (&call.origin.run, attempt));
         let (request_id, instruction, question) = input.parts(by, &options)?;
         if (options.reuse_thread_grants || options.reuse_resource_grants)
             && !self.inner.store.supports_delegated_approvals()
@@ -540,7 +550,8 @@ impl Engine {
             .inner
             .collaborators
             .resolve(thread, &agent, by, origin.is_none(), limits.hook_timeout)
-            .await?;
+            .await?
+            .ok_or_else(|| invalid("enable collaboration on the team lead"))?;
         self.inner.open()?;
         let root = root_key(thread, request_id);
         let now = now_ms(&self.inner).await?;
@@ -559,7 +570,8 @@ impl Engine {
             team.observers
                 .insert(name.clone(), observer::Attempt::new());
         }
-        team.launched_by = source.map(|(_, _, launcher)| launcher.clone());
+        team.launched_by = source.map(|(call, _)| call.origin.launcher.clone());
+        team.origin = source.map(|(call, _)| call.origin.clone());
         team.question_hash = question.map(conversation::fingerprint).transpose()?;
         let record = TeamRecord {
             thread: thread.clone(),
@@ -571,6 +583,9 @@ impl Engine {
         for attempt in 0..64 {
             let mut candidate = team.clone();
             conversation::capture(&self.inner, thread, &mut candidate, question).await?;
+            if let Some((call, approved)) = &check {
+                call.recheck(self, approved, &candidate.policy).await?;
+            }
             if save(
                 &self.inner,
                 record.clone(),

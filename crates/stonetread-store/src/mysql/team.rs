@@ -153,6 +153,54 @@ impl TeamStore for MysqlStore {
     }
 }
 
+// Return false for an existing reservation, so the caller performs the ordinary
+// replay check on the task body, effective lead and options.
+async fn authorize_writer(
+    tx: &mut Tx,
+    record: &TeamRecord,
+    origin: &stonetread_core::RunRef,
+    attempt: u32,
+) -> Res<bool> {
+    // Lock the conversation first, then the turn. A takeover changes the
+    // run's attempt on this same row, even when it keeps the same ID.
+    let run = if origin.scope == tx.scope.key {
+        tx.run(&origin.run_id).await?
+    } else {
+        use super::rows::{RUN_COLUMNS, run_row};
+        // A private turn must belong to this room. For a distinct
+        // foreground conversation also lock and check its tombstone.
+        let sql = format!(
+            "SELECT {RUN_COLUMNS} FROM st_runs r JOIN st_execution_scopes t ON t.id=r.scope_id \
+                     WHERE t.scope_key=? AND r.run_key=? AND (t.parent_scope_id=? OR \
+                     (? AND t.parent_scope_id IS NULL AND t.deleted_at IS NULL AND t.archived_at IS NULL)) FOR UPDATE"
+        );
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(origin.scope.storage_key())
+            .bind(origin.run_id.as_str())
+            .bind(tx.scope.id)
+            .bind(origin.conversation_id().is_some())
+            .fetch_optional(&mut *tx.conn)
+            .await?;
+        row.as_ref().map(run_row).transpose()?
+    };
+
+    match crate::checks::team_writer(record, run.as_ref().map(|row| &row.run), attempt, tx.now)? {
+        crate::checks::TeamWrite::Change => {}
+        crate::checks::TeamWrite::Replay => return Ok(false),
+        crate::checks::TeamWrite::Bind(call) => {
+            let mut row =
+                run.ok_or_else(|| stonetread_core::Error::store("missing launch writer"))?;
+            row.run.request.task_roots.insert(call, record.root.clone());
+            sqlx::query("UPDATE st_runs SET request=? WHERE id=?")
+                .bind(Json(&row.run.request))
+                .bind(row.id)
+                .execute(&mut *tx.conn)
+                .await?;
+        }
+    }
+    Ok(true)
+}
+
 async fn save(
     store: &MysqlStore,
     record: &TeamRecord,
@@ -179,19 +227,9 @@ async fn save(
         {
             return Ok(false);
         }
-        if let Some((origin, attempt)) = origin {
-            // Lock the conversation first, then the turn. A takeover changes the
-            // run's attempt on this same row, even when it keeps the same ID.
-            let run = if origin.scope == scope {
-                tx.run(&origin.run_id).await?
-            } else {
-                use super::rows::{RUN_COLUMNS,run_row};
-                let sql=format!("SELECT {RUN_COLUMNS} FROM st_runs r JOIN st_execution_scopes t ON t.id=r.scope_id WHERE t.scope_key=? AND t.parent_scope_id=? AND r.run_key=? FOR UPDATE");
-                let row=sqlx::query(sqlx::AssertSqlSafe(sql)).bind(origin.scope.storage_key())
-                    .bind(tx.scope.id).bind(origin.run_id.as_str()).fetch_optional(&mut *tx.conn).await?;
-                row.as_ref().map(run_row).transpose()?
-            };
-            crate::checks::team_writer(record, run.as_ref().map(|row|&row.run),attempt,tx.now)?;
+        if let Some((origin, attempt)) = origin
+            && !authorize_writer(&mut tx, record, origin, attempt).await? {
+            return Ok(false);
         }
         let updated = if record.version == 0 {
             let current: Option<u64> = sqlx::query_scalar(

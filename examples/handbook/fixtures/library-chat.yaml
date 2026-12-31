@@ -1,0 +1,7 @@
+key: librarian
+model: desk
+instructions: Help visitors.
+background_agent: research
+subagents:
+  - key: reader
+    description: Check a title.

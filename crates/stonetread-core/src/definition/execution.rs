@@ -29,6 +29,7 @@ impl AgentResources {
                 self.include_local(tool);
             }
         }
+        self.background_agent = agent.background_agent().cloned();
         self.subagents
             .extend(agent.subagents().iter().map(|a| a.key.clone()));
         for set in agent.toolsets() {

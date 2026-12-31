@@ -168,9 +168,10 @@ pub mod task {
     };
     pub use crate::task_watch::TaskWatch;
     pub use stonetread_core::{TaskSource, TeamLink};
+    pub use stonetread_engine::{BackgroundAction, BackgroundDecision, BackgroundRequest};
     pub use stonetread_engine::{
         TaskEvent, TaskInputKey, TaskInputObservation, TaskInputReceipt, TaskInputStatus,
-        TaskToolOutcome,
+        TaskOrigin, TaskToolOutcome,
     };
 }
 

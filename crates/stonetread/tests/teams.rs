@@ -1522,3 +1522,6 @@ mod inputs;
 mod lookup;
 #[path = "teams/subtree_limits.rs"]
 mod subtree_limits;
+
+#[path = "teams/background.rs"]
+mod background;

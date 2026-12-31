@@ -252,6 +252,8 @@ pub(crate) async fn request(inner: &Arc<Inner>, request: RunRequest) -> Result<R
         requested_by,
         messages: request.messages,
         request: StoredRunRequest {
+            source: None,
+            task_roots: std::collections::BTreeMap::new(),
             team: None,
             dispatch_id: None,
             client_tools: request.client_tools,
@@ -1025,7 +1027,15 @@ async fn taken_over(inner: &Arc<Inner>, record: RunRecord, sent: Instant, place:
             // The event history itself may be unreadable. Publish a terminal failure and
             // mark uncertain calls from their own durable rows without executing another body.
             tracing::error!(%error, run = %run.run_id, "the retry limit was reached with unreadable history");
-            too_many_attempts(inner, &record, &port, &signals, Repair::default(), place).await;
+            Box::pin(too_many_attempts(
+                inner,
+                &record,
+                &port,
+                &signals,
+                Repair::default(),
+                place,
+            ))
+            .await;
             return;
         }
         Err(error) => {
@@ -1037,7 +1047,10 @@ async fn taken_over(inner: &Arc<Inner>, record: RunRecord, sent: Instant, place:
     };
     // Core O6: the takeovers that followed a lapse or a failure; hand-overs do not count.
     if record.failed_attempts >= inner.settings.worker.max_attempts {
-        too_many_attempts(inner, &record, &port, &signals, repair, place).await;
+        Box::pin(too_many_attempts(
+            inner, &record, &port, &signals, repair, place,
+        ))
+        .await;
         return;
     }
     if write_repair(&port, &repair).await.is_err() {

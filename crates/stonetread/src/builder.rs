@@ -33,6 +33,7 @@ pub struct RuntimeBuilder {
     agents: Vec<Agent>,
     task_leads: Vec<(stonetread_core::AgentKey, stonetread_core::Collaboration)>,
     task_lead_policy: Option<Arc<TaskLeadPolicyFn>>,
+    background_task_policy: Option<Arc<stonetread_engine::BackgroundTaskPolicyFn>>,
     resolver: Option<Arc<dyn AgentResolver>>,
     tool_only_resolver: bool,
     observers: Vec<(String, Arc<dyn RunObserver>)>,
@@ -94,6 +95,7 @@ impl RuntimeBuilder {
             agents: Vec::new(),
             task_leads: Vec::new(),
             task_lead_policy: None,
+            background_task_policy: None,
             resolver: None,
             tool_only_resolver: false,
             observers: Vec::new(),
@@ -156,7 +158,7 @@ impl RuntimeBuilder {
     }
 
     /// Opt in to independent tasks for keys discovered after startup. Called on
-    /// each explicit task submission, including retries, for keys not registered
+    /// each explicit submission and authorized background operation for keys not registered
     /// by [`Self::agent`] or [`Self::task_lead`]. Requires an agent source or resolver.
     ///
     /// Authenticate the requester before submitting. Return `Ok(Some(limits))`
@@ -174,6 +176,29 @@ impl RuntimeBuilder {
         let policy: Arc<TaskLeadPolicyFn> =
             Arc::new(move |thread, agent, by| policy(thread, agent, by).boxed());
         self.definitions.duplicate |= self.task_lead_policy.replace(policy).is_some();
+        self
+    }
+
+    /// Authorize the four background commands issued by a conversation model.
+    /// This callback must be read-only and repeatable. A start is checked again
+    /// before admission. Deny with `Ok(None)`. The host supplies a stable
+    /// request ID, effective lead, private instruction and permitted options.
+    /// Resolver-backed leads also need [`Self::task_lead_policy`] or [`Self::task_lead`].
+    /// Recheck current access at execution, approval and dispatch.
+    pub fn background_task_policy<F, Fut>(mut self, policy: F) -> Self
+    where
+        F: Fn(crate::task::BackgroundRequest) -> Fut + Send + Sync + 'static,
+        Fut: Future<
+                Output = std::result::Result<
+                    Option<crate::task::BackgroundDecision>,
+                    crate::ResolveError,
+                >,
+            > + Send
+            + 'static,
+    {
+        let policy: Arc<stonetread_engine::BackgroundTaskPolicyFn> =
+            Arc::new(move |request| policy(request).boxed());
+        self.definitions.duplicate |= self.background_task_policy.replace(policy).is_some();
         self
     }
 
@@ -478,11 +503,9 @@ impl RuntimeBuilder {
     /// `INVALID_ARGUMENT` names the setting that is wrong; nothing is left running then.
     pub async fn build(mut self) -> Result<Runtime> {
         // 1. The store, then the store's limits, before anything starts (core part C-4).
-        let Some(store) = self.store.clone() else {
-            return Err(Error::invalid_argument(
-                "a store is required: give the builder `.store(MysqlStore::connect(&url).await?)` or `.store(MemoryStore::new())`",
-            ));
-        };
+        let store = self.store.take().ok_or_else(|| Error::invalid_argument(
+            "a store is required: give the builder `.store(MysqlStore::connect(&url).await?)` or `.store(MemoryStore::new())`",
+        ))?;
         self.settings.validate()?;
         self.check_providers()?;
         for (name, _) in &self.observers {
@@ -497,8 +520,9 @@ impl RuntimeBuilder {
         });
         // 2. The tailer. Never a struct literal of `TailerSettings`: its `testing` field would
         // break one as soon as the feature is unified on.
+        let flush_interval = self.settings.worker.flush_interval;
         #[cfg_attr(not(feature = "testing"), allow(unused_mut))]
-        let mut tailer_settings = TailerSettings::new(self.settings.worker.flush_interval);
+        let mut tailer_settings = TailerSettings::new(flush_interval);
         #[cfg(feature = "testing")]
         {
             tailer_settings.manual = self.manual;
@@ -513,13 +537,13 @@ impl RuntimeBuilder {
         let cell = RuntimeCell::new();
 
         // 5. The engine.
-        let flush_interval = self.settings.worker.flush_interval;
         let mut engine = Engine::builder()
             .delegated_approvals(self.delegated_approvals)
             .store(waking)
             .translator(Arc::new(Translator::new()))
             .settings(self.settings)
             .agent_policy(self.agent_policy)
+            .background_task_policy(self.background_task_policy)
             .data(self.data)
             .context_policy(self.policy)
             .output_speed(self.speed);

@@ -13,6 +13,7 @@
 - Validate agent definitions without starting a worker. Supply a batch of trusted candidate references to check the declared delegates without an extra lookup per candidate.
 - Use typed catalog inventory and read complete default and per-Skill tool requirements from a checked draft. Listing requirements does not activate a Skill or grant access.
 - Use `AgentValidator.check` for draft checks. Python now supports candidate batches and immutable installs through the same native code.
+- Allow a published conversation role to select a registered `background_agent`. A separate host policy authorizes model-initiated work. Reattach through an authorized task thread and inspect the durable origin after restart.
 - Share immutable application data during a single assembly attempt. The host still checks live authority before model and tool calls and disclosure.
 - `AgentStore::install` checks immutable deployment keys before creating missing definitions, with bounded head reads on MySQL. Identical batches can be retried after a partial write.
 - No database migration is required.

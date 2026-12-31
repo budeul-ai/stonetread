@@ -1633,3 +1633,39 @@ rust = "crates/stonetread-core/src/skill.rs::stored_document_matches_directory_a
 [[pair]]
 python = "crates/stonetread-py/tests/test_definitions.py::test_declared_selectors_and_tool_origins_need_no_connection"
 rust = "crates/stonetread/tests/tool_requirements.rs::selector_becomes_a_connection_only_after_host_binding"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_background.py::test_published_chat_uses_the_declared_lead"
+rust = "crates/stonetread/tests/background_agent.rs::published_chat_uses_the_declared_lead"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_background.py::test_host_layer_requires_current_authorization"
+rust = "crates/stonetread/tests/background_agent.rs::host_layer_requires_current_authorization"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_background.py::test_background_agent_is_explicit_and_unambiguous"
+rust = "crates/stonetread/tests/background_agent.rs::background_agent_is_explicit_and_unambiguous"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_background.py::test_task_lead_policy_alone_does_not_authorize_foreground_tools"
+rust = "crates/stonetread/tests/background_agent.rs::unsupported_turns_and_missing_admission_never_offer_commands"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_background.py::test_dynamic_background_policy"
+rust = "crates/stonetread/tests/teams/background.rs::dynamic_background_policy"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_background.py::test_host_changes_before_commit"
+rust = "crates/stonetread/tests/teams/background.rs::host_changes_before_commit"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_background.py::test_memory_origins"
+rust = "crates/stonetread/tests/task_origin.rs::memory_origins"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_background.py::test_mysql_origins"
+rust = "crates/stonetread/tests/task_origin.rs::mysql_origins"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_background.py::test_continuation_preserves_origin_and_publication_identity"
+rust = "crates/stonetread/tests/task_origin.rs::memory_origins"

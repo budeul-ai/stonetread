@@ -321,6 +321,15 @@ impl AguiRunOptions {
 /// start the run or carry it on.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct StoredRunRequest {
+    /// Unique public message bound by the input transaction. A merged or ambiguous
+    /// request has no source. This does not grant access to the message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<crate::TaskSource>,
+    /// The root reserved by each foreground tool call in this physical run.
+    /// Only the team admission transaction may add entries. A continuation
+    /// starts with an empty map, even when it inherits the original input.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub task_roots: std::collections::BTreeMap<ToolCallId, String>,
     /// Address of an asynchronous team task.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub team: Option<crate::TeamLink>,
@@ -844,6 +853,8 @@ mod tests {
     #[test]
     fn a_stored_run_request_round_trips_through_json_in_its_stored_shape() {
         let request = StoredRunRequest {
+            source: None,
+            task_roots: std::collections::BTreeMap::new(),
             team: None,
             dispatch_id: None,
             client_tools: Some(vec![

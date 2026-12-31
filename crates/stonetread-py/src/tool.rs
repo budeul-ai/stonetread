@@ -544,13 +544,7 @@ impl PyToolContext {
     /// The original public question verified for this root task.
     #[getter]
     fn task_source<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let Some(source) = self.cx.task_source() else {
-            return Ok(py.None().into_bound(py));
-        };
-        convert::Record::new(py)
-            .set("message_id", source.message_id.as_str())?
-            .set("seq", source.seq)?
-            .build("TaskSource")
+        crate::tasks::background::source_to_py(py, self.cx.task_source())
     }
 
     /// The run that makes the call.
