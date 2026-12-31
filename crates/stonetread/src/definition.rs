@@ -356,34 +356,7 @@ impl Definitions {
                     provider: resolved.provider.name().into(),
                     name: resolved.model,
                 };
-                uses.tools
-                    .extend(agent.tools().iter().map(|t| t.name().to_owned()));
-                for skill in agent.skills() {
-                    if !uses.skills.insert(skill.name().to_owned()) {
-                        continue;
-                    }
-                    if skill.is_preloaded() {
-                        uses.preloaded_skills.insert(skill.name().to_owned());
-                    }
-                    // Local names (including "__") are already in tools. Report
-                    // new remote references without widening the bound provider.
-                    for name in skill.tool_refs() {
-                        if uses.tools.insert(name.clone())
-                            && let Some((set, member)) = stonetread_core::split_toolset_tool(name)
-                            && let Some(Some(members)) = uses.members.get_mut(set)
-                        {
-                            members.insert(member.to_owned());
-                        }
-                    }
-                }
-                for set in agent.toolsets() {
-                    uses.members.entry(set.name().into()).or_default();
-                    uses.toolsets.insert(set.name().into());
-                    if let Some(account) = set.account() {
-                        uses.accounts.insert(account.into());
-                        uses.connections.insert(set.name().into(), account.into());
-                    }
-                }
+                record_layer_resources(&agent, &mut uses);
                 if &uses != checked.uses() {
                     authorize(start.clone(), uses.clone()).await?;
                 }
@@ -416,6 +389,37 @@ impl Definitions {
         Ok(agent)
     }
 }
+fn record_layer_resources(agent: &Agent, uses: &mut AgentResources) {
+    uses.tools
+        .extend(agent.tools().iter().map(|t| t.name().to_owned()));
+    for skill in agent.skills() {
+        if !uses.skills.insert(skill.name().to_owned()) {
+            continue;
+        }
+        if skill.is_preloaded() {
+            uses.preloaded_skills.insert(skill.name().to_owned());
+        }
+        // Local names (including "__") are already in tools. Report
+        // new remote references without widening the bound provider.
+        for name in skill.tool_refs() {
+            if uses.tools.insert(name.clone())
+                && let Some((set, member)) = stonetread_core::split_toolset_tool(name)
+                && let Some(Some(members)) = uses.members.get_mut(set)
+            {
+                members.insert(member.to_owned());
+            }
+        }
+    }
+    for set in agent.toolsets() {
+        uses.members.entry(set.name().into()).or_default();
+        uses.toolsets.insert(set.name().into());
+        if let Some(account) = set.account() {
+            uses.accounts.insert(account.into());
+            uses.connections.insert(set.name().into(), account.into());
+        }
+    }
+}
+
 fn valid_revision(id: &str) -> bool {
     !id.is_empty() && id.len() <= 256
 }
