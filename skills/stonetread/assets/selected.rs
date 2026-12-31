@@ -1,6 +1,7 @@
 //! One published role, with and without a skill. No network or database.
 use serde_json::json;
 use stonetread::TaskStatus;
+use stonetread::definition::AgentStore;
 use stonetread::prelude::*;
 use stonetread::testing::ScriptedProvider;
 
