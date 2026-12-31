@@ -4,7 +4,9 @@
 
 # StoneTread
 
-**Build agents in Rust and Python that pause for approval and resume where they left off.**
+**StoneTread is a general-purpose, open-source Agent Framework for Rust and Python.**
+
+Agents can pause for approval and resume where they left off.
 
 [![Latest release](https://img.shields.io/github/v/release/budeul-ai/stonetread?label=release&color=087960)](https://github.com/budeul-ai/stonetread/releases/latest)
 [![CI](https://github.com/budeul-ai/stonetread/actions/workflows/ci.yml/badge.svg?branch=main&event=push)](https://github.com/budeul-ai/stonetread/actions/workflows/ci.yml)
