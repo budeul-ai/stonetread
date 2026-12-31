@@ -21,7 +21,10 @@ async fn check_install(store: impl AgentStore) -> anyhow::Result<()> {
         validator.check(spec).await.expect("valid definition")
     };
     let actor = Author::user("publisher");
-    assert!(store.install(Vec::new(), &actor).await?.is_empty());
+    assert_eq!(
+        store.install(Vec::new(), &actor).await?,
+        [] as [stonetread::StoredAgent; 0]
+    );
     let original = check("Guide", "first").await;
     let key = &original.spec().key;
     let (a, b) = tokio::join!(
@@ -41,7 +44,7 @@ async fn check_install(store: impl AgentStore) -> anyhow::Result<()> {
         let error = store
             .install(vec![pending.clone(), last], &actor)
             .await
-            .unwrap_err();
+            .expect_err("duplicate or conflicting draft");
         assert_eq!(error.code(), code);
         assert!(
             store
@@ -72,7 +75,11 @@ async fn check_install(store: impl AgentStore) -> anyhow::Result<()> {
     batch.push(new.clone());
     batch.push(original.clone());
     assert_eq!(
-        store.install(batch, &actor).await.unwrap_err().code(),
+        store
+            .install(batch, &actor)
+            .await
+            .expect_err("retired key")
+            .code(),
         ErrorCode::AgentAlreadyExists
     );
     assert!(
