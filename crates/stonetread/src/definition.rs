@@ -358,15 +358,24 @@ impl Definitions {
                 };
                 uses.tools
                     .extend(agent.tools().iter().map(|t| t.name().to_owned()));
-                uses.skills
-                    .extend(agent.skills().iter().map(|s| s.name().to_owned()));
-                uses.preloaded_skills.extend(
-                    agent
-                        .skills()
-                        .iter()
-                        .filter(|s| s.is_preloaded())
-                        .map(|s| s.name().to_owned()),
-                );
+                for skill in agent.skills() {
+                    if !uses.skills.insert(skill.name().to_owned()) {
+                        continue;
+                    }
+                    if skill.is_preloaded() {
+                        uses.preloaded_skills.insert(skill.name().to_owned());
+                    }
+                    // Local names (including "__") are already in tools. Report
+                    // new remote references without widening the bound provider.
+                    for name in skill.tool_refs() {
+                        if uses.tools.insert(name.clone())
+                            && let Some((set, member)) = stonetread_core::split_toolset_tool(name)
+                            && let Some(Some(members)) = uses.members.get_mut(set)
+                        {
+                            members.insert(member.to_owned());
+                        }
+                    }
+                }
                 for set in agent.toolsets() {
                     uses.members.entry(set.name().into()).or_default();
                     uses.toolsets.insert(set.name().into());

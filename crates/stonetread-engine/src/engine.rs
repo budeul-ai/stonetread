@@ -322,6 +322,58 @@ impl EngineBuilder {
         self
     }
 
+    /// Shared with the facade's workerless definition validator.
+    #[doc(hidden)]
+    pub fn validate_static_agents<'a>(
+        agents: impl IntoIterator<Item = &'a Agent>,
+        models: &ModelRegistry,
+        data: &DataMap,
+        require_declared_permissions: bool,
+        policy: &ContextPolicy,
+    ) -> Result<()> {
+        policy.validate()?;
+        let check_summary =
+            |policy: &stonetread_core::ContextPolicy| -> stonetread_core::Result<()> {
+                if let stonetread_core::Compaction::Auto {
+                    summary_model: Some(name),
+                    ..
+                } = &policy.compaction
+                {
+                    models
+                        .resolve(name)
+                        .map_err(|e| Error::invalid_argument(e.to_string()))?
+                        .spec
+                        .validate()?;
+                }
+                Ok(())
+            };
+        check_summary(policy)?;
+        for agent in agents {
+            crate::assemble::check_tools(agent, data, None, require_declared_permissions)
+                .map_err(Error::invalid_argument)?;
+            if agent.is_tool_only() {
+                continue;
+            }
+            if let Some(policy) = agent.context_policy() {
+                check_summary(policy)?;
+            }
+            {
+                let selected = models
+                    .resolve(agent.model())
+                    .map_err(|e| Error::invalid_argument(e.to_string()))?;
+                selected.spec.validate().map_err(|error| {
+                    Error::invalid_argument(format!(
+                        "the model `{}` of agent `{}`: {}",
+                        agent.model(),
+                        agent.key(),
+                        error.message()
+                    ))
+                })?;
+            }
+        }
+        Ok(())
+    }
+
     /// The agent loop, when no body was given.
     fn agent_loop(
         providers: Vec<Arc<dyn ModelProvider>>,
@@ -353,9 +405,6 @@ impl EngineBuilder {
                 "the agent loop needs an agent or an agent resolver",
             ));
         }
-        // The compaction, the run summary and the tool result limit of the engine-wide policy
-        // (an agent's own is checked by `Agent::build`).
-        policy.validate()?;
         speed.validate()?;
         let mut fixed = HashMap::new();
         for agent in agents {
@@ -373,45 +422,13 @@ impl EngineBuilder {
         let models = providers
             .into_iter()
             .fold(ModelRegistry::new(), ModelRegistry::provider);
-        // Validate fixed providers before starting workers, including compaction.
-        let check_summary =
-            |policy: &stonetread_core::ContextPolicy| -> stonetread_core::Result<()> {
-                if let stonetread_core::Compaction::Auto {
-                    summary_model: Some(name),
-                    ..
-                } = &policy.compaction
-                {
-                    models
-                        .resolve(name)
-                        .map_err(|e| Error::invalid_argument(e.to_string()))?
-                        .spec
-                        .validate()?;
-                }
-                Ok(())
-            };
-        check_summary(&policy)?;
-        for (key, agent) in &fixed {
-            crate::assemble::check_tools(agent, &data, None, require_declared_permissions)
-                .map_err(Error::invalid_argument)?;
-            if agent.is_tool_only() {
-                continue;
-            }
-            if let Some(policy) = agent.context_policy() {
-                check_summary(policy)?;
-            }
-            {
-                let selected = models
-                    .resolve(agent.model())
-                    .map_err(|e| Error::invalid_argument(e.to_string()))?;
-                selected.spec.validate().map_err(|error| {
-                    Error::invalid_argument(format!(
-                        "the model `{}` of agent `{key}`: {}",
-                        agent.model(),
-                        error.message()
-                    ))
-                })?;
-            }
-        }
+        Self::validate_static_agents(
+            fixed.values(),
+            &models,
+            &data,
+            require_declared_permissions,
+            &policy,
+        )?;
         Ok(Arc::new(RunLoop {
             parts: Arc::new(LoopParts {
                 models,

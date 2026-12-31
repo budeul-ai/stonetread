@@ -274,6 +274,50 @@ impl AgentStore for MysqlAgents {
                 .collect()
         })
     }
+    fn install_heads<'a>(
+        &'a self,
+        keys: &'a [AgentKey],
+    ) -> StoreFuture<'a, std::collections::BTreeMap<AgentKey, StoredAgent>> {
+        Box::pin(async move {
+            let mut heads = std::collections::BTreeMap::new();
+            // Keep full JSON rows bounded; use the binary primary key for exact matches.
+            for batch in keys.chunks(64) {
+                for key in batch {
+                    key.validate()?;
+                }
+                let rows = sqlx::query_as::<_, (Vec<u8>, u64, Option<Json<AgentSpec>>, bool)>(
+                    "SELECT agent_key, revision, spec, deleted_at IS NULL FROM st_agents
+                     JOIN JSON_TABLE(?, '$[*]' COLUMNS (
+                        id VARBINARY(128) PATH '$' ERROR ON ERROR
+                     )) AS p ON p.id=agent_key",
+                )
+                .bind(Json(batch))
+                .fetch_all(&self.0.pool)
+                .await
+                .map_err(store_failed)?;
+                for (key, revision, spec, active) in rows {
+                    let (Some(Json(spec)), true) = (spec, active) else {
+                        return Err(Error::new(
+                            stonetread_core::ErrorCode::AgentAlreadyExists,
+                            "retired agent key",
+                        ));
+                    };
+                    if spec.key.as_str().as_bytes() != key {
+                        return Err(Error::store("agent key mismatch"));
+                    }
+                    heads.insert(
+                        spec.key.clone(),
+                        StoredAgent {
+                            spec,
+                            revision: revision.to_string(),
+                        },
+                    );
+                }
+            }
+            Ok(heads)
+        })
+    }
+
     fn active_revisions<'a>(
         &'a self,
         pins: &'a [(AgentKey, String)],

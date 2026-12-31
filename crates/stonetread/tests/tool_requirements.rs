@@ -152,3 +152,94 @@ fn resource_summary_keeps_the_original_wire_format_and_imports() -> anyhow::Resu
     assert_eq!(serde_json::to_value(core)?, original);
     Ok(())
 }
+
+#[tokio::test]
+async fn policy_sees_layer_skill_members_before_connecting() -> anyhow::Result<()> {
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    for (deny, mixed) in [(true, false), (false, false), (false, true)] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let connected = calls.clone();
+        let catalog = AgentCatalog::builder()
+            .model("daily", "scripted", "guide")
+            .toolset_provider("routes", move |_| {
+                connected.fetch_add(1, Ordering::SeqCst);
+                async {
+                    Ok(Some(
+                        ScriptedToolset::new("routes")
+                            .account("branch")
+                            .tool("train", "Train times")
+                            .tool("bus", "Bus times")
+                            .policy(ToolsetPolicy::closed("unknown").open(["train", "bus"])),
+                    ))
+                }
+            })
+            .skill(skill("rail", &["routes__train"]))
+            .build()?;
+        let roles = MemoryAgents::new();
+        let model = ScriptedProvider::new();
+        let model = if deny { model } else { model.then_text("ok") };
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let policies = seen.clone();
+        let rt = Runtime::builder()
+            .model_provider(model.clone())
+            .store(MemoryStore::new())
+            .catalog(catalog)
+            .agent_source(roles.clone())
+            .agent_layer(|_, _| async {
+                Ok(AgentLayer::new().skill(skill("bus", &["routes__bus"]).preload()))
+            })
+            .agent_policy(move |_, resources| {
+                let blocked = deny && resources.tools.contains("routes__bus");
+                policies.lock().expect("policy").push(resources);
+                async move {
+                    if blocked {
+                        return Err(ResolveError::new("only rail"));
+                    }
+                    Ok(())
+                }
+            })
+            .build()
+            .await?;
+        let mut yaml =
+            String::from("key: desk\nmodel: daily\ninstructions: Advise\nskills: [rail]\n");
+        if mixed {
+            yaml.push_str("toolsets: [{use: routes, tools: [train]}]");
+        }
+        let by = Author::user("editor");
+        roles
+            .create(rt.check_agent(AgentSpec::from_yaml(yaml)?).await?, &by)
+            .await?;
+        let result = rt
+            .run(RunRequest::threadless("desk").message(Message::user("go")))
+            .await?
+            .wait()
+            .await?;
+        let checks = seen.lock().expect("policy").clone();
+        assert_eq!(checks[0].members["routes"], Some(names(["train"])));
+        assert!(checks.len() >= 2);
+        for step in &checks[1..] {
+            assert_eq!(step.members["routes"], Some(names(["train", "bus"])));
+            assert!(step.tools.contains("routes__bus"));
+            assert!(step.preloaded_skills.contains("bus"));
+        }
+        if deny {
+            assert!(matches!(result.outcome, Outcome::Failed(_)));
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+        } else {
+            assert_eq!(result.text(), "ok");
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            // The layer cannot expand an explicitly narrowed connection.
+            assert_eq!(
+                model.requests()[0].tool_names().contains(&"routes__bus"),
+                !mixed
+            );
+        }
+        model.assert_done();
+        rt.shutdown().await;
+    }
+    Ok(())
+}

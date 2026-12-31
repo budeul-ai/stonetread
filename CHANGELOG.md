@@ -6,6 +6,7 @@
 - Validate agent definitions without starting a worker. Supply a batch of trusted candidate references to check the declared delegates without an extra lookup per candidate.
 - Inspect default and per-Skill tool requirements, including overlapping members. Listing requirements does not activate a Skill or grant access.
 - Share immutable application data during a single assembly attempt. The host still checks live authority before model and tool calls and disclosure.
+- `AgentStore::install` checks immutable deployment keys before creating missing definitions, with bounded head reads on MySQL. Identical batches can be retried after a partial write.
 - No database migration is required.
 
 ## 0.4.4

@@ -102,3 +102,20 @@ fn active_pins_in_an_existing_store() -> Result<()> {
     assert_eq!(err.code(), ErrorCode::StoreFailed);
     Ok(())
 }
+
+#[test]
+fn installing_in_an_existing_store_reuses_the_opaque_revision_and_refuses_retired_keys()
+-> Result<()> {
+    let draft = |id: &str| {
+        let spec = edition(&id.into(), "new");
+        let uses = spec.uses();
+        CheckedAgent::from_validated(spec, uses)
+    };
+    let actor = Author::user("publisher");
+    let store: &dyn AgentStore = &Archive;
+    let stored = block_on(store.install(vec![draft("guide")], &actor))?;
+    assert_eq!(stored[0].revision, "new");
+    let err = block_on(store.install(vec![draft("retired")], &actor)).expect_err("retired");
+    assert_eq!(err.code(), ErrorCode::AgentAlreadyExists);
+    Ok(())
+}

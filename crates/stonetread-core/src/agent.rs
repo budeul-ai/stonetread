@@ -1101,7 +1101,7 @@ pub struct ToolsetSnapshot {
 }
 
 // A provider can retain a RunStart to recheck access on a later tool call.
-// Only the in-flight assembly owns the slot, so such a clone cannot retain its data.
+// The assembly clears the slot when it ends. Clones hold only weak references.
 type AssemblyValue = Arc<dyn std::any::Any + Send + Sync>;
 
 #[derive(Default)]
@@ -1118,6 +1118,22 @@ impl AssemblyScope {
         if let Ok(mut slot) = self.0.lock() {
             slot.frozen = true;
         }
+    }
+}
+
+impl Drop for AssemblyScope {
+    fn drop(&mut self) {
+        // A concurrent reader may already have upgraded its weak reference.
+        // Clear the slot before returning and run host destructors without the lock.
+        let value = {
+            let mut slot = self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            slot.frozen = true;
+            slot.value.take()
+        };
+        drop(value);
     }
 }
 
@@ -1959,6 +1975,35 @@ mod tests {
             refused(assistant().output_speed(OutputSpeed::chars_per_sec(0))),
             ErrorCode::InvalidArgument
         );
+    }
+
+    #[test]
+    fn assembly_end_clears_the_slot_even_while_a_reader_holds_it() {
+        struct CheckLock(Weak<Mutex<AssemblySlot>>);
+        impl Drop for CheckLock {
+            fn drop(&mut self) {
+                if let Some(slot) = self.0.upgrade() {
+                    assert!(
+                        slot.try_lock().is_ok(),
+                        "host destructor ran under the lock"
+                    );
+                }
+            }
+        }
+
+        let input = RunStart::new("t".into(), "r".into(), "desk".into(), None, 1);
+        let (start, scope) = input.begin_assembly();
+        let reader = start.assembly.upgrade().expect("live slot");
+        let retained = start.clone();
+        start
+            .set_assembly_data(CheckLock(Arc::downgrade(&reader)))
+            .expect("source");
+        assert!(retained.assembly_data::<CheckLock>().is_some());
+        // Cancellation can drop the scope before the source has returned.
+        drop(scope);
+        assert!(retained.assembly_data::<CheckLock>().is_none());
+        assert!(retained.set_assembly_data(0_u8).is_err());
+        assert!(reader.lock().expect("slot").value.is_none());
     }
 
     #[test]

@@ -404,6 +404,16 @@ let saved = agents.create(checked, &editor.author()).await?;
 
 `direct`는 앱이 권한과 판본을 확인한 [동적 직접 후보](#candidate-batch)의 전체 목록이다. 해당 발행에서 후보별 소스 조회를 생략한다. 빈 목록도 그대로 검사하며, 누락·중복·여분 항목이 있으면 실패한다. 후보를 소스에서 개별 조회할 때는 `validator.check(spec).await?`를 쓴다. [인쇄소 예제](https://github.com/budeul-ai/stonetread/blob/main/examples/handbook/src/bin/print-catalog.rs)에서 워커 기동이나 모델 호출 없이 두 정의를 발행한다.
 
+여러 워커가 같은 배포판을 설치할 때는 판본별로 다른 키를 정하고, 허용한 정의를 모두 검증한 뒤 묶어서 설치한다.
+
+```rust
+let installed = agents.install(vec![press, desk], &publisher).await?;
+```
+
+`AgentStore::install`은 입력 순서를 유지하고 같은 키와 내용이 이미 있으면 그 판본을 돌려준다. 중복 키, 내용이 다른 기존 판본, 폐기한 키는 저장 전에 거절한다. MySQL 구현은 기존 판본을 최대 64개씩 읽는다. 동시에 다른 워커가 먼저 만들면 저장된 본문까지 비교한다.
+
+저장은 키마다 독립적이다. 생성 도중 취소되거나 저장소에 장애가 나면 일부 판본이 남을 수 있다. 같은 입력으로 재시도하고, 모두 성공한 뒤에만 앱의 활성 참조를 교체한다.
+
 ### 선언, 등록, 실행에서 본 자원 {#resources}
 
 Rust의 `AgentResources`가 나타내는 범위는 얻은 시점에 따라 달라진다. 0.4.x에서는 기존 이름 `AgentUses`도 같은 타입을 가리킨다. 다음 호환성 변경 전에 새 이름으로 바꾼다. 직렬화 필드는 유지한다.

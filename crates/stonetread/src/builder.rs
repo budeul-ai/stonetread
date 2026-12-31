@@ -548,18 +548,32 @@ impl RuntimeBuilder {
     /// policy, layer, toolset providers or model stream.
     pub async fn build_validator(mut self) -> Result<crate::AgentValidator> {
         self.check_limits()?;
-        self.prepare_definitions()
+        let models = self.definition_models();
+        stonetread_engine::EngineBuilder::validate_static_agents(
+            &self.agents,
+            &models,
+            &self.data,
+            self.settings.require_declared_permissions,
+            &self.policy,
+        )?;
+        self.prepare_definitions(models)
             .await?
             .map(crate::AgentValidator)
             .ok_or_else(|| Error::invalid_argument("configure catalog or agent_source first"))
     }
 
-    async fn prepare_definitions(&mut self) -> Result<Option<Arc<crate::definition::Definitions>>> {
-        let config = std::mem::take(&mut self.definitions);
-        let models = self.providers.iter().cloned().fold(
+    fn definition_models(&self) -> stonetread_core::ModelRegistry {
+        self.providers.iter().cloned().fold(
             stonetread_core::ModelRegistry::new(),
             stonetread_core::ModelRegistry::provider,
-        );
+        )
+    }
+
+    async fn prepare_definitions(
+        &mut self,
+        models: stonetread_core::ModelRegistry,
+    ) -> Result<Option<Arc<crate::definition::Definitions>>> {
+        let config = std::mem::take(&mut self.definitions);
         crate::definition::Definitions::setup(
             config,
             models,
@@ -582,7 +596,7 @@ impl RuntimeBuilder {
             ));
         };
         self.check_limits()?;
-        let definitions = Box::pin(self.prepare_definitions()).await?;
+        let definitions = Box::pin(self.prepare_definitions(self.definition_models())).await?;
         let resolver = self.resolver.or_else(|| {
             definitions
                 .as_ref()

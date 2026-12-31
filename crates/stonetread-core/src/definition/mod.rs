@@ -81,7 +81,8 @@ pub trait AgentSource: Send + Sync + 'static {
     /// Resolve the selected agent on every attempt, including child runs.
     /// Override to reuse an authorized batch read. Only `candidates: None`
     /// requests individual lookups. Failures never fall back to another source.
-    /// Publication checks and administrative reads always use [`Self::get`].
+    /// Administrative reads and unbatched publication checks use [`Self::get`].
+    /// Publication with an explicit batch skips candidate lookups.
     fn get_for_run<'a>(&'a self, start: &'a RunStart) -> RunDefinitionRead<'a> {
         Box::pin(async move { Ok(self.get(start.agent()).await?.map(Into::into)) })
     }
@@ -198,6 +199,88 @@ pub trait AgentStore: AgentSource {
         before: Option<&'a str>,
         limit: u32,
     ) -> BoxFuture<'a, Result<Vec<AgentRevision>>>;
+
+    /// Install immutable, host-authorized definitions in input order. Use a new key
+    /// for each deployment revision. Identical definitions are reused, never updated.
+    ///
+    /// Duplicate keys, conflicting active definitions and retired identities fail
+    /// preflight before the first create. A competing create is accepted only when
+    /// its full stored spec matches. Writes are individually committed: errors or
+    /// cancellation during creation may leave a subset installed. Retry the same
+    /// batch and expose it to users only after success.
+    fn install<'a>(
+        &'a self,
+        drafts: Vec<CheckedAgent>,
+        by: &'a Author,
+    ) -> BoxFuture<'a, Result<Vec<StoredAgent>>> {
+        Box::pin(async move {
+            use crate::{Error, ErrorCode};
+            by.validate()?;
+            let mut keys = std::collections::BTreeSet::new();
+            for draft in &drafts {
+                let spec = draft.spec();
+                spec.validate()?;
+                if !keys.insert(spec.key.clone()) {
+                    return Err(Error::invalid_argument("duplicate installation key"));
+                }
+            }
+            let keys: Vec<_> = keys.into_iter().collect();
+            let mut existing = self.install_heads(&keys).await?;
+            let conflict =
+                || Error::new(ErrorCode::AgentAlreadyExists, "agent key already allocated");
+            for draft in &drafts {
+                let spec = draft.spec();
+                if let Some(head) = existing.get(&spec.key)
+                    && (head.spec != *spec || head.revision.is_empty())
+                {
+                    return Err(conflict());
+                }
+            }
+            let mut rows = Vec::with_capacity(drafts.len());
+            for draft in drafts {
+                if let Some(head) = existing.remove(&draft.spec().key) {
+                    rows.push(head);
+                    continue;
+                }
+                let expected = draft.spec().clone();
+                let row = match self.create(draft, by).await {
+                    Ok(row) => row,
+                    Err(e) if e.code() == ErrorCode::AgentAlreadyExists => {
+                        self.get(&expected.key).await?.ok_or_else(conflict)?
+                    }
+                    Err(e) => return Err(e),
+                };
+                if row.spec != expected || row.revision.is_empty() {
+                    return Err(conflict());
+                }
+                rows.push(row);
+            }
+            Ok(rows)
+        })
+    }
+
+    /// Backend preflight for [`Self::install`]. Return active heads, omit unused
+    /// keys and reject retired identities. Override for batched storage reads.
+    fn install_heads<'a>(
+        &'a self,
+        keys: &'a [AgentKey],
+    ) -> BoxFuture<'a, Result<std::collections::BTreeMap<AgentKey, StoredAgent>>> {
+        Box::pin(async move {
+            let mut rows = std::collections::BTreeMap::new();
+            for key in keys {
+                key.validate()?;
+                if let Some(row) = self.get(key).await? {
+                    rows.insert(key.clone(), row);
+                } else if !self.history(key, None, 1).await?.is_empty() {
+                    return Err(crate::Error::new(
+                        crate::ErrorCode::AgentAlreadyExists,
+                        "retired agent key",
+                    ));
+                }
+            }
+            Ok(rows)
+        })
+    }
 
     /// Read exact revisions of active keys in input order, preserving repeats.
     /// A retired key, missing revision or deletion produces `None` in its slot.

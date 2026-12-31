@@ -170,3 +170,57 @@ async fn publication_reuses_the_runtime_checks() -> anyhow::Result<()> {
     runtime.shutdown().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn invalid_static_delegates_and_summary_models_fail_during_setup() -> anyhow::Result<()> {
+    let provider = ScriptedProvider::new();
+    let catalog = AgentCatalog::builder()
+        .model("local", "scripted", "demo")
+        .build()?;
+    let invalid_summary =
+        ContextPolicy::new().compaction(Compaction::auto().summary_model("typo:missing"));
+    let base = || {
+        Runtime::builder()
+            .catalog(catalog.clone())
+            .model_provider(provider.clone())
+    };
+    let fixed = || Agent::builder("fixed").model("scripted:demo");
+    let tool = fixed().tool(hours).build()?;
+    for (agent, strict, global) in [
+        (
+            Agent::builder("fixed").model("typo:missing").build()?,
+            false,
+            false,
+        ),
+        (tool.clone(), false, false),
+        (tool, true, false),
+        (
+            fixed().context_policy(invalid_summary.clone()).build()?,
+            false,
+            false,
+        ),
+        (fixed().build()?, false, true),
+    ] {
+        let build = || {
+            let mut cfg = base().agent(agent.clone());
+            if strict {
+                cfg = cfg.data(String::new()).require_declared_permissions();
+            }
+            if global {
+                cfg = cfg.context_policy(invalid_summary.clone());
+            }
+            cfg
+        };
+        let worker = build()
+            .store(MemoryStore::new())
+            .build()
+            .await
+            .expect_err("invalid static registration");
+        let Err(validator) = build().build_validator().await else {
+            anyhow::bail!("accepted an invalid static registration");
+        };
+        assert_eq!(validator.message(), worker.message());
+    }
+    assert!(provider.requests().is_empty());
+    Ok(())
+}
