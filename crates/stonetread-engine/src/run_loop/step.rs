@@ -124,7 +124,7 @@ impl Pending {
     ) -> Result<Vec<StoredCall>, Exit> {
         let boundary = live.progress.boundary();
         let mut window = read_window(live, boundary, std::mem::take(history)).await?;
-        let (mut request, mut marks) = request_of(live, &window);
+        let (mut request, mut marks, mut parts) = request_of(live, &window);
         let mut input_estimate = None;
         if !matches!(live.compaction, CompactionMode::Off) {
             let (measured, tokens) = live
@@ -134,7 +134,7 @@ impl Pending {
                 .map_err(Exit::Failed)?;
             if compactor::maybe_compact(live, &window, tokens).await? {
                 window = read_window(live, boundary, window.into_history()).await?;
-                (request, marks) = request_of(live, &window);
+                (request, marks, parts) = request_of(live, &window);
             } else {
                 request = measured;
                 input_estimate = Some(tokens);
@@ -145,12 +145,17 @@ impl Pending {
         let context = tool_history
             .context(live, &window, &request, capture.clone())
             .await?;
+        let (context, deliverables) =
+            crate::files::prepare(live, &window, &request, context, &mut parts, self.id()).await?;
         *history = window.into_history();
         may_start(live)?;
         // Compaction may have consumed the remaining token budget.
         live.progress.check_tokens()?;
         let response = stream::read(live, request, marks, self, input_estimate, context).await?;
-        let (messages, calls, reason) = messages_for(live, response);
+        let (mut messages, calls, reason) = messages_for(live, response);
+        if let Some(answer) = messages.last_mut() {
+            crate::files::complete(live, answer, deliverables).await?;
+        }
         self.finish.detail = Some(tool_history.finish(live, &reason, calls.first(), &capture)?);
         self.commit(live, messages, &calls).await?;
         Ok(calls)
@@ -199,8 +204,8 @@ pub(crate) struct Window {
     pub(crate) messages: Vec<StoredMessage>,
     /// A compaction cannot cover this as-yet unread message or anything after it.
     pub(crate) first_unread: Option<u64>,
-    /// The newest person message the run answers, when the compaction covers it.
-    pub(crate) kept: Option<StoredMessage>,
+    /// The usual retained question and any pinned inputs under an earlier summary.
+    pub(crate) kept: Vec<StoredMessage>,
     /// Tool messages by seq.
     pub(crate) results: HashMap<u64, StoredMessage>,
     pub(crate) calls: HashMap<ToolCallId, ToolCallRecord>,
@@ -208,6 +213,46 @@ pub(crate) struct Window {
 }
 
 impl Window {
+    /// Another queued turn can summarize these rows before this run starts.
+    /// Restore only the admitted sequences, in order, not the intervening history.
+    async fn restore_inputs(
+        live: &Live,
+        boundary: u64,
+        through: u64,
+        messages: &[StoredMessage],
+    ) -> Result<Vec<StoredMessage>, Exit> {
+        let mut kept: Vec<_> = kept_input(live, messages, boundary, through)
+            .await?
+            .into_iter()
+            .collect();
+        let record = &live.owned.record;
+        for &seq in &record.request.file_inputs {
+            if seq > through || kept.iter().any(|row| row.seq == seq) {
+                continue;
+            }
+            let query = MessageQuery::new(&record.scope)
+                .after_seq(seq.saturating_sub(1))
+                .through_seq(seq)
+                .context_for(live.key())
+                .roles([Role::User])
+                .visible_only();
+            if let Some(row) = read(|| live.store().messages(&query))
+                .await?
+                .into_iter()
+                .find(|row| {
+                    row.seq == seq
+                        && row.role == Role::User
+                        && row.visible
+                        && row.is_read_by(live.key())
+                })
+            {
+                kept.push(row);
+            }
+        }
+        kept.sort_unstable_by_key(|row| row.seq);
+        Ok(kept)
+    }
+
     /// A hidden host result is scoped to its task. Recheck on every step,
     /// including a cached transcript and a resumed continuation.
     async fn check_observations(&mut self, live: &Live) -> Result<(), Exit> {
@@ -371,9 +416,10 @@ async fn read_window(
     };
     let kept = match &compaction {
         Some(summary) => {
-            kept_input(live, &messages, boundary, summary.through_seq.min(boundary)).await?
+            Window::restore_inputs(live, boundary, summary.through_seq.min(boundary), &messages)
+                .await?
         }
-        None => None,
+        None => Vec::new(),
     };
     let mut window = Window {
         compaction,
@@ -419,7 +465,10 @@ async fn kept_input(
 }
 
 /// The step's request, with the name marks it put on others' messages (D34).
-pub(crate) fn request_of(live: &Live, window: &Window) -> (ModelRequest, Vec<String>) {
+pub(crate) fn request_of(
+    live: &Live,
+    window: &Window,
+) -> (ModelRequest, Vec<String>, crate::files::Parts) {
     let mut messages: Vec<_> = window.kept.iter().chain(&window.messages).collect();
     if let Some(turns) = &live.progress.turns {
         turns.order(&mut messages);
@@ -429,6 +478,7 @@ pub(crate) fn request_of(live: &Live, window: &Window) -> (ModelRequest, Vec<Str
         agent: live.key(),
         run_id: &live.owned.record.run_id,
         compaction: window.compaction.as_ref(),
+        file_inputs: &live.owned.record.request.file_inputs,
         messages: &messages,
         results: &window.results,
         calls: &window.calls,
@@ -465,6 +515,7 @@ fn messages_for(live: &Live, response: Response) -> (Vec<Message>, Vec<StoredCal
         })
         .collect();
     let mut assistant = Message::assistant(response.text)
+        .with_parts(response.parts)
         .id(response.text_id)
         .author(live.author.clone());
     assistant.tool_calls = calls

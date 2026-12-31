@@ -18,6 +18,7 @@ use crate::transport::{self, EventReader};
 #[derive(Clone)]
 pub(super) struct Reader {
     context: ModelToolContext,
+    files: crate::files::Output,
     parallel: bool,
     turn: Turn,
     calls: u32,
@@ -32,8 +33,10 @@ impl Reader {
     pub fn new(mut context: ModelToolContext, parallel: bool, endpoint: String) -> Self {
         context.history.clear();
         context.members.clear();
+        context.parts.clear();
         Self {
             context,
+            files: crate::files::Output::default(),
             parallel,
             turn: Turn::new(endpoint),
             calls: 0,
@@ -45,7 +48,7 @@ impl Reader {
         }
     }
 
-    fn part(&mut self, part: &Value, events: &mut Vec<ModelEvent>) -> Result<(), ModelError> {
+    fn signature(&mut self, part: &Value) -> Result<Option<String>, ModelError> {
         if part.get("thought").is_some_and(|v| !v.is_boolean()) {
             return Err(protocol("invalid Gemini thought marker"));
         }
@@ -64,7 +67,28 @@ impl Reader {
         if self.replay_bytes > MAX_PAYLOAD_BYTES {
             return Err(protocol("Gemini tool history too large"));
         }
-        if let Some(call) = part.get("functionCall") {
+        Ok(signature)
+    }
+
+    fn part(&mut self, part: &Value, events: &mut Vec<ModelEvent>) -> Result<(), ModelError> {
+        let signature = self.signature(part)?;
+        if let Some(blob) = part.get("inlineData") {
+            if part.get("text").is_some() || part.get("functionCall").is_some() {
+                return Err(protocol("ambiguous Gemini part"));
+            }
+            // A reasoning image is private, just like a thought signature.
+            if part["thought"] != true {
+                self.files.image(
+                    blob["mimeType"]
+                        .as_str()
+                        .ok_or_else(|| protocol("missing Gemini media type"))?,
+                    blob["data"]
+                        .as_str()
+                        .ok_or_else(|| protocol("missing Gemini image"))?,
+                    events.len(),
+                )?;
+            }
+        } else if let Some(call) = part.get("functionCall") {
             if part.get("text").is_some()
                 || call.get("partialArgs").is_some()
                 || call
@@ -192,6 +216,19 @@ impl From<Counts> for Usage {
 }
 
 impl EventReader for Reader {
+    fn observed(&self) -> bool {
+        self.files.pending()
+    }
+
+    fn take_files(&mut self) -> Option<(ModelToolContext, crate::files::Output)> {
+        self.files.pending().then(|| {
+            (
+                std::mem::take(&mut self.context),
+                std::mem::take(&mut self.files),
+            )
+        })
+    }
+
     fn response_model(&self) -> Option<&str> {
         self.response_model.as_deref()
     }
@@ -244,11 +281,17 @@ impl EventReader for Reader {
                 .map_err(|_| protocol("invalid Gemini usage"))?;
             self.usage = Some(counts.into());
         }
+        self.files.defer(&mut events)?;
         Ok(events)
     }
 
     fn finalize(&self) -> Result<Option<Usage>, ModelError> {
         if matches!(self.finish, Some(FinishReason::ToolCalls)) {
+            if self.files.pending() {
+                return Err(protocol(
+                    "cannot replay a signed Gemini tool turn with images",
+                ));
+            }
             self.turn.record(&self.context)?;
         }
         Ok(self.finish.as_ref().and(self.usage))

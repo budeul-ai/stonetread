@@ -658,6 +658,45 @@ impl Tx {
             .and_then(Kept::stored))
     }
 
+    async fn existing_messages(
+        &mut self,
+        keys: &[(String, String)],
+    ) -> Res<HashMap<(String, String), PriorMessage>> {
+        // Read only the typed parts for K4, not the full text and metadata
+        // of every echoed history message. Earlier rows omit both fields.
+        let found = sqlx::query(
+            "SELECT STRAIGHT_JOIN m.for_agent_key, m.message_key, m.seq, m.role, m.run_id, m.visible, \
+                    m.body->'$.parts' AS parts, m.body->'$.deliverables' AS deliverables \
+             FROM JSON_TABLE(?, '$[*]' COLUMNS ( \
+               agent VARCHAR(128) CHARACTER SET ascii COLLATE ascii_bin PATH '$[0]' ERROR ON ERROR, \
+               mkey VARCHAR(128) CHARACTER SET ascii COLLATE ascii_bin PATH '$[1]' ERROR ON ERROR \
+             )) AS k \
+             JOIN st_messages m FORCE INDEX (uq_messages_key) \
+               ON m.scope_id = ? AND m.for_agent_key = k.agent AND m.message_key = k.mkey",
+        )
+        .bind(Json(keys))
+        .bind(self.scope.id)
+        .fetch_all(&mut *self.conn)
+        .await?;
+        let mut had = HashMap::with_capacity(found.len());
+        for row in found {
+            let parts: Option<Json<Vec<stonetread_core::ContentPart>>> = row.try_get("parts")?;
+            let files: Option<Json<Vec<stonetread_core::FileRef>>> = row.try_get("deliverables")?;
+            had.insert(
+                (row.try_get("for_agent_key")?, row.try_get("message_key")?),
+                PriorMessage {
+                    seq: row.try_get("seq")?,
+                    role: row.try_get("role")?,
+                    owner: row.try_get("run_id")?,
+                    visible: row.try_get("visible")?,
+                    parts: parts.map_or_default(|p| p.0),
+                    deliverables: files.map_or_default(|d| d.0),
+                },
+            );
+        }
+        Ok(had)
+    }
+
     async fn keep(
         &mut self,
         messages: Vec<Message>,
@@ -675,25 +714,7 @@ impl Tx {
             (agent.to_owned(), message.id.as_str().to_owned())
         };
         let keys: Vec<(String, String)> = messages.iter().map(key).collect();
-        let found: Vec<(String, String, u64, String, Option<u64>, bool)> = sqlx::query_as(
-            "SELECT STRAIGHT_JOIN m.for_agent_key, m.message_key, m.seq, m.role, m.run_id, m.visible \
-             FROM JSON_TABLE(?, '$[*]' COLUMNS ( \
-               agent VARCHAR(128) CHARACTER SET ascii COLLATE ascii_bin PATH '$[0]' ERROR ON ERROR, \
-               mkey VARCHAR(128) CHARACTER SET ascii COLLATE ascii_bin PATH '$[1]' ERROR ON ERROR \
-             )) AS k \
-             JOIN st_messages m FORCE INDEX (uq_messages_key) \
-               ON m.scope_id = ? AND m.for_agent_key = k.agent AND m.message_key = k.mkey",
-        )
-        .bind(Json(&keys))
-        .bind(self.scope.id)
-        .fetch_all(&mut *self.conn)
-        .await?;
-        let mut had: HashMap<_, _> = found
-            .into_iter()
-            .map(|(agent, key, seq, role, owner, visible)| {
-                ((agent, key), (seq, role, owner, visible))
-            })
-            .collect();
+        let mut had = self.existing_messages(&keys).await?;
         let mut kept = Vec::with_capacity(messages.len());
         let mut rows = Vec::new();
         let mut seq = self.scope.last_message_seq;
@@ -703,23 +724,24 @@ impl Tx {
             crate::rules::check_message_owner(
                 &message,
                 owner.is_some() || server,
-                existing.map(|(_, role, held_by, visible)| {
-                    (role.as_str(), *held_by == owner, !visible)
-                }),
+                existing.map(|prior| (prior.role.as_str(), prior.owner == owner, !prior.visible)),
             )?;
-            if let Some((seq, ..)) = existing {
-                kept.push(Kept::Had(*seq));
+            if let Some(prior) = existing {
+                crate::rules::check_message_files(&message, &prior.parts, &prior.deliverables)?;
+                kept.push(Kept::Had(prior.seq));
                 continue;
             }
             seq += 1;
             had.insert(
                 key,
-                (
+                PriorMessage {
                     seq,
-                    message.role.as_str().to_owned(),
+                    role: message.role.as_str().to_owned(),
                     owner,
-                    message.visible,
-                ),
+                    visible: message.visible,
+                    parts: message.parts.clone(),
+                    deliverables: message.deliverables.clone(),
+                },
             );
             message.tool_calls.clear();
             rows.push(serde_json::json!({
@@ -1067,14 +1089,15 @@ impl Tx {
         } else {
             self.queued_run_of(&asking.run.agent, &requester).await?
         };
-        let picked = if let Some(queued) = queued {
+        let picked = if let Some(mut queued) = queued {
             // C1: the picked run continues the asking run; the carrying run waits for nothing
             // (storage.md "다른 run 뒤에 시작하는 run", O5).
+            crate::rules::carry_inputs(&mut queued.run, &asking.run);
             sqlx::query(
-                "UPDATE st_runs SET request = IF(?, JSON_REMOVE(request, '$.source'), request), \
+                "UPDATE st_runs SET request = ?, \
                  continues_run_id = ?, starts_after_run_id = NULL WHERE id = ?",
             )
-            .bind(queued.run.continues.as_ref() != Some(&asking.run.run_id))
+            .bind(Json(&queued.run.request))
             .bind(asking.id)
             .bind(queued.id)
             .execute(&mut *self.conn)
@@ -1437,6 +1460,17 @@ impl Tx {
         .await?;
         Ok(true)
     }
+}
+
+/// K4 needs the same fields from a previously committed row and one already
+/// prepared earlier in the current batch.
+struct PriorMessage {
+    seq: u64,
+    role: String,
+    owner: Option<u64>,
+    visible: bool,
+    parts: Vec<stonetread_core::ContentPart>,
+    deliverables: Vec<stonetread_core::FileRef>,
 }
 
 /// The BIGINT ids a new run row points at.

@@ -119,6 +119,25 @@ impl Pods {
         gate: Option<Arc<AppGateFn>>,
         tasks: bool,
     ) -> Self {
+        Self::start_with_data(
+            engines,
+            model,
+            make,
+            gate,
+            tasks,
+            stonetread_core::DataMap::new(),
+        )
+        .await
+    }
+
+    pub async fn start_with_data(
+        engines: usize,
+        model: &ScriptedProvider,
+        make: impl Fn() -> Agent + Send + Sync + 'static,
+        gate: Option<Arc<AppGateFn>>,
+        tasks: bool,
+        data: stonetread_core::DataMap,
+    ) -> Self {
         let clock = ClockOffset::new();
         let store = Arc::new(MemoryStore::with_clock(clock.clone()));
         let resolver: Arc<dyn AgentResolver> = Arc::new(Builds(Arc::new(make)));
@@ -134,6 +153,7 @@ impl Pods {
             };
             let mut builder = Engine::builder()
                 .store(store.clone())
+                .data(data.clone())
                 .clock(clock.clone())
                 .translator(Arc::new(Plain))
                 .settings(settings)

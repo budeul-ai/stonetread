@@ -1,0 +1,13 @@
+auto_trait_impl_removed type ModelToolContext is no longer RefUnwindSafe,
+auto_trait_impl_removed type ModelToolContext is no longer UnwindSafe,
+constructible_struct_adds_field field Message.deliverables
+constructible_struct_adds_field field Message.deliverables
+constructible_struct_adds_field field Message.parts
+constructible_struct_adds_field field Message.parts
+constructible_struct_adds_field field OutputMessage.parts
+constructible_struct_adds_field field ScriptedRequest.parts
+constructible_struct_adds_field field StoredRunRequest.file_inputs
+constructible_struct_adds_field field StoredRunRequest.file_inputs
+constructible_struct_adds_field field TaskSnapshot.parts
+enum_variant_added variant ModelEvent:File
+enum_variant_added variant ModelEvent:File

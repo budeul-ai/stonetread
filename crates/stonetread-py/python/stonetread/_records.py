@@ -9,11 +9,14 @@ for example a `PendingQuestion` to test its own `may_answer` function.
 
 from __future__ import annotations
 
+import builtins
 import datetime
 import json
 from collections.abc import Mapping, Sequence
 from dataclasses import KW_ONLY, dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, NotRequired, TypedDict
+
+from ._native import FileRef, MessageCursor
 
 if TYPE_CHECKING:
     from ._errors import StoneTreadError
@@ -37,6 +40,8 @@ __all__ = [
     "DispatchSnapshot",
     "DispatchStep",
     "ExternalMessage",
+    "FileContext",
+    "FileWrite",
     "FinishedRun",
     "FinishedTask",
     "WaitingTask",
@@ -44,11 +49,13 @@ __all__ = [
     "Grant",
     "Instruction",
     "Message",
+    "MessagePage",
     "OutputCursor",
     "OutputMessage",
     "OutputPage",
     "PendingQuestion",
     "PostedQuestion",
+    "ProviderFile",
     "Received",
     "RememberOffer",
     "Reply",
@@ -203,6 +210,10 @@ class ToolCall:
         return json.loads(self.arguments)
 
 
+def _attachments(parts: tuple[str | FileRef, ...]) -> tuple[FileRef, ...]:
+    return tuple(part for part in parts if isinstance(part, FileRef))
+
+
 @dataclass(frozen=True)
 class Message:
     """A message of a thread. Build one with `Message.user(..)`, `.assistant(..)`, `.tool(..)`,
@@ -223,6 +234,13 @@ class Message:
     metadata: dict[str, Any]
     allowed_by: Literal["gate", "approval", "grant"] | None = field(default=None, kw_only=True)
     approved_by: Author | None = field(default=None, kw_only=True)
+    parts: tuple[str | FileRef, ...] = field(default=(), kw_only=True)
+    deliverables: tuple[FileRef, ...] = field(default=(), kw_only=True)
+
+    @property
+    def attachments(self) -> tuple[FileRef, ...]:
+        """Files in part order. Tool delivery candidates are kept in deliverables."""
+        return _attachments(self.parts)
 
     @property
     def text(self) -> str:
@@ -230,11 +248,18 @@ class Message:
         return self.content
 
     @staticmethod
-    def user(content: str, *, author: str | None = None, id: str | None = None) -> Message:
-        """Something a person said. The id is generated unless given."""
+    def user(
+        content: str | Sequence[str | FileRef] = "", *, author: str | None = None,
+        id: str | None = None, attachments: Sequence[FileRef] = (),
+    ) -> Message:
+        """Use a string and trailing attachments, or interleave strings and FileRef values.
+
+        The id is generated unless given. The text projection joins text parts as written.
+        A plain string keeps the original compact message format with empty parts.
+        """
         from . import _native
 
-        return _native.message_user(content, author, id)
+        return _native.message_user(content, author, id, attachments)
 
     @staticmethod
     def assistant(content: str, *, author: str | None = None, id: str | None = None) -> Message:
@@ -324,6 +349,42 @@ class TeamLink:
     root_id: str
     task_id: str
     instance_id: str
+
+
+@dataclass(frozen=True, slots=True)
+class FileContext:
+    """Scope and current operation to check against the application's access policy."""
+
+    purpose: Literal["admit", "delegate", "model", "save", "publish", "read"]
+    by: Author
+    agent: str | None
+    thread_id: str | None
+    root_run_id: str | None
+    run_id: str | None
+    team: TeamLink | None
+    tool_call_id: str | None
+    model: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class FileWrite:
+    """Store privately by key. Repeated writes must match the saved content and metadata."""
+
+    key: str
+    name: str
+    mime_type: str
+    bytes: builtins.bytes = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class ProviderFile:
+    """Provider-owned output to copy into the application's private store by key."""
+
+    key: str
+    provider: str
+    id: str = field(repr=False)
+    container_id: str | None = field(repr=False)
+    name: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -490,6 +551,12 @@ class TaskSnapshot:
     progress: tuple[str, ...]
     input_tokens: int
     output_tokens: int
+    parts: tuple[str | FileRef, ...] = ()
+
+    @property
+    def attachments(self) -> tuple[FileRef, ...]:
+        """Files selected for this task's final answer."""
+        return _attachments(self.parts)
 
     def is_terminal(self) -> bool:
         """Whether this task is finished. Follow-up work receives a new task ID."""
@@ -727,6 +794,14 @@ class AcceptedMessage:
 
 
 @dataclass(frozen=True, slots=True)
+class MessagePage:
+    """A reader's completed user and assistant messages in ascending order."""
+
+    messages: list[StoredMessage]
+    next: MessageCursor | None
+
+
+@dataclass(frozen=True, slots=True)
 class OutputCursor:
     """The last inspected position and the fixed high watermark of this scan."""
 
@@ -746,6 +821,11 @@ class OutputMessage:
     seq: int
     id: str
     text: str
+    parts: tuple[str | FileRef, ...] = ()
+
+    @property
+    def attachments(self) -> tuple[FileRef, ...]:
+        return _attachments(self.parts)
 
 
 @dataclass(frozen=True, slots=True)
@@ -812,6 +892,7 @@ class RunResult:
     usage: Usage
     client_tool_calls: list[ToolCall]
     pending_questions: list[PendingQuestion]
+    attachments: tuple[FileRef, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -833,6 +914,7 @@ class FinishedRun:
     messages: list[Message]
     root_run_id: str | None = None
     subagent_parent: SubagentParent | None = None
+    attachments: tuple[FileRef, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -942,6 +1024,7 @@ class RunSnapshot(TypedDict):
     mergedInto: str | None
     errorCode: str | None
     text: str
+    attachmentsMessageId: NotRequired[str]
     toolCalls: list[RunToolCall]
     pendingQuestions: list[dict[str, Any]]
 
@@ -1073,14 +1156,14 @@ class Reply:
 
     __slots__ = ("allow_unoffered", "in_pieces", "parts", "reasoning", "_pause")
     _pause: tuple[int, Pause] | None
-    parts: tuple[Text | Call, ...]
+    parts: tuple[Text | Call | FileRef, ...]
     reasoning: str | None
     in_pieces: int | None
     allow_unoffered: bool
 
     def __init__(
         self,
-        *parts: Text | Call,
+        *parts: Text | Call | FileRef,
         reasoning: str | None = None,
         in_pieces: int | None = None,
         allow_unoffered: bool = False,
@@ -1152,6 +1235,11 @@ class ChatMessage:
     tool_call_id: str | None = None
     tool_calls: Sequence[ToolCallRequest] = ()
     framework: str | None = None
+    parts: tuple[str | FileRef, ...] = ()
+
+    @property
+    def attachments(self) -> tuple[FileRef, ...]:
+        return _attachments(self.parts)
 
 
 @dataclass(frozen=True, slots=True)

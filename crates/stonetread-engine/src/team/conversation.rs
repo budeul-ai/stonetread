@@ -5,8 +5,8 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use stonetread_core::{
-    AgentKey, Collaboration, ExecutionScope, Message, MessageId, MessageQuery, Result, Role, RunId,
-    StoredMessage, ThreadId,
+    AgentKey, Collaboration, ExecutionScope, FilePurpose, FileRef, Message, MessageId,
+    MessageQuery, Result, Role, RunId, StoredMessage, TeamRecord, ThreadId,
 };
 
 use super::{Inner, TaskSnapshot, Team, invalid};
@@ -21,6 +21,9 @@ pub(super) struct TaskOptions {
     /// Additional limits for each delegated task with the specified agent key.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) subtree_limits: BTreeMap<AgentKey, Collaboration>,
+    /// Exact subsets of the original question for the root's direct children.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) delegate_attachments: BTreeMap<AgentKey, Vec<FileRef>>,
     /// Skills selected by the host for the root task, in first-selection order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) skills: Vec<String>,
@@ -45,7 +48,16 @@ pub(super) struct TaskOptions {
 }
 
 impl TaskOptions {
-    pub(super) fn validate(&self) -> Result<()> {
+    pub(super) fn validate(&self, question: Option<&Message>) -> Result<()> {
+        for (agent, files) in &self.delegate_attachments {
+            agent.validate()?;
+            let mut source = question.into_iter().flat_map(Message::attachments);
+            if files.is_empty() || !files.iter().all(|file| source.any(|item| item == file)) {
+                return Err(invalid(
+                    "delegated files must be a nonempty subset of the question in source order",
+                ));
+            }
+        }
         for (agent, limits) in &self.subtree_limits {
             agent.validate()?;
             limits.validate()?;
@@ -76,6 +88,7 @@ const TEXT_BYTES: usize = 64 * 1024;
 pub(super) async fn capture(
     inner: &Inner,
     thread: &ThreadId,
+    agent: &AgentKey,
     team: &mut Team,
     question: Option<&Message>,
 ) -> Result<()> {
@@ -98,12 +111,21 @@ pub(super) async fn capture(
         through
     };
     if let Some(question) = question {
+        crate::files::admit(
+            inner,
+            &scope,
+            Some(&team.by),
+            Some(agent),
+            std::slice::from_ref(question),
+        )
+        .await?;
         team.options.reply_to = Some(
             through
                 .checked_add(1)
                 .ok_or_else(|| invalid("thread sequence exhausted"))?,
         );
         team.source_id = Some(question.id.clone());
+        team.question_parts.clone_from(&question.parts);
         if !inherit_context {
             return Ok(());
         }
@@ -132,7 +154,7 @@ pub(super) async fn capture(
         team.source_id = Some(source.message.id);
     }
     let running = head.as_ref().and_then(|t| t.running_run.as_ref());
-    team.background = public_context(rows, after, before, running);
+    team.background = public_context(rows, after, before, running, team.source_id.as_ref());
     Ok(())
 }
 
@@ -141,6 +163,7 @@ fn public_context(
     after: u64,
     before: u64,
     running: Option<&RunId>,
+    source_id: Option<&MessageId>,
 ) -> Vec<Message> {
     let mut background: Vec<Message> = Vec::new();
     let mut remaining = TEXT_BYTES;
@@ -152,6 +175,9 @@ fn public_context(
         if row.seq <= after
             || row.seq > before
             || !m.is_public_task_text()
+            // Inheritance copies text only. Skip a file-only turn without
+            // dropping earlier text from the selected window.
+            || m.content.trim().is_empty()
             || row.run_id.as_ref().is_some_and(|id| running == Some(id))
         {
             continue;
@@ -170,7 +196,10 @@ fn public_context(
             break;
         }
         remaining -= entry.content.len();
-        let local_id = format!("history-{}", row.seq);
+        let mut local_id = format!("history-{}", row.seq);
+        if source_id.is_some_and(|source| source.as_str() == local_id) {
+            local_id.push_str("-context");
+        }
         if m.role == Role::Assistant
             && m.id.as_str().starts_with(MessageId::TASK_RESULT_PREFIX)
             && let Some(source) = m.metadata.get("replyTo").and_then(|v| v.as_str())
@@ -203,14 +232,19 @@ pub(super) fn result_id(id: &str) -> MessageId {
 }
 
 /// The publication and the terminal state share one revision and one commit.
-pub(super) fn publication(team: &Team, previous: Option<&Team>) -> Result<Option<Message>> {
-    let mut fresh = team.jobs.iter().filter(|(id, j)| {
+pub(super) async fn publication(
+    inner: &Inner,
+    record: &TeamRecord,
+    team: &mut Team,
+    previous: Option<&Team>,
+) -> Result<Option<Message>> {
+    let mut fresh = team.jobs.iter_mut().filter(|(id, j)| {
         j.published
             && !previous
                 .and_then(|old| old.jobs.get(*id))
                 .is_some_and(|old| old.published)
     });
-    let Some((_, job)) = fresh.next() else {
+    let Some((id, job)) = fresh.next() else {
         return Ok(None);
     };
     if fresh.next().is_some() {
@@ -220,7 +254,29 @@ pub(super) fn publication(team: &Team, previous: Option<&Team>) -> Result<Option
     }
     let view = &job.view;
     let text = completed_text(view)?;
+    let files: Vec<_> = view.attachments().cloned().collect();
+    if !files.is_empty()
+        && let Err(error) = crate::files::check(
+            inner,
+            &job.file_context(record, &team.by, FilePurpose::Publish),
+            &files,
+        )
+        .await
+    {
+        if error.code() == stonetread_core::ErrorCode::ShutDown
+            || previous
+                .and_then(|team| team.jobs.get(id))
+                .is_some_and(|old| old.view.status.is_terminal())
+        {
+            return Err(error);
+        }
+        // Automatic publication lost authorization. Settle the private task
+        // without publishing any part of its answer or rerunning the model.
+        job.published = false;
+        return Ok(None);
+    }
     let mut message = Message::assistant(text)
+        .with_parts(view.parts.clone())
         .id(result_id(&view.id))
         .author(view.agent.as_str())
         .metadata("taskId", view.id.as_str());
@@ -235,7 +291,10 @@ pub(super) fn publication(team: &Team, previous: Option<&Team>) -> Result<Option
 pub(super) fn completed_text(task: &TaskSnapshot) -> Result<&str> {
     task.result
         .as_deref()
-        .filter(|s| task.status == super::TaskStatus::Completed && !s.trim().is_empty())
+        .filter(|s| {
+            task.status == super::TaskStatus::Completed
+                && (!s.trim().is_empty() || task.attachments().next().is_some())
+        })
         .ok_or_else(|| invalid("task has no completed result"))
 }
 
@@ -252,7 +311,9 @@ impl TaskInput {
         options: &TaskOptions,
     ) -> Result<(&str, &str, Option<&Message>)> {
         match self {
-            Self::Instruction(request_id, text) => Ok((request_id, text, None)),
+            Self::Instruction(request_id, text) => {
+                Ok((request_id, super::state::text(text)?, None))
+            }
             Self::Question(message) => {
                 if options.reply_to.is_some()
                     || message.author.as_ref().is_some_and(|a| a.id() != by.id())
@@ -263,7 +324,14 @@ impl TaskInput {
                 }
                 message.author = Some(by.clone());
                 crate::engine::validate_messages(std::slice::from_ref(message.as_ref()))?;
-                Ok((message.id.as_str(), message.text(), Some(message)))
+                if message.role != Role::User || !message.is_public_task_text() {
+                    return Err(invalid("invalid public task question"));
+                }
+                let text = super::state::instruction(
+                    message.text(),
+                    message.attachments().next().is_some(),
+                )?;
+                Ok((message.id.as_str(), text, Some(message)))
             }
         }
     }

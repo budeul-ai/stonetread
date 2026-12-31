@@ -7,8 +7,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32};
 use futures::stream::{FuturesUnordered, StreamExt};
 use stonetread_core::{
     AllowedBy, PostQuestion, Question, QuestionId, QuestionQuery, QuestionStatus, RunEvent,
-    ToolCallQuery, ToolCallStarted, ToolCallStatus, ToolCallUpdate, ToolHost, ToolsetCall,
-    ToolsetCallError,
+    ToolCallQuery, ToolCallStarted, ToolCallStatus, ToolCallUpdate, ToolContext, ToolHost,
+    ToolOutput, ToolsetCall, ToolsetCallError, check_tool_files,
 };
 use tracing::Instrument;
 
@@ -197,7 +197,9 @@ pub(super) async fn run_calls(live: &mut Live, execs: Vec<Exec>) -> Result<(), E
             ))
             .await;
             match result {
-                Ok(result) => completed.ran(live, &exec, ToolCallStatus::Succeeded, result, None),
+                Ok(result) => {
+                    completed.ran(live, &exec, ToolCallStatus::Succeeded, result.into(), None);
+                }
                 Err(error) if error.code() == stonetread_core::ErrorCode::StoreFailed => {
                     return Err(Exit::Lost);
                 }
@@ -294,13 +296,9 @@ async fn post_ask_user(live: &Live, exec: &Exec) -> Result<(), Exit> {
     Ok(())
 }
 
-async fn commit_activity(
-    live: &Live,
-    exec: &Exec,
-    output: stonetread_core::ToolOutput,
-) -> Result<(), Exit> {
+async fn commit_activity(live: &Live, exec: &Exec, mut output: ToolOutput) -> Result<(), Exit> {
     let mut batch = Batch::default();
-    let Some((message, kind, content)) = output.activity else {
+    let Some((message, kind, content)) = output.activity.take() else {
         unreachable!("activity result")
     };
     if output.content.len() > live.snapshot.context_policy.tool_result_limit
@@ -316,12 +314,12 @@ async fn commit_activity(
             live,
             exec,
             ToolCallStatus::Failed,
-            tool_error(&error),
+            tool_error(&error).into(),
             Some(error),
         );
         return batch.write(live).await;
     }
-    batch.ran(live, exec, ToolCallStatus::Succeeded, output.content, None);
+    batch.ran(live, exec, ToolCallStatus::Succeeded, output, None);
     batch.events.push(RunEvent::Activity {
         message: message.clone(),
         kind: kind.clone(),
@@ -342,15 +340,29 @@ async fn commit_activity(
 
 /// What a tool's task came back with.
 enum Ran {
-    Activity(stonetread_core::ToolOutput),
-    Content {
-        succeeded: bool,
-        content: String,
-    },
+    Succeeded(ToolOutput),
+    Failed(String),
     /// The tool said it stopped, with what it said.
     Stopped(String),
     /// Its result is unknown, with what the tool said when it could not tell (D31).
     Unknown(Option<String>),
+}
+
+async fn checked_output(cx: &ToolContext, output: ToolOutput) -> Ran {
+    if !output.attachments.is_empty() || !output.model_files.is_empty() {
+        // The operation already ran. A timeout while checking its files must
+        // not cause a second dispatch. Never expose a storage diagnostic.
+        cx.forbid_unknown_retry();
+        if check_tool_files(cx, &output.attachments, &output.model_files)
+            .await
+            .is_err()
+        {
+            return Ran::Failed(tool_error(
+                "The tool ran but its files could not be verified.",
+            ));
+        }
+    }
+    Ran::Succeeded(output)
 }
 
 fn result_state<T, E>(result: &Result<T, E>) -> &'static str {
@@ -432,13 +444,8 @@ fn spawn_call(
         return tokio::spawn(task);
     };
     tokio::spawn(traced(exec, task, |result| match result {
-        Ran::Activity(_)
-        | Ran::Content {
-            succeeded: true, ..
-        } => "succeeded",
-        Ran::Content {
-            succeeded: false, ..
-        } => "failed",
+        Ran::Succeeded(_) => "succeeded",
+        Ran::Failed(_) => "failed",
         Ran::Unknown(_) => "unknown",
         Ran::Stopped(_) => "cancelled",
     }))
@@ -491,14 +498,10 @@ fn spawn(live: &Live, exec: &Exec) -> tokio::task::JoinHandle<Ran> {
         CallKind::Server(tool) => {
             let tool = tool.clone();
             spawn_call(live, Some(exec), async move {
-                let result = tool.call_for_attempt(cx, args).await;
+                let result = tool.call_for_attempt(cx.clone(), args).await;
                 drop(binding);
                 match result {
-                    Ok(output) if output.activity.is_some() => Ran::Activity(output),
-                    Ok(output) => Ran::Content {
-                        succeeded: true,
-                        content: output.content,
-                    },
+                    Ok(output) => checked_output(&cx, output).await,
                     Err(error) if error.is_stopped() => Ran::Stopped(error.message().to_owned()),
                     // The tool cannot tell whether it took effect: `unknown` without a result,
                     // and the unknown rules at once, as for a toolset's.
@@ -506,10 +509,7 @@ fn spawn(live: &Live, exec: &Exec) -> tokio::task::JoinHandle<Ran> {
                         tracing::warn!(message = %error.message(), "a tool's result is unknown");
                         Ran::Unknown(Some(error.message().to_owned()))
                     }
-                    Err(error) => Ran::Content {
-                        succeeded: false,
-                        content: tool_error(error.message()),
-                    },
+                    Err(error) => Ran::Failed(tool_error(error.message())),
                 }
             })
         }
@@ -526,44 +526,40 @@ fn spawn(live: &Live, exec: &Exec) -> tokio::task::JoinHandle<Ran> {
                     || binding.owner.as_ref() != toolset.account_owner()
                     || binding.target.as_ref() != toolset.target()
                 {
-                    return Ran::Content {
-                        succeeded: false,
-                        content: toolset_error(
-                            stonetread_core::ErrorCode::ToolsetAccountChanged,
-                            "the connection or destination changed before dispatch",
-                        ),
-                    };
+                    return Ran::Failed(toolset_error(
+                        stonetread_core::ErrorCode::ToolsetAccountChanged,
+                        "the connection or destination changed before dispatch",
+                    ));
                 }
                 let result = toolset.call(call, &cx).await;
                 drop(binding);
                 match result {
-                    Ok(output) => Ran::Content {
-                        succeeded: !output.is_error,
-                        content: output.content,
-                    },
+                    Ok(output) if output.is_error => Ran::Failed(output.content),
+                    Ok(output) => {
+                        let mut result = ToolOutput::new(output.content);
+                        result.attachments = output.attachments;
+                        result.model_files = output.model_files;
+                        checked_output(&cx, result).await
+                    }
                     Err(ToolsetCallError::Unknown(message)) => {
                         tracing::warn!(%message, "a toolset call has no answer; its result is unknown");
                         Ran::Unknown(None)
                     }
-                    Err(error) => Ran::Content {
-                        succeeded: false,
-                        content: toolset_error(
-                            error
-                                .code()
-                                .unwrap_or(stonetread_core::ErrorCode::ToolsetUnavailable),
-                            error.message(),
-                        ),
-                    },
+                    Err(error) => Ran::Failed(toolset_error(
+                        error
+                            .code()
+                            .unwrap_or(stonetread_core::ErrorCode::ToolsetUnavailable),
+                        error.message(),
+                    )),
                 }
             })
         }
         CallKind::ReadSkill | CallKind::ReadSkillFile => {
             let read = skills::read(live, exec);
             spawn_call(live, Some(exec), async move {
-                let result = read.await;
-                Ran::Content {
-                    succeeded: result.is_ok(),
-                    content: result.unwrap_or_else(std::convert::identity),
+                match read.await {
+                    Ok(content) => Ran::Succeeded(content.into()),
+                    Err(error) => Ran::Failed(error),
                 }
             })
         }
@@ -574,12 +570,7 @@ fn spawn(live: &Live, exec: &Exec) -> tokio::task::JoinHandle<Ran> {
         | CallKind::BlockedToolset { .. }
         | CallKind::Missing => {
             let content = no_such_tool(&exec.name);
-            spawn_call(live, None, async move {
-                Ran::Content {
-                    succeeded: false,
-                    content,
-                }
-            })
+            spawn_call(live, None, async move { Ran::Failed(content) })
         }
     }
 }
@@ -647,37 +638,37 @@ async fn run_batch(live: &mut Live, execs: Vec<Exec>, asks: &[Exec]) -> Result<V
                 if live.invocation().is_some() {
                     Ran::Unknown(None)
                 } else {
-                    Ran::Content {
-                        succeeded: false,
-                        content: TOOL_CRASHED.to_owned(),
-                    }
+                    Ran::Failed(TOOL_CRASHED.to_owned())
                 }
             }
             Err(_) => continue,
         };
         let written = match ran {
-            Ran::Activity(output) => commit_activity(live, exec, output).await,
-            Ran::Content { succeeded, content } => {
-                let status = if succeeded {
-                    ToolCallStatus::Succeeded
-                } else {
-                    ToolCallStatus::Failed
-                };
+            Ran::Succeeded(output) if output.activity.is_some() => {
+                commit_activity(live, exec, output).await
+            }
+            Ran::Succeeded(output) => {
                 let mut batch = Batch::default();
-                let error = (!succeeded).then(|| content.clone());
-                let activated = if succeeded && matches!(exec.kind, CallKind::ReadSkill) {
-                    exec.args["name"].as_str().map(str::to_owned)
-                } else {
-                    None
-                };
-                batch.ran(live, exec, status, content, error);
+                batch.ran(live, exec, ToolCallStatus::Succeeded, output, None);
                 let written = batch.write(live).await;
                 if written.is_ok()
-                    && let Some(name) = activated
+                    && matches!(exec.kind, CallKind::ReadSkill)
+                    && let Some(name) = exec.args["name"].as_str()
                 {
-                    live.table.read_succeeded(&name);
+                    live.table.read_succeeded(name);
                 }
                 written
+            }
+            Ran::Failed(content) => {
+                let mut batch = Batch::default();
+                batch.ran(
+                    live,
+                    exec,
+                    ToolCallStatus::Failed,
+                    content.clone().into(),
+                    Some(content),
+                );
+                batch.write(live).await
             }
             Ran::Stopped(message) => {
                 let mut batch = Batch::default();
@@ -696,7 +687,7 @@ async fn run_batch(live: &mut Live, execs: Vec<Exec>, asks: &[Exec]) -> Result<V
                         live,
                         exec,
                         ToolCallStatus::Cancelled,
-                        tool_stopped(&message),
+                        tool_stopped(&message).into(),
                         Some(message),
                     );
                 }

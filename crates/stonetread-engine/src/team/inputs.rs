@@ -460,7 +460,12 @@ mod tests {
         let mut t = team();
         let key = TaskInputKey::event("s", "a");
         t.accept_input("root", &key, "ref", 1).unwrap();
-        t.finish_turn("root", "Early".into(), 2).unwrap();
+        t.finish_turn(
+            "root",
+            Some(&stonetread_core::Message::assistant("Early")),
+            2,
+        )
+        .unwrap();
         let scheduled = t.receipt("root", &key, None).unwrap().unwrap();
         assert_eq!(scheduled.status, TaskInputStatus::Scheduled);
         // A new scheduler pass reads the reservation committed in the last pass.
@@ -469,7 +474,12 @@ mod tests {
         t.accept_input("root", &steer, "Updated", 3).unwrap();
         // This attempt would have scheduled the second input, but the batch
         // fails its size check before the reservation can be written.
-        t.finish_turn("root", "Next".into(), 4).unwrap();
+        t.finish_turn(
+            "root",
+            Some(&stonetread_core::Message::assistant("Next")),
+            4,
+        )
+        .unwrap();
         t.storage_failure("root");
         assert_eq!(t.job("root").unwrap().view.status, TaskStatus::Failed);
         let mut recovered: Team =

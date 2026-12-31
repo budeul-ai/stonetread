@@ -1525,7 +1525,9 @@ impl ClockOffset {
 /// - **K3.** Message sequence numbers and event sequence numbers each run 1, 2, 3.. per
 ///   thread with no gap, and a reader never sees a number before every lower one is visible.
 /// - **K4.** A message whose `(for_agent, id)` already exists in the thread is not stored
-///   again and the first body stays. The same id may be stored once for each of two agents.
+///   again and the first body stays. Reusing a message key with changed file parts
+///   is refused, including switching between text-only and files. The same id may be
+///   stored once for each of two agents.
 /// - **K5.** An archived thread refuses `request_run` and starts no run (`THREAD_ARCHIVED`); a
 ///   deleted one `THREAD_DELETED`. `record_input` on either is refused the same way.
 ///   `conversation` of a deleted thread: `THREAD_DELETED`.
@@ -1577,7 +1579,9 @@ pub trait Store: Send + Sync + 'static {
     ///   A request carrying a team link is rejected with `INVALID_ARGUMENT`. Only
     ///   [`TeamStore::admit_team_run`](crate::TeamStore::admit_team_run) accepts it.
     /// - **R2.** A request whose `run_id` exists in the conversation returns that run
-    ///   (`Existing`) and stores nothing, messages included. For a standalone root, the
+    ///   (`Existing`) and stores nothing, messages included. When either request has
+    ///   attachments, the authenticated requester, agent and original ordered file
+    ///   input must match the admission, including after absorption. For a standalone root, the
     ///   store records the immutable admission atomically with the initial run and its messages.
     ///   A retry in the same scope returns the existing run only if the admission matches.
     ///   Message delivery IDs do not affect that comparison. A changed admission is
@@ -1710,7 +1714,7 @@ pub trait Store: Send + Sync + 'static {
     ///   `StoredRunRequest::requested_by_name`, comes with it) with `client_tools: None`: the
     ///   engine resolves them when the run starts. The picked run's `continues` becomes the
     ///   asking run, and it loses `starts_after`. A run that was already queued keeps its own
-    ///   request as it is.
+    ///   request and also inherits the original file input sequences exactly once.
     ///   When `ThreadInput::client_tools` is `Some`, each queued run this call picks or makes
     ///   to carry a step on or to read an answer (a queued run in `continued`) stores it as its
     ///   client tools, replacing what it had (an empty list included); with `None`, the rule
@@ -2139,7 +2143,7 @@ pub trait Store: Send + Sync + 'static {
     ///   `input_through_seq` as it is after this call.
     /// - **B2.** `begin_step` raises `input_through_seq` only when there is input for this
     ///   run: an answer as in P1, or (with `merge_queued`) a queued run of the same thread,
-    ///   agent and requester that has no `starts_after`, no picked skill and no `continues`.
+    ///   agent and requester that has no `starts_after`, picked skill, file input or `continues`.
     ///   Then, in the same transaction: the boundary becomes the thread's last message seq; the
     ///   answers get `read_by` this run; that queued run becomes `merged` with `merged_into`
     ///   this run and `finished_at` = now; runs that were to start after the merged run now

@@ -41,6 +41,7 @@ pub(super) fn record(
             false,
             Some((prior.role.as_str(), prior.run_id.is_none(), !prior.visible)),
         )?;
+        crate::rules::check_message_files(message, &prior.parts, &prior.deliverables)?;
     }
     let input = response.child_input(input, child)?;
     let parent = world

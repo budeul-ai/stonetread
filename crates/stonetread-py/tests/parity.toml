@@ -3,6 +3,38 @@
 # `python -m support.parity --write` (from tests/) brings it up to date.
 
 [[pair]]
+python = "crates/stonetread-py/tests/test_files.py::test_ordered_parts_use_pinned_revisions_and_reject_raw_input"
+rust = "crates/stonetread-core/src/parts.rs::a_reference_pins_the_exact_edition_without_inline_payloads"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_files.py::test_tool_files_memory"
+rust = "crates/stonetread-engine/tests/loop_tool_files.rs::approved_tools_and_toolsets_keep_each_audience_separate"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_files.py::test_tool_files_mysql"
+rust = "crates/stonetread/tests/attachments.rs::handoff_after_save"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_files.py::test_file_only_task_survives_reopen_and_checks_revision"
+rust = "crates/stonetread/tests/teams/attachments.rs::file_only_task_reconnects"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_files.py::test_only_selected_child_receives_pinned_input"
+rust = "crates/stonetread/tests/teams/attachments.rs::only_selected_direct_children_get_files"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_files.py::test_agui_opaque_selection_and_ordered_model_output"
+rust = "crates/stonetread/tests/attachment_agui.rs::a_file_only_post_replays_by_message_id_and_rechecks_access"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_files.py::test_provider_bytes_and_references_go_through_the_host"
+rust = "crates/stonetread-model-provider/tests/files.rs::gemini_image_only_and_invalid_or_incomplete_streams"
+
+[[python_only]]
+python = "crates/stonetread-py/tests/test_files.py::test_file_authorization_is_strict_cancellable_and_private"
+why = "Python bridge cancellation, strict bool conversion and redaction of file hook exceptions."
+
+[[pair]]
 python = "crates/stonetread-py/tests/test_run_progress.py::test_approvals_memory"
 rust = "crates/stonetread/tests/run_progress.rs::approvals_memory"
 

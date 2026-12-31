@@ -682,6 +682,9 @@ fn builder_from(
                 store = Some(store_choice(&value)?);
                 builder
             }
+            "file_store" => {
+                builder.file_store(crate::files::FileAdapter::bind(&value, &mut handed)?)
+            }
             "model_providers" => {
                 let mut builder = builder;
                 for provider in value.try_iter()? {
@@ -1038,6 +1041,23 @@ fn run_text_cursor(cursor: &Bound<'_, PyAny>) -> PyResult<stonetread::agui::RunT
     })
 }
 
+/// The Rust cursor keeps the reader, conversation and upper bound together.
+#[pyclass(frozen, module = "stonetread.output", name = "MessageCursor")]
+struct PyMessageCursor(stonetread::output::MessageCursor);
+
+#[pymethods]
+impl PyMessageCursor {
+    #[staticmethod]
+    fn after(#[pyo3(from_py_with = convert::numeric)] seq: u64) -> Self {
+        Self(stonetread::output::MessageCursor::after(seq))
+    }
+
+    #[staticmethod]
+    fn before(#[pyo3(from_py_with = convert::numeric)] seq: u64) -> Self {
+        Self(stonetread::output::MessageCursor::before(seq))
+    }
+}
+
 fn output_page_to_py(
     py: Python<'_>,
     page: stonetread::output::OutputPage,
@@ -1049,6 +1069,7 @@ fn output_page_to_py(
                 .set("seq", message.seq)?
                 .set("id", message.id.as_str())?
                 .set("text", message.text)?
+                .set("parts", crate::files::parts_to_py(py, &message.parts)?)?
                 .build("OutputMessage")?,
         )?;
     }
@@ -1396,6 +1417,57 @@ impl NativeRuntime {
         )
     }
 
+    #[pyo3(signature = (thread, cursor, by, scan_limit))]
+    fn read_message_page<'py>(
+        &self,
+        py: Python<'py>,
+        thread: &str,
+        cursor: Option<&PyMessageCursor>,
+        by: &Bound<'py, PyAny>,
+        scan_limit: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let thread = thread_id(thread);
+        let by = author(by, "by")?;
+        let cursor = cursor.map_or_else(
+            || stonetread::output::MessageCursor::after(0),
+            |c| c.0.clone(),
+        );
+        let limit = count(scan_limit, "scan_limit")?;
+        let runtime = self.rt(py)?;
+        errors::awaitable(
+            py,
+            async move {
+                Ok(runtime
+                    .read_message_page(&thread, &by, cursor, limit)
+                    .await?)
+            },
+            |py, page| {
+                Record::new(py)
+                    .set("messages", stored_messages_to_py(py, page.messages)?)?
+                    .set("next", page.next.map(PyMessageCursor))?
+                    .build("MessagePage")
+            },
+        )
+    }
+
+    fn read_file<'py>(
+        &self,
+        py: Python<'py>,
+        thread: &str,
+        file: &crate::files::PyFileRef,
+        by: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let thread = thread_id(thread);
+        let by = author(by, "by")?;
+        let file = file.0.clone();
+        let runtime = self.rt(py)?;
+        errors::awaitable(
+            py,
+            async move { Ok(runtime.read_file(&thread, &by, &file).await?) },
+            |py, bytes| Ok(PyBytes::new(py, &bytes).into_any()),
+        )
+    }
+
     #[pyo3(signature = (thread, cursor, scan_limit))]
     fn read_output_page<'py>(
         &self,
@@ -1420,7 +1492,7 @@ impl NativeRuntime {
     }
 
     #[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)] // Named Python options.
-    #[pyo3(signature = (thread, agent, instruction, by, request_id, reply_to, *, inherit_context, publish_result, refuse_questions, reuse_thread_grants, skills, task_timeout=None, subtree_limits=None))]
+    #[pyo3(signature = (thread, agent, instruction, by, request_id, reply_to, *, inherit_context, publish_result, refuse_questions, reuse_thread_grants, skills, task_timeout=None, subtree_limits=None, delegate_attachments=None))]
     fn start_task<'py>(
         &self,
         py: Python<'py>,
@@ -1437,10 +1509,16 @@ impl NativeRuntime {
         skills: &Bound<'py, PyAny>,
         task_timeout: Option<&Bound<'py, PyAny>>,
         subtree_limits: Option<&Bound<'py, PyDict>>,
+        delegate_attachments: Option<&Bound<'py, PyDict>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let thread = thread_id(thread);
         let by = author(by, "by")?;
         let mut task = if instruction.is_instance_of::<PyString>() {
+            if delegate_attachments.is_some() {
+                return Err(PyTypeError::new_err(
+                    "delegate_attachments requires a Message",
+                ));
+            }
             let key = request_id.ok_or_else(|| {
                 PyTypeError::new_err("start_task() requires request_id for a private instruction")
             })?;
@@ -1455,6 +1533,14 @@ impl NativeRuntime {
         };
         if let Some(seq) = reply_to {
             task = task.reply_to(seq);
+        }
+        if let Some(delegations) = delegate_attachments {
+            for (agent, files) in delegations.copy()?.iter() {
+                task = task.delegate_attachments(
+                    convert::name(&agent, "a delegate agent key")?,
+                    crate::files::files_from_py(&files)?,
+                );
+            }
         }
         let task = background::with_limits(task, skills, task_timeout, subtree_limits)?
             .inherit_context(inherit_context)
@@ -2190,6 +2276,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         stonetread::output::MAX_OUTPUT_PAGE_SCAN,
     )?;
     m.add_class::<PyDispatchHandle>()?;
+    m.add_class::<PyMessageCursor>()?;
     m.add_class::<PyRunHandle>()?;
     m.add_class::<NativeRuntime>()?;
     m.add_function(wrap_pyfunction!(build_validator, m)?)?;

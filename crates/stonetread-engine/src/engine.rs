@@ -49,6 +49,7 @@ impl std::fmt::Debug for Engine {
 
 /// What every part of the engine shares.
 pub(crate) struct Inner {
+    pub(crate) files: Option<std::sync::Weak<dyn stonetread_core::files::FileStore>>,
     pub(crate) delegated_approvals: bool,
     pub(crate) collaborators: crate::team::Leads,
     pub(crate) task_observers: Vec<(String, Arc<crate::TaskObserverFn>)>,
@@ -540,6 +541,7 @@ impl EngineBuilder {
             self.task_lead_policy,
             self.background_task_policy,
         )?;
+        let files = crate::files::registered(&self.agent_loop.data);
         let body = match self.body {
             Some(body) => body,
             None => Self::agent_loop(
@@ -575,6 +577,7 @@ impl EngineBuilder {
         let writer = RunWriter::new(jobs.clone(), lease.clone(), settings.worker.flush_interval);
         // The engine's own observer reaches the engine through a weak handle.
         let inner = Arc::new_cyclic(|engine| Inner {
+            files,
             collaborators,
             task_observers: self.task_observers,
             team_scheduler: crate::team::Scheduler::default(),
@@ -890,6 +893,7 @@ impl Engine {
         }
         let tools = incoming.client_tools.clone();
         let input = Self::incoming_input(scope, incoming, by)?;
+        crate::files::admit(&self.inner, scope, Some(by), None, &input.messages).await?;
         let outcome = self.inner.questions.record(input).await?;
 
         let continued = queue::start_continued(&self.inner, outcome.continued).await;
@@ -953,6 +957,7 @@ impl Engine {
         agent.validate()?;
         options.validate()?;
         let input = Self::incoming_input(scope, incoming, by)?;
+        crate::files::admit(&self.inner, scope, Some(by), Some(&agent), &input.messages).await?;
         let input = self.prepare_response(input, request_id.is_some()).await?;
         let mut input = input.response_options(options);
         let candidate = if let Some((id, submission)) = request_id {
@@ -1019,6 +1024,7 @@ impl Engine {
         self.inner.open()?;
         scope.validate_conversation()?;
         validate_messages(&messages)?;
+        crate::files::admit(&self.inner, scope, None, None, &messages).await?;
         if let Some(message) = messages
             .iter()
             .find(|message| message.question_id.is_some() && message.author.is_none())
@@ -1530,6 +1536,7 @@ async fn pick_carrying(
 pub(crate) fn validate_messages(messages: &[Message]) -> Result<()> {
     for message in messages {
         message.id.validate()?;
+        message.validate_input_parts()?;
         if let Some(author) = &message.author {
             author.validate()?;
         }

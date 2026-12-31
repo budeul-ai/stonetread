@@ -8,9 +8,9 @@
 use serde::{Deserialize, Serialize};
 use time::UtcDateTime;
 
-use crate::JsonObject;
 use crate::id::{AgentKey, Author, MessageId, QuestionId, RunId, ToolCallId};
 use crate::tool::{AllowedBy, ToolCall};
+use crate::{ContentPart, Error, FileRef, JsonObject, Result};
 
 /// Who a message is from, as SQL's `st_messages.role` spells it.
 #[derive(
@@ -89,9 +89,16 @@ pub struct Message {
     /// Who wrote it. The display name travels in it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub author: Option<Author>,
-    /// The text. For a tool message, the result.
+    /// The concatenated text parts, or the original text of a plain message.
     #[serde(default)]
     pub content: String,
+    /// Ordered text and files. When empty, read `content` as a single text part.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<ContentPart>,
+    /// Private candidates for the final answer, written only by the engine on
+    /// a tool result. These are separate from the files the model reads.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deliverables: Vec<FileRef>,
     /// An assistant message's tool calls, in order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tool_calls: Vec<ToolCall>,
@@ -161,6 +168,8 @@ impl Message {
             role,
             author: None,
             content,
+            parts: Vec::new(),
+            deliverables: Vec::new(),
             tool_calls: Vec::new(),
             tool_call_id: None,
             activity: None,
@@ -194,6 +203,84 @@ impl Message {
     /// Something an agent said.
     pub fn assistant(content: impl Into<String>) -> Self {
         Self::new(Role::Assistant, content.into())
+    }
+
+    /// Append a file after the existing text and files. The host still
+    /// authorizes access to the selected edition.
+    #[must_use]
+    pub fn attachment(mut self, file: FileRef) -> Self {
+        self.push_attachment(file);
+        self
+    }
+
+    /// Append a file to this message in place, retaining the message ID.
+    pub fn push_attachment(&mut self, file: FileRef) {
+        if self.parts.is_empty() && !self.content.is_empty() {
+            self.parts.push(ContentPart::Text(self.content.clone()));
+        }
+        self.parts.push(ContentPart::File(file));
+    }
+
+    /// Replace the body with ordered parts and concatenate their text verbatim.
+    /// An empty list keeps the current text as a plain message.
+    #[must_use]
+    pub fn with_parts(mut self, parts: Vec<ContentPart>) -> Self {
+        if !parts.is_empty() {
+            self.content = parts.iter().filter_map(ContentPart::as_text).collect();
+        }
+        self.parts = parts;
+        self
+    }
+
+    /// Files in the message body, in order. On a tool result these are for the
+    /// model, independently of candidates for the final answer.
+    pub fn attachments(&self) -> impl Iterator<Item = &FileRef> {
+        self.parts.iter().filter_map(ContentPart::as_file)
+    }
+
+    /// Whether the body contains nonblank text or a file.
+    #[must_use]
+    pub fn has_content(&self) -> bool {
+        !self.content.trim().is_empty() || self.attachments().next().is_some()
+    }
+
+    /// Check text, file metadata and payload bounds before using a message.
+    pub fn validate_parts(&self) -> Result<()> {
+        ContentPart::validate(&self.parts, &self.content)?;
+        if !self.deliverables.is_empty() {
+            if self.role != Role::Tool || self.tool_call_id.is_none() {
+                return Err(Error::invalid_argument(
+                    "only a tool result can carry files for the final answer",
+                ));
+            }
+            crate::validate_files(&self.deliverables)?;
+            crate::limits::check_json_size("a tool result's deliverables", &self.deliverables)?;
+        }
+        Ok(())
+    }
+
+    /// Check a caller-supplied message. Only complete, visible user input
+    /// included in the model's context can carry files.
+    /// Nonblocking replies are consumed as text by an already running reader
+    /// and cannot add files to its input.
+    pub fn validate_input_parts(&self) -> Result<()> {
+        if !self.deliverables.is_empty() {
+            return Err(Error::invalid_argument(
+                "only the engine can set a message's `deliverables`",
+            ));
+        }
+        if (self.role != Role::User
+            || self.question_id.is_some()
+            || !self.visible
+            || !self.in_context
+            || self.incomplete)
+            && self.attachments().next().is_some()
+        {
+            return Err(Error::invalid_argument(
+                "input files require a complete, visible user message in context without `question_id`",
+            ));
+        }
+        self.validate_parts()
     }
 
     /// The result of a tool call.
@@ -311,7 +398,7 @@ impl Message {
         &self.content
     }
 
-    /// A plain public turn eligible for task context. A tool result, a reply
+    /// A public text or file turn eligible for task context. A tool result, a reply
     /// to an input request or an activity is never an original task question.
     /// The caller still checks the conversation, author and sequence boundary.
     #[must_use]
@@ -327,7 +414,8 @@ impl Message {
             && self.activity.is_none()
             && self.approved_by.is_none()
             && self.allowed_by.is_none()
-            && !self.content.trim().is_empty()
+            && self.deliverables.is_empty()
+            && self.has_content()
     }
 
     /// Whether `agent` reads it when a model request is built: it is in context, it is not
@@ -364,6 +452,119 @@ impl std::ops::Deref for StoredMessage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_plain_text_messages_keep_their_wire_shape() {
+        let wire = serde_json::json!({
+            "id": "m", "role": "user", "content": "그대로",
+            "in_context": true, "visible": true
+        });
+        let message: Message = serde_json::from_value(wire.clone()).unwrap();
+        message.validate_input_parts().unwrap();
+        assert!(message.parts.is_empty() && message.deliverables.is_empty());
+        assert_eq!(message, Message::user("그대로").id("m"));
+        assert_eq!(serde_json::to_value(&message).unwrap(), wire);
+        assert_eq!(message.with_parts(vec![]).text(), "그대로");
+    }
+
+    #[test]
+    fn ordered_parts_keep_exact_text_file_positions_and_identity() {
+        let pdf = FileRef::new("paper", 1, "관측.pdf", "application/pdf", 48).unwrap();
+        let image = FileRef::new("plot", 2, "추이.png", "image/png", 61).unwrap();
+        let message = Message::user("처음").id("original").attachment(pdf.clone());
+        assert_eq!(
+            message.parts,
+            [
+                ContentPart::Text("처음".into()),
+                ContentPart::File(pdf.clone())
+            ]
+        );
+        let mut message = message.with_parts(vec![
+            ContentPart::File(pdf.clone()),
+            ContentPart::Text("첫 줄\n".into()),
+            ContentPart::File(image.clone()),
+            ContentPart::Text("둘째".into()),
+            ContentPart::Text(" 줄".into()),
+        ]);
+        message.push_attachment(pdf.clone());
+        message.validate_input_parts().unwrap();
+        assert_eq!(message.id, "original");
+        assert_eq!(message.text(), "첫 줄\n둘째 줄");
+        assert_eq!(
+            message.attachments().collect::<Vec<_>>(),
+            [&pdf, &image, &pdf]
+        );
+        let wire = serde_json::to_value(&message).unwrap();
+        assert_eq!(
+            wire["parts"][2],
+            serde_json::json!({"type":"file", "value":image})
+        );
+        assert_eq!(serde_json::from_value::<Message>(wire).unwrap(), message);
+    }
+
+    #[test]
+    fn a_file_alone_is_a_public_task_turn_under_the_same_visibility_rules() {
+        let file = FileRef::new("file", 3, "name", "image/png", 2).unwrap();
+        assert!(!Message::user("\t ").has_content());
+        for message in [Message::user(""), Message::assistant("")] {
+            let turn = message.attachment(file.clone());
+            assert!(turn.has_content() && turn.is_public_task_text());
+            assert_eq!(turn.parts, [ContentPart::File(file.clone())]);
+            assert!(!turn.clone().visible(false).is_public_task_text());
+            assert!(!turn.clone().incomplete(true).is_public_task_text());
+            assert!(!turn.clone().for_agent("private").is_public_task_text());
+            let reply = turn.question_id("q");
+            assert!(!reply.is_public_task_text());
+            assert!(reply.validate_input_parts().is_err());
+        }
+        Message::user("text")
+            .question_id("q")
+            .validate_input_parts()
+            .unwrap();
+    }
+
+    #[test]
+    fn tool_result_files_are_separate_from_private_delivery_candidates() {
+        let shown = FileRef::new("sheet", 1, "report.csv", "text/csv", 2).unwrap();
+        let read = FileRef::new("screen", 1, "private.png", "image/png", 6).unwrap();
+        let mut message = Message::tool("export", "").attachment(read.clone());
+        message.deliverables.push(shown);
+        message.validate_parts().unwrap();
+        assert!(message.validate_input_parts().is_err());
+        assert!(!message.is_public_task_text());
+        assert_eq!(message.attachments().collect::<Vec<_>>(), [&read]);
+        let wire = serde_json::to_value(&message).unwrap();
+        assert_eq!(serde_json::from_value::<Message>(wire).unwrap(), message);
+        message.role = Role::Assistant;
+        assert!(message.validate_parts().is_err());
+        message.role = Role::Tool;
+        message.deliverables[0].name = "../file".into();
+        assert!(message.validate_parts().is_err());
+    }
+
+    #[test]
+    fn callers_cannot_insert_files_as_an_assistant_tool_or_instruction() {
+        let file = FileRef::new("sample", 1, "name", "image/png", 2).unwrap();
+        for message in [
+            Message::user("text").visible(false),
+            Message::user("text").in_context(false),
+            Message::user("text").incomplete(true),
+            Message::assistant(""),
+            Message::tool("call", ""),
+            Message::system(""),
+            Message::developer(""),
+            Message::reasoning(""),
+            Message::activity("preview", JsonObject::new()),
+        ] {
+            message.validate_input_parts().unwrap();
+            assert!(
+                message
+                    .attachment(file.clone())
+                    .validate_input_parts()
+                    .is_err()
+            );
+        }
+    }
 
     #[test]
     fn a_user_message_gets_a_generated_id() {
@@ -482,6 +683,8 @@ mod tests {
                 role: Role::Assistant,
                 author: None,
                 content: "찾아볼게요".into(),
+                parts: Vec::new(),
+                deliverables: Vec::new(),
                 tool_calls: vec![call],
                 tool_call_id: None,
                 activity: None,

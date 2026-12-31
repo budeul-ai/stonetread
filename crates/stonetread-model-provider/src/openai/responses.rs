@@ -4,6 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+mod media;
 mod native;
 use super::policy::{Scope, Selection};
 use native::Native;
@@ -32,13 +33,25 @@ fn message(role: Role, content: &str) -> InputItem {
     .into()
 }
 
-fn input(messages: &[ChatMessage], mut native: Option<&mut Native>) -> InputParam {
+async fn input(
+    messages: &[ChatMessage],
+    mut native: Option<&mut Native>,
+    context: &ModelToolContext,
+) -> Result<InputParam, ModelError> {
     let mut ids = HashMap::new();
     let mut items = Vec::with_capacity(messages.len());
-    for msg in messages {
+    for (index, msg) in messages.iter().enumerate() {
+        let parts = context.parts.get(&index);
         match msg {
             ChatMessage::System { content } => items.push(message(Role::System, content)),
-            ChatMessage::User { content, .. } => items.push(message(Role::User, content)),
+            ChatMessage::User { content, .. } => {
+                let mut user = EasyInputMessage::from(content.as_str());
+                if let Some(parts) = parts {
+                    user.content =
+                        wire::EasyInputContent::ContentList(media::input(context, parts).await?);
+                }
+                items.push(user.into());
+            }
             ChatMessage::Assistant {
                 content,
                 tool_calls,
@@ -84,7 +97,12 @@ fn input(messages: &[ChatMessage], mut native: Option<&mut Native>) -> InputPara
                             ids.remove(tool_call_id)
                                 .unwrap_or_else(|| tool_call_id.clone()),
                         ),
-                        output: FunctionCallOutput::Text(content.clone()),
+                        output: match parts {
+                            Some(parts) => {
+                                FunctionCallOutput::Content(media::input(context, parts).await?)
+                            }
+                            None => FunctionCallOutput::Text(content.clone()),
+                        },
                         id: None,
                         status: None,
                         name: None,
@@ -96,7 +114,7 @@ fn input(messages: &[ChatMessage], mut native: Option<&mut Native>) -> InputPara
             }
         }
     }
-    InputParam::Items(items)
+    Ok(InputParam::Items(items))
 }
 
 fn flat(tool: &ToolSpec, strict: bool) -> Tool {
@@ -109,16 +127,27 @@ fn flat(tool: &ToolSpec, strict: bool) -> Tool {
     })
 }
 
-pub(super) fn prepare(
+pub(super) async fn prepare(
     provider: &super::OpenAiCompatible,
     request: &ModelRequest,
     params: ModelParams,
-    context: ModelToolContext,
+    mut context: ModelToolContext,
     selection: Selection,
     strict: bool,
-) -> Result<(Value, Reader), ModelError> {
+) -> Result<(Value, Reader, bool), ModelError> {
     let mut extra = params.extra;
-    let (tools, mut native) = if selection.namespace && !context.members.is_empty() {
+    let files = selection.images || !context.parts.is_empty();
+    if files
+        && (!context.has_file_store()
+            || extra.contains_key("previous_response_id")
+            || extra.contains_key("conversation")
+            || extra.get("store").is_some_and(|v| v != false))
+    {
+        return Err(ModelError::Config(
+            "Responses files require a host file store and runtime-managed history".into(),
+        ));
+    }
+    let (mut tools, mut native) = if selection.namespace && !context.members.is_empty() {
         if extra.contains_key("previous_response_id") || extra.contains_key("conversation") {
             return Err(ModelError::Config(
                 "native tools require runtime-managed history".into(),
@@ -132,7 +161,8 @@ pub(super) fn prepare(
         if !include.iter().any(|v| v == "reasoning.encrypted_content") {
             include.push(Value::String("reasoning.encrypted_content".into()));
         }
-        let (tools, plan) = Native::build(provider, request, context, selection.search, strict)?;
+        let (tools, plan) =
+            Native::build(provider, request, context.clone(), selection.search, strict)?;
         (tools, Some(plan))
     } else {
         (
@@ -144,6 +174,9 @@ pub(super) fn prepare(
             None,
         )
     };
+    if selection.images {
+        tools.push(Tool::ImageGeneration(wire::ImageGenTool::default()));
+    }
     // The runtime chooses which tools to offer, even when the list is empty.
     extra.remove("tools");
     extra.entry("store").or_insert(Value::Bool(false));
@@ -158,8 +191,12 @@ pub(super) fn prepare(
             }
             .into()
         });
+    let input = input(&request.messages, native.as_mut(), &context).await?;
+    context.members.clear();
+    context.history.clear();
+    context.parts.clear();
     let wire = CreateResponse {
-        input: input(&request.messages, native.as_mut()),
+        input,
         model: Some(request.model.clone()),
         stream: Some(true),
         tools: (!tools.is_empty()).then_some(tools),
@@ -177,13 +214,18 @@ pub(super) fn prepare(
         ));
     };
     extra.extend(fields);
+    if selection.images {
+        context.guard_file_output().await?;
+    }
     Ok((
         Value::Object(extra),
         Reader {
             scope: selection.scope,
             native: native.map(Arc::new),
+            media: media::Media::new(&provider.name, context, selection.images),
             ..Reader::default()
         },
+        files,
     ))
 }
 
@@ -192,6 +234,7 @@ pub(super) fn prepare(
 #[derive(Clone, Default)]
 pub(super) struct Reader {
     scope: Scope,
+    media: media::Media,
     native: Option<Arc<Native>>,
     order: Vec<String>,
     sealed: HashSet<u32>,
@@ -219,7 +262,9 @@ impl Reader {
         events: &mut Vec<ModelEvent>,
     ) -> Result<(), ModelError> {
         append(self.text.entry((index, part)).or_default(), &delta)?;
-        events.push(ModelEvent::Text(delta));
+        if !self.media.defer_text(index, part) {
+            events.push(ModelEvent::Text(delta));
+        }
         Ok(())
     }
 
@@ -230,7 +275,9 @@ impl Reader {
         text: String,
         events: &mut Vec<ModelEvent>,
     ) -> Result<(), ModelError> {
-        if let Some(delta) = supplement(self.text.entry((index, part)).or_default(), text)? {
+        if let Some(delta) = supplement(self.text.entry((index, part)).or_default(), text)?
+            && !self.media.defer_text(index, part)
+        {
             events.push(ModelEvent::Text(delta));
         }
         Ok(())
@@ -321,6 +368,7 @@ impl Reader {
         &mut self,
         index: u32,
         item: OutputItem,
+        terminal: Option<&Status>,
         events: &mut Vec<ModelEvent>,
     ) -> Result<(), ModelError> {
         self.observed = true;
@@ -332,15 +380,34 @@ impl Reader {
                 self.search(index, result.id, result.execution, true)?;
             }
             OutputItem::FunctionCall(call) => self.function(index, call, events)?,
+            OutputItem::ImageGenerationCall(image) if terminal == Some(&Status::Completed) => {
+                self.media.image(image, events.len())?;
+            }
+            OutputItem::ImageGenerationCall(image) if terminal.is_none() => {
+                self.media.announce(index, &image)?;
+            }
             OutputItem::Message(msg) => {
+                self.media.start_message(index);
                 for (part, content) in msg.content.into_iter().enumerate() {
-                    let text = match content {
-                        OutputMessageContent::OutputText(value) => value.text,
-                        OutputMessageContent::Refusal(value) => value.refusal,
+                    let (text, annotations) = match content {
+                        OutputMessageContent::OutputText(value) => (value.text, value.annotations),
+                        OutputMessageContent::Refusal(value) => (value.refusal, Vec::new()),
                     };
                     let part = u32::try_from(part)
                         .map_err(|_| ModelError::Protocol("too many output parts".into()))?;
                     self.text_done(index, part, text, events)?;
+                    if terminal.is_some()
+                        && self.media.defer_text(index, part)
+                        && let Some(text) = self.text.remove(&(index, part))
+                        && !text.is_empty()
+                    {
+                        events.push(ModelEvent::Text(text));
+                    }
+                    if terminal == Some(&Status::Completed)
+                        && msg.status == wire::OutputStatus::Completed
+                    {
+                        self.media.citations(&annotations, events.len())?;
+                    }
                 }
             }
             _ => {}
@@ -364,11 +431,19 @@ impl Reader {
             });
         }
         self.response_model = Some(response.model);
-        let output = if self.native.is_some() && response.status == Status::Completed {
-            Some(response.output.clone())
-        } else {
-            None
-        };
+        let completed = response.status == Status::Completed;
+        if completed {
+            self.media.check(&response.output)?;
+        }
+        let output = (self.native.is_some() && completed).then(|| {
+            // Never copy images into a replayable native tool turn.
+            response
+                .output
+                .iter()
+                .filter(|item| !matches!(item, OutputItem::ImageGenerationCall(_)))
+                .cloned()
+                .collect()
+        });
         let mut functions = 0;
         let mut searches = 0;
         let mut item_ids = HashSet::new();
@@ -391,12 +466,18 @@ impl Reader {
                     functions += 1;
                 }
                 OutputItem::ToolSearchCall(_) | OutputItem::ToolSearchOutput(_) => searches += 1,
+                OutputItem::ImageGenerationCall(image)
+                    if completed && (image.id.is_empty() || !item_ids.insert(image.id.clone())) =>
+                {
+                    return Err(ModelError::Protocol("invalid Responses image ID".into()));
+                }
                 _ => {}
             }
             self.item(
                 u32::try_from(index)
                     .map_err(|_| ModelError::Protocol("too many response items".into()))?,
                 item,
+                Some(&response.status),
                 events,
             )?;
         }
@@ -407,6 +488,11 @@ impl Reader {
         {
             return Err(ModelError::Protocol(
                 "incomplete Responses tool history".into(),
+            ));
+        }
+        if self.media.files.pending() && !self.calls.is_empty() {
+            return Err(ModelError::Protocol(
+                "cannot replay files with tool calls".into(),
             ));
         }
         if let (Some(native), Some(output)) = (&self.native, output) {
@@ -525,6 +611,15 @@ enum Event {
 }
 
 impl EventReader for Reader {
+    fn take_files(&mut self) -> Option<(ModelToolContext, crate::files::Output)> {
+        self.media.files.pending().then(|| {
+            (
+                std::mem::take(&mut self.media.context),
+                std::mem::take(&mut self.media.files),
+            )
+        })
+    }
+
     fn response_model(&self) -> Option<&str> {
         self.response_model.as_deref()
     }
@@ -541,7 +636,7 @@ impl EventReader for Reader {
     }
     fn read(&mut self, payload: &str) -> Result<Vec<ModelEvent>, ModelError> {
         let event = serde_json::from_str::<Event>(payload)
-            .map_err(|err| ModelError::Protocol(format!("invalid Responses event: {err}")))?;
+            .map_err(|_| ModelError::Protocol("invalid Responses event".into()))?;
         let mut out = Vec::new();
         match event {
             Event::OutputTextDelta(e) => {
@@ -558,9 +653,9 @@ impl EventReader for Reader {
             }
             Event::ReasoningSummaryTextDelta(e) => out.push(ModelEvent::Reasoning(e.delta)),
             Event::ReasoningTextDelta(e) => out.push(ModelEvent::Reasoning(e.delta)),
-            Event::OutputItemAdded(e) => self.item(e.output_index, e.item, &mut out)?,
+            Event::OutputItemAdded(e) => self.item(e.output_index, e.item, None, &mut out)?,
             Event::OutputItemDone(e) => {
-                self.item(e.output_index, e.item, &mut out)?;
+                self.item(e.output_index, e.item, None, &mut out)?;
                 if self.calls.contains_key(&e.output_index) {
                     self.sealed.insert(e.output_index);
                 }
@@ -596,8 +691,19 @@ impl EventReader for Reader {
                     });
                 }
             }
-            Event::Completed(e) | Event::Incomplete(e) | Event::Failed(e) => {
+            Event::Completed(e) if e.response.response.status == Status::Completed => {
                 self.terminal(e.response, &mut out)?;
+            }
+            Event::Incomplete(e) if e.response.response.status == Status::Incomplete => {
+                self.terminal(e.response, &mut out)?;
+            }
+            Event::Failed(e) if e.response.response.status == Status::Failed => {
+                self.terminal(e.response, &mut out)?;
+            }
+            Event::Completed(_) | Event::Incomplete(_) | Event::Failed(_) => {
+                return Err(ModelError::Protocol(
+                    "inconsistent terminal Responses status".into(),
+                ));
             }
             Event::Error(e) => {
                 return Err(ModelError::Api {
@@ -609,6 +715,7 @@ impl EventReader for Reader {
             }
             Event::Other => {}
         }
+        self.media.files.defer(&mut out)?;
         Ok(out)
     }
 }

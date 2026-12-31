@@ -25,6 +25,14 @@ impl Engine {
     ) -> Result<DispatchHandle> {
         self.inner.open()?;
         validate_messages(std::slice::from_ref(&message))?;
+        crate::files::admit(
+            &self.inner,
+            &ExecutionScope::from(thread),
+            message.author.as_ref(),
+            None,
+            std::slice::from_ref(&message),
+        )
+        .await?;
         let events = |moment: &stonetread_core::ThreadMoment| self.inner.translator.news(moment);
         let receipt = self
             .inner
@@ -59,6 +67,14 @@ impl Engine {
             return Ok(Vec::new());
         }
         let pending = Self::incoming_input(&ExecutionScope::from(thread), incoming, by)?;
+        crate::files::admit(
+            &self.inner,
+            &ExecutionScope::from(thread),
+            Some(by),
+            None,
+            &pending.messages,
+        )
+        .await?;
         let (input, _) = self.inner.questions.prepare(pending).await?;
         let events = |moment: &stonetread_core::ThreadMoment| self.inner.translator.news(moment);
         let batch = self
@@ -126,7 +142,7 @@ impl DispatchHandle {
                     && m.role == Role::Assistant
                     && !m.incomplete
                     && m.tool_calls.is_empty()
-                    && !m.content.trim().is_empty()
+                    && m.has_content()
             });
             crate::visibility::ensure_thread(&**store, &self.thread).await?;
         }

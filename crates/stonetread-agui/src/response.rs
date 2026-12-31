@@ -44,12 +44,13 @@ impl Subscriptions {
         thread: &ThreadId,
         id: RunId,
         runs: Vec<RunId>,
-        history: Vec<ag_ui::Message>,
+        mut history: Vec<ag_ui::Message>,
         policy: Option<Arc<dyn ResponsePolicy>>,
     ) -> Result<Subscription> {
         if self.closed.is_cancelled() || !self.tailer.is_ready() {
             return Err(Error::shut_down());
         }
+        crate::media::redact_history(&mut history);
         let scope = ExecutionScope::from(thread);
         let name = thread.clone();
         let store = self.store.clone();

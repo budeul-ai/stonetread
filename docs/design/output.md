@@ -15,9 +15,8 @@
   (`forwardedProps: null` 같은 것)도 받고, `Content-Type`이 없어도 읽는다. 그 경고는 `tracing`으로 남긴다. `Input`의
   본문 한도는 16 MiB이고 route가 `agui::InputLimit`으로 바꿀 수 있다. 넘으면 413이다. 표준 클라이언트는 요청마다
   서버 도구의 결과까지 메시지 목록 전체를 보내므로 긴 thread의 요청은 크다([API](api.md#ag-ui-요청-받기)).
-- **사람의 메시지는 모두 넘긴다.** 무엇이 새것인지는 저장소가 id로 가른다(이미 그 thread에 있는 id는 다시 저장하지
-  않는다). 저장소에는 id로 메시지를 찾는 읽기가 없다. 글이 없는 메시지는 빠지고 그림 같은 내용 조각은 버린다.
-  `metadata.stonetread`에서는 `questionId`만 읽고, 메시지의 다른 `metadata` 열쇠는 둔다.
+- **사용자 메시지**는 ID로 중복을 확인한다. [FileStore](../components/attachments.mdx#read)를 연결하면 앱이 발급한 파일 ID를 고정 판본으로 변환하고 글과 파일의 순서를 보존한다. 파일만 있는 질문도 받는다. 저장소를 연결하지 않으면 기존처럼 텍스트만 읽는다.
+  `metadata.stonetread.questionId`는 질문 응답을 식별한다. `hasAttachments` 표시와 본문만 돌아온 화면 이력은 새 입력에서 제외한다. `stonetread` 밖의 메시지 메타데이터는 유지한다.
 - **tool 메시지는 그 thread에서 지금 결과를 기다리는(`awaiting_client`) Client Tool 호출을 가리킬 때만 결과다.**
   요청은 그런 호출을 한 번 읽어 그것과 맞추고, 결과는 그 메시지의 id로 저장한다. 화면은 서버 도구의 결과도 되돌려
   보내고 이미 결과가 있는 호출의 tool 메시지도 다시 보내므로, 그 밖의 tool 메시지는 오류 없이 버린다. tool 메시지의

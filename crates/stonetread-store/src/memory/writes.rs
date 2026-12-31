@@ -125,8 +125,7 @@ pub(super) fn begin_step(
 ) -> Result<Fenced<StepInput>> {
     fenced(world, now, run, fence, |tx, record| {
         let answers_read = unread_answers(tx, &record);
-        // B2, B3: a queued run of the same agent and requester, unless it has an order, picked
-        // skills, or carries a stopped step on.
+        // B2, B3: only an ordinary queued turn of the same agent and requester.
         let merge = (step.merge_queued && record.request.dispatch_id.is_none())
             .then(|| {
                 tx.rows
@@ -136,11 +135,7 @@ pub(super) fn begin_step(
             // B2. A queued run with `continues` never sits beside a running run of its agent
             // and requester through the trait (C1, C3 pick the running run first); the check
             // stays as a safety net.
-            .filter(|queued| {
-                queued.starts_after.is_none()
-                    && queued.request.skills.is_empty()
-                    && queued.continues.is_none()
-            })
+            .filter(|queued| crate::rules::mergeable(queued))
             .map(|queued| queued.run_id.clone());
         let mut input_through_seq = record.input_through_seq;
         if !answers_read.is_empty() || merge.is_some() {

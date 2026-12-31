@@ -389,6 +389,7 @@ async fn drive(live: &mut Live) -> Result<RunStatus, Exit> {
 async fn last_stored_is_own_answer(live: &Live) -> Result<bool, Exit> {
     let query = MessageQuery::new(&live.owned.record.scope).run(live.owned.record.run_id.clone());
     let messages = read(|| live.store().messages(&query)).await?;
+    crate::files::check_generation(&messages)?;
     Ok(messages
         .iter()
         .rev()

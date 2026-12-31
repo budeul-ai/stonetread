@@ -101,6 +101,7 @@ fn matches_checked_input(submitted: &[Answer], input: &ThreadInput) -> bool {
         let key = (reply.for_agent.clone(), reply.id.clone());
         answer.remember.is_none()
             && reply.role == Role::User
+            && reply.attachments().next().is_none()
             && reply.author == input.by
             && reply.question_id.as_ref() == Some(&answer.question_id)
             && input.question_messages.get(&key) == Some(&QuestionMessage::Reply)

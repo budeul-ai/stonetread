@@ -221,7 +221,7 @@ def test_a_call_with_str_arguments_must_be_its_replys_only_part() -> None:
     ScriptedProvider([Call("tool", "{not json")])  # alone: fine
     with pytest.raises(TypeError, match="must be its reply's only part"):
         ScriptedProvider([Reply(Call("tool", "{not json"), Text("끝"))])
-    with pytest.raises(TypeError, match="a script item is a Text, a Call or a Reply, not str"):
+    with pytest.raises(TypeError, match="a script item is a Text, FileRef, Call or Reply, not str"):
         ScriptedProvider(["보냈습니다"])  # type: ignore[list-item]
 
 

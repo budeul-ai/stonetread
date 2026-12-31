@@ -12,6 +12,7 @@ use stonetread::{
 use crate::bridge::type_name;
 use crate::convert::{self, Record};
 use crate::errors;
+use crate::files::{self, PyFileRef};
 use crate::policy::PyModelSpec;
 
 /// A model server that speaks OpenAI Chat Completions or Responses.
@@ -86,6 +87,13 @@ impl PyOpenAiCompatible {
         Ok(Self {
             provider: with_models(provider, models, OpenAiCompatible::model)?,
         })
+    }
+
+    /// Enable the Responses image generation tool for one model on a copy.
+    fn image_generation(&self, model: String) -> Self {
+        Self {
+            provider: self.provider.clone().image_generation(model),
+        }
     }
 
     fn __repr__(&self) -> String {
@@ -195,8 +203,8 @@ fn py_gemini(
 
 // ---- the scripted model (stonetread.testing) ----
 
-/// A model that answers each request with the next reply of a script, for tests: `Text`,
-/// `Call` and `Reply` items. It keeps every request it received.
+/// A model that answers each request with the next reply of a script, for tests:
+/// `Text`, `FileRef`, `Call` and `Reply` items. It keeps every request it received.
 #[pyclass(frozen, module = "stonetread", name = "ScriptedProvider")]
 pub(crate) struct PyScriptedProvider {
     pub(crate) provider: ScriptedProvider,
@@ -234,7 +242,7 @@ impl PyPause {
     }
 }
 
-/// A script item (`Text`, `Call` or `Reply`) as core's `Reply`.
+/// A script item as core's `Reply`.
 fn reply_from_py(item: &Bound<'_, PyAny>) -> PyResult<Reply> {
     let py = item.py();
     if item.is_instance(&convert::record_class(py, "Reply")?)? {
@@ -268,9 +276,12 @@ fn reply_from_py(item: &Bound<'_, PyAny>) -> PyResult<Reply> {
     part(item, true)
 }
 
-/// A `Text` or a `Call` as a reply of its own.
+/// A text, a pinned model file, or a call as a reply of its own.
 fn part(item: &Bound<'_, PyAny>, alone: bool) -> PyResult<Reply> {
     let py = item.py();
+    if let Ok(file) = item.cast::<PyFileRef>() {
+        return Ok(Reply::file(file.get().0.clone()));
+    }
     if item.is_instance(&convert::record_class(py, "Text")?)? {
         return Ok(Reply::text(convert::string(
             &item.getattr("text")?,
@@ -292,7 +303,7 @@ fn part(item: &Bound<'_, PyAny>, alone: bool) -> PyResult<Reply> {
         return unoffered(item, Reply::call(name, arguments));
     }
     Err(PyTypeError::new_err(format!(
-        "a script item is a Text, a Call or a Reply, not {}",
+        "a script item is a Text, FileRef, Call or Reply, not {}",
         type_name(item)
     )))
 }
@@ -309,6 +320,9 @@ fn unoffered(call: &Bound<'_, PyAny>, reply: Reply) -> PyResult<Reply> {
 /// A further part of a `Reply`.
 fn and_part(reply: Reply, item: &Bound<'_, PyAny>) -> PyResult<Reply> {
     let py = item.py();
+    if let Ok(file) = item.cast::<PyFileRef>() {
+        return Ok(reply.and_file(file.get().0.clone()));
+    }
     if item.is_instance(&convert::record_class(py, "Text")?)? {
         return Ok(reply.and_text(convert::string(&item.getattr("text")?, "Text.text")?));
     }
@@ -323,7 +337,7 @@ fn and_part(reply: Reply, item: &Bound<'_, PyAny>) -> PyResult<Reply> {
         return Ok(reply.and_call(name, convert::to_json(&arguments, "Call.arguments")?));
     }
     Err(PyTypeError::new_err(format!(
-        "a part of a Reply is a Text or a Call, not {}",
+        "a part of a Reply is a Text, FileRef or Call, not {}",
         type_name(item)
     )))
 }
@@ -341,7 +355,11 @@ fn replies_from_py(script: &Bound<'_, PyAny>, what: &str) -> PyResult<Vec<Reply>
     Ok(replies)
 }
 
-fn chat_message_to_py<'py>(py: Python<'py>, message: &ChatMessage) -> PyResult<Bound<'py, PyAny>> {
+fn chat_message_to_py<'py>(
+    py: Python<'py>,
+    message: &ChatMessage,
+    parts: &[stonetread::ContentPart],
+) -> PyResult<Bound<'py, PyAny>> {
     let (role, text, tool_call_id, calls) = match message {
         ChatMessage::System { content } => ("system", content, None, &[][..]),
         ChatMessage::User { content, .. } => ("user", content, None, &[][..]),
@@ -368,6 +386,7 @@ fn chat_message_to_py<'py>(py: Python<'py>, message: &ChatMessage) -> PyResult<B
     Record::new(py)
         .set("role", role)?
         .set("text", text.as_str())?
+        .set("parts", files::parts_to_py(py, parts)?)?
         .set("tool_call_id", tool_call_id)?
         .set("tool_calls", tool_calls)?
         .set("framework", convert::serialized(py, &message.framework())?)?
@@ -376,8 +395,15 @@ fn chat_message_to_py<'py>(py: Python<'py>, message: &ChatMessage) -> PyResult<B
 
 fn request_to_py<'py>(py: Python<'py>, request: &ScriptedRequest) -> PyResult<Bound<'py, PyAny>> {
     let messages = PyList::empty(py);
-    for message in request.messages() {
-        messages.append(chat_message_to_py(py, message)?)?;
+    // ScriptedRequest::messages skips leading system messages. Its part indices
+    // still refer to the complete request, including those instructions.
+    let offset = request.request.messages.len() - request.messages().len();
+    for (index, message) in request.messages().iter().enumerate() {
+        let parts = request
+            .parts
+            .get(&(index + offset))
+            .map_or(&[][..], Vec::as_slice);
+        messages.append(chat_message_to_py(py, message, parts)?)?;
     }
     Record::new(py)
         .set("instructions", request.instructions())?

@@ -921,7 +921,7 @@ pub fn digest(messages: &[ag_ui::Message]) -> BTreeMap<String, String> {
     messages
         .iter()
         .map(|message| {
-            let shown = match message {
+            let mut shown = match message {
                 M::Assistant(a) => {
                     let calls: Vec<String> = a
                         .tool_calls
@@ -941,6 +941,13 @@ pub fn digest(messages: &[ag_ui::Message]) -> BTreeMap<String, String> {
                 M::Activity(a) => format!("activity:{}", Value::Object(a.content.clone())),
                 other => format!("{:?}", other.role()),
             };
+            if message
+                .metadata()
+                .and_then(|metadata| metadata.get("stonetread"))
+                .is_some_and(|marks| marks["hasAttachments"] == true)
+            {
+                shown.push_str("|attachments");
+            }
             (message.id().as_str().to_owned(), shown)
         })
         .collect()

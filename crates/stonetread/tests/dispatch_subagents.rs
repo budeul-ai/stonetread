@@ -278,7 +278,7 @@ async fn an_approval_beside_a_delegate(store: Arc<dyn Store>, approve_first: boo
 
 async fn both(store: Arc<dyn Store>) {
     Box::pin(the_plan_goes_on_after_the_sub_agent(store.clone())).await;
-    a_stop_of_the_plan_stops_the_sub_agent(store.clone()).await;
+    Box::pin(a_stop_of_the_plan_stops_the_sub_agent(store.clone())).await;
     Box::pin(an_approval_beside_a_delegate(store.clone(), true)).await;
     Box::pin(an_approval_beside_a_delegate(store, false)).await;
 }

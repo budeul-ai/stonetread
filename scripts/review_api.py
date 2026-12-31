@@ -1,4 +1,4 @@
-"""Verify the reviewed 0.4.4 to 0.4.5 break, including removals in the prelude."""
+"""Check a release transition against its reviewed public API changes."""
 
 import difflib
 import re
@@ -7,8 +7,8 @@ import sys
 from pathlib import Path
 
 
-def reviewed(language, changes):
-    inventory = Path(__file__).with_name(f"{language}-0.4.5.txt")
+def reviewed(language, changes, version="0.4.5"):
+    inventory = Path(__file__).with_name(f"{language}-{version}.txt")
     actual = sorted(changes)
     expected = inventory.read_text().splitlines()
     if not expected or actual != expected:
@@ -43,4 +43,4 @@ if __name__ == "__main__":
     finished = re.findall(r"^ +Finished \[.*?\] (stonetread[\w-]*)$", result.stdout, flags=re.M)
     if result.returncode != 100 or len(set(finished)) != 8:
         sys.exit("Expected patch diagnostics and a completed comparison for all eight crates")
-    reviewed("rust", rust_changes(result.stdout))
+    reviewed("rust", rust_changes(result.stdout), sys.argv[2] if len(sys.argv) > 2 else "0.4.5")

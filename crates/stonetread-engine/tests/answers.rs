@@ -1084,12 +1084,20 @@ async fn may_answer_also_checks_a_client_tool_result() {
 
 // ---- the review of 2026-11-17, item 3: who let a call through is the engine's to write ----
 
-/// A message from outside that sets `allowed_by` or `approved_by` is refused, at every entry
-/// point that checks messages: `append`, a run's request, `receive`. Nothing is stored.
+/// All entry points reject engine-only fields and unsupported file replies
+/// before writing anything.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_message_from_outside_may_not_say_who_let_a_call_through() {
-    use stonetread_core::{AllowedBy, Message};
+    use stonetread_core::{AllowedBy, FileRef, Message};
+    let file = FileRef::new("sample", 3, "sample.csv", "text/csv", 21).unwrap();
+    let mut forged_result = Message::user("d");
+    forged_result.deliverables.push(file.clone());
     let forged = [
+        (forged_result, "`deliverables`"),
+        (
+            Message::user("").question_id("q").attachment(file),
+            "`question_id`",
+        ),
         (
             Message::user("a").allowed_by(AllowedBy::Approval),
             "`allowed_by`",

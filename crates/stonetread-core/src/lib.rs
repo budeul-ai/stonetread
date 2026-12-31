@@ -52,6 +52,10 @@ pub use dispatch::{
 pub mod definition;
 pub mod error;
 pub mod event;
+pub mod files;
+mod parts;
+pub use files::{FilePurpose, check_tool_files};
+pub use parts::*;
 pub mod gate;
 pub mod grant;
 pub mod id;

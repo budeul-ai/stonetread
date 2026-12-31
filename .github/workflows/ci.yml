@@ -225,7 +225,8 @@ jobs:
           cargo run --locked --manifest-path ../../examples/handbook/Cargo.toml --bin app-proof-desk
           cargo run --locked --manifest-path ../../examples/handbook/Cargo.toml --bin print-shop
           cargo run --locked --manifest-path ../../examples/handbook/Cargo.toml --bin observatory
-          cargo test --locked --manifest-path ../../examples/handbook/Cargo.toml --bin app-gallery-guide
+          cargo test --locked --manifest-path ../../examples/handbook/Cargo.toml --bin app-gallery-guide --bin app-attachments
+          cargo run --locked --manifest-path ../../examples/handbook/Cargo.toml --bin app-attachments
           cargo run --locked --manifest-path ../../examples/handbook/Cargo.toml --bin app-gallery-guide
           cargo run --locked --manifest-path ../../examples/handbook/Cargo.toml --bin reading-room
           cargo run --locked --manifest-path ../../examples/handbook/Cargo.toml --bin seed-kiosk

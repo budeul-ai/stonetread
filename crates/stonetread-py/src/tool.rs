@@ -6,16 +6,18 @@ use std::sync::Arc;
 use pyo3::exceptions::{PyRuntimeError, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyString, PyTuple};
+use pyo3::types::{PyBytes, PyString, PyTuple};
 use serde_json::Value;
 use stonetread::tools::ask_user;
 use stonetread::{
-    IntoTool, PermissionDecision, Question, Tool, ToolContext, ToolError, ToolEvent, ToolResult,
+    IntoTool, PermissionDecision, Question, Tool, ToolContext, ToolError, ToolEvent, ToolOutput,
+    ToolResult,
 };
 
 use crate::bridge::{self, CALLER_LOOP, HomeLoop, Hook, type_name};
 use crate::convert::{self, Record};
 use crate::errors::{self, Failure};
+use crate::files::{PyFileRef, PyToolOutput};
 
 /// Stable non-secret identifier of the selected connection and its actual owner.
 #[derive(PartialEq, Eq)]
@@ -473,6 +475,39 @@ fn require_loop(py: Python<'_>, method: &str) -> PyResult<()> {
 
 #[pymethods]
 impl PyToolContext {
+    #[getter]
+    fn files_enabled(&self) -> bool {
+        self.cx.files_enabled()
+    }
+
+    /// Save a private result through the application's store before returning its reference.
+    fn save_artifact<'py>(
+        &self,
+        py: Python<'py>,
+        name: String,
+        mime_type: String,
+        data: &Bound<'py, PyBytes>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        require_loop(py, "save_artifact")?;
+        if data.as_bytes().len() > stonetread::MAX_FILE_BYTES {
+            return Err(errors::invalid_argument(
+                py,
+                "the file exceeds the byte limit",
+            ));
+        }
+        let cx = self.cx.clone();
+        let bytes = data.as_bytes().to_vec();
+        errors::coroutine(
+            py,
+            async move {
+                cx.save_artifact(&name, &mime_type, bytes)
+                    .await
+                    .map_err(Failure::Tool)
+            },
+            |py, file| Ok(Bound::new(py, PyFileRef(file))?.into_any()),
+        )
+    }
+
     fn activities<'py>(&self, py: Python<'py>, kind: String) -> PyResult<Bound<'py, PyAny>> {
         let cx = self.cx.clone();
         errors::coroutine(
@@ -676,17 +711,20 @@ impl PyToolContext {
 
 // ---- Tool ----
 
-/// A tool's result as the model reads it: a `str` as it is, anything else as
-/// compact JSON (`None` is `"null"`).
-fn tool_output(value: &Bound<'_, PyAny>) -> String {
+/// Preserve explicit file selections. A plain string is passed through and
+/// other ordinary return values are encoded as compact JSON.
+fn tool_output(value: &Bound<'_, PyAny>) -> ToolOutput {
+    if let Ok(output) = value.cast::<PyToolOutput>() {
+        return output.get().0.clone();
+    }
     let encoded = match value.cast::<PyString>() {
         Ok(text) => convert::text(text),
         Err(_) => convert::tool_result_json(value).map(|json| json.to_string()),
     };
-    encoded.unwrap_or_else(|error| {
+    ToolOutput::new(encoded.unwrap_or_else(|error| {
         let reason = error.value(value.py()).to_string();
         stonetread::sentences::result_unreadable(&reason)
-    })
+    }))
 }
 
 /// What a tool's Python call ended with, as core's tool result.
@@ -694,7 +732,7 @@ fn tool_take(
     py: Python<'_>,
     result: PyResult<Bound<'_, PyAny>>,
     cx: &ToolContext,
-) -> ToolResult<String> {
+) -> ToolResult<ToolOutput> {
     match result {
         Ok(value) => Ok(tool_output(&value)),
         Err(error) => {
@@ -724,7 +762,7 @@ fn tool_take(
 /// The adapter that runs a Python tool function as core calls it.
 fn tool_call(
     hook: Hook,
-) -> impl Fn(ToolContext, Value) -> futures::future::BoxFuture<'static, ToolResult<String>>
+) -> impl Fn(ToolContext, Value) -> futures::future::BoxFuture<'static, ToolResult<ToolOutput>>
 + Send
 + Sync
 + 'static {

@@ -50,6 +50,8 @@ pub(crate) struct MessageMarks<'a> {
     pub message_seq: Option<u64>,
     /// `"incomplete": true`, only when true.
     pub incomplete: bool,
+    /// The host can re-read this message after checking the viewer's file access.
+    pub has_attachments: bool,
     /// `"questionId"`: a person's answer to a question that did not wait.
     pub question_id: Option<&'a QuestionId>,
     /// `"allowedBy"`: how a tool message's call came to run (decisions.md 12).
@@ -71,6 +73,9 @@ impl MessageMarks<'_> {
         }
         if self.incomplete {
             marks.insert("incomplete".into(), json!(true));
+        }
+        if self.has_attachments {
+            marks.insert("hasAttachments".into(), json!(true));
         }
         if let Some(question) = self.question_id {
             marks.insert("questionId".into(), json!(question.as_str()));
@@ -145,6 +150,17 @@ pub(crate) fn time(at: UtcDateTime) -> String {
     .expect("formatting a UTC timestamp as text")
 }
 
+/// A conversation subscription is not permission to see a file's name or
+/// reference. A marker only identifies a committed message to refresh.
+pub(crate) fn has_attachments(message: &Message) -> bool {
+    message.visible
+        && !message.incomplete
+        && message.for_agent.is_none()
+        && matches!(message.role, Role::User | Role::Assistant)
+        && message.tool_calls.is_empty()
+        && message.attachments().next().is_some()
+}
+
 /// A stored message as an AG-UI message (output.md row `MESSAGES_SNAPSHOT`). `None` for a
 /// message that cannot be put on the wire (a tool message without its call, an activity
 /// without content). Hidden rows are also filtered here, including in thread news.
@@ -211,6 +227,7 @@ pub(crate) fn message(message: &Message, seq: Option<u64>) -> Option<ag_ui::Mess
         author: message.author.as_ref(),
         message_seq: seq,
         incomplete: message.incomplete,
+        has_attachments: has_attachments(message),
         question_id: message.question_id.as_ref(),
         allowed_by: message.allowed_by.filter(|_| tool),
         approved_by: message.approved_by.as_ref().filter(|_| tool),
@@ -432,6 +449,25 @@ mod tests {
             .for_agent("desk");
         for seq in [None, Some(11)] {
             assert!(super::message(&observation, seq).is_none());
+        }
+    }
+
+    #[test]
+    fn only_visible_final_files_are_announced() {
+        let file =
+            stonetread_core::FileRef::new("private", 1, "private.png", "image/png", 4).unwrap();
+        let mut tool = Message::tool("call", "ok").attachment(file.clone());
+        tool.deliverables.push(file.clone());
+        let assistant = Message::assistant("draft").attachment(file);
+        for message in [
+            tool,
+            assistant.clone().incomplete(true),
+            assistant.clone().for_agent("agent"),
+            assistant.tool_calls([stonetread_core::ToolCall::new("call", "draw", "{}")]),
+        ] {
+            let wire = json!(super::message(&message, Some(5)).unwrap()).to_string();
+            assert!(!wire.contains("private"));
+            assert!(!wire.contains("hasAttachments"));
         }
     }
 

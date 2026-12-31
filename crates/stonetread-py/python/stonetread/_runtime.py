@@ -36,6 +36,8 @@ if TYPE_CHECKING:
     from typing import TypedDict, Unpack
 
     from ._definitions import AgentSource, AgentLayer
+    from .files import FileStore
+    from ._native import FileRef, MessageCursor
     from ._resources import AgentResources
     from ._native import StoredAgent, AgentValidator, AgentCatalog
     from ._native import Agent, ContextPolicy, MemoryStore, MysqlStore, ToolContext, ToolConnection, ToolTarget
@@ -46,6 +48,7 @@ if TYPE_CHECKING:
         BackgroundStart,
         ClientToolResult,
         ExternalMessage,
+        MessagePage,
         OutputCursor,
         OutputPage,
         FinishedRun,
@@ -482,6 +485,7 @@ class Runtime:
         self,
         *,
         store: MemoryStore | MysqlStore | None = None,
+        file_store: FileStore | None = None,
         model_providers: Sequence[Gemini | OpenAiCompatible | ScriptedProvider] = (),
         agents: Sequence[Agent] = (),
         task_leads: Mapping[str, Collaboration] | None = None,
@@ -538,6 +542,7 @@ class Runtime:
             raise TypeError("limits must be an ExecutionLimits")
         self._config: dict[str, Any] = {
             "store": store,
+            "file_store": file_store,
             "model_providers": list(model_providers),
             "agents": list(agents),
             "task_leads": dict(task_leads) if task_leads is not None else None,
@@ -827,11 +832,29 @@ class Runtime:
         """Atomically accept a delivery. A replay returns the original sequence and effective run."""
         return await self._rt().accept_message(thread, agent, message, by)
 
+    async def read_file(self, thread: str, file: FileRef, *, by: str | Author) -> bytes:
+        """Check the authenticated caller's current access and read that exact revision."""
+        return await self._rt().read_file(thread, file, by)
+
+    async def read_message_page(
+        self, thread: str, cursor: MessageCursor | None = None, *,
+        by: str | Author, scan_limit: int = MAX_OUTPUT_PAGE_SCAN,
+    ) -> MessagePage:
+        """Read complete user and assistant messages with current file access checks.
+
+        Authorize the reader for this conversation first. Start at the oldest message
+        by default. Pass page.next to continue even when a page is empty. Metadata
+        may be private, so disclose only fields the client may see.
+        """
+        return await self._rt().read_message_page(thread, cursor, by, scan_limit)
+
     async def read_output_page(
         self, thread: str, cursor: OutputCursor | None = None, scan_limit: int = MAX_OUTPUT_PAGE_SCAN,
     ) -> OutputPage:
-        """Scan at most scan_limit message positions, returning visible, complete assistant text.
+        """Scan at most scan_limit positions for completed public answers, including file-only ones.
 
+        This trusted host view does not authenticate a reader. Use read_message_page
+        for a reader's current file permissions.
         Pass back the returned cursor even on empty pages. When cursor.has_more() is false,
         the next read starts another snapshot. This does not indicate run completion.
         """
@@ -846,6 +869,7 @@ class Runtime:
     @overload
     async def start_task(
         self, thread: str, agent: str, instruction: Message, *, by: str | Author,
+        delegate_attachments: Mapping[str, Sequence[FileRef]] | None = None,
         **options: Unpack[_TaskKeywords],
     ) -> TaskHandle: ...
 
@@ -856,12 +880,14 @@ class Runtime:
         refuse_questions: bool = False, reuse_thread_grants: bool = False,
         skills: Sequence[str] = (), task_timeout: Seconds | None = None,
         subtree_limits: Mapping[str, Collaboration] | None = None,
+        delegate_attachments: Mapping[str, Sequence[FileRef]] | None = None,
     ) -> TaskHandle:
         """Start a private task with a string instruction and request_id, or a Message.
 
         Passing a Message admits a public question and its private task atomically.
         The message supplies the request ID. Omit request_id and reply_to for this form.
-        Retry with the same input, caller and options.
+        Retry with the same input, caller and options. delegate_attachments selects
+        input file revisions for specific direct child agents of this root.
 
         inherit_context copies recent public text once. reply_to is the sequence of
         the original question and bounds the history before it. publish_result
@@ -881,6 +907,7 @@ class Runtime:
             refuse_questions=refuse_questions, reuse_thread_grants=reuse_thread_grants,
             skills=skills, task_timeout=task_timeout,
             subtree_limits=None if subtree_limits is None else dict(subtree_limits),
+            delegate_attachments=None if delegate_attachments is None else dict(delegate_attachments),
         )
 
     async def wait_tasks(
@@ -963,7 +990,7 @@ class Runtime:
         if self._state != _Lifecycle.NEW:
             return self._rt().validator()
         config = {key: value for key, value in self._config.items() if key not in (
-            "worker", "store", "observers", "task_observers", "retired_observers",
+            "worker", "store", "file_store", "observers", "task_observers", "retired_observers",
         )}
         claim = _native._claim_home_loop(contextvars.copy_context())
         try:

@@ -20,6 +20,7 @@ Rust는 `use stonetread::prelude::*;`로 Agent 생성·도구 선언·실행과 
 | 순차 실행 | `use stonetread::dispatch::DispatchPlan;` | `from stonetread.dispatch import DispatchPlan` |
 | 독립 작업 간 의존성 | `use stonetread::task::TaskGraph;` | `from stonetread.task import TaskGraph` |
 | 공개 출력 | `use stonetread::output::OutputCursor;` | `from stonetread.output import OutputCursor` |
+| [첨부 파일](../components/attachments.mdx) | `use stonetread::{ContentPart, FileRef, files::FileStore};` | `from stonetread import FileRef`와 `from stonetread.files import FileStore` |
 | AG-UI | `use stonetread::agui::AguiRunOptions;` | `from stonetread import agui` |
 | 특정 오류 | `use stonetread::ErrorCode;` | `from stonetread.errors import InvalidArgumentError` |
 
@@ -51,6 +52,8 @@ Rust prelude는 `AgentStore`, `AgentSource`, `Store` trait과 `WorkerSettings`, 
 | run 중지 요청 | `run.cancel()` | `run.cancel()` |
 | 대화의 대기·실행 작업 중지 | `cancel_thread(&thread)` | `cancel_thread(thread)` |
 | 메시지만 추가 | `append(&thread, messages)` | `append(thread, messages)` |
+| [독자별 대화 이력](../components/messages.mdx#history) | `read_message_page(&thread, &user, cursor, 25)` | `read_message_page(thread, cursor, by=user, scan_limit=25)` |
+| [첨부 원본 읽기](../components/attachments.mdx#read) | `read_file(&thread, &user, &file)` | `read_file(thread, file, by=user)` |
 | 특정 run의 질문에 답하기 | `run.answer(answers, &user)` | `run.answer(answers, by=user)` |
 | 정책 변경으로 승인 질문 한 건 철회 | [`run.withdraw_approval(&question)`](permissions.md#withdraw-approval) | Rust 전용 |
 | 대화에서 질문에 답하기 | `answer(&thread, answers, &user)` | `answer(thread, answers, by=user)` |
@@ -313,7 +316,7 @@ Rust `Skill::from_dir(path)?.approval(Approval::new().remember_by_name()).pin_co
 | --- | --- |
 | `Message` | 메시지 ID, 발신 역할, 작성자, 내용. 화면 표시 여부와 모델 입력 포함 여부는 각각 `visible`, `in_context`로 구분한다. |
 | `RunHandle` | run ID와 실행 참조. `status`는 접수 또는 진행 확인 시 관측한 상태다. 재접속 핸들에는 `None`이 들어가며, `current_status()`는 최신 상태를 조회한다. 병합된 run의 `wait()`는 작업을 이어받은 run의 결과를 반환한다. |
-| `RunResult` | 마지막 완성 답변, 메시지, 사용량, 대기 중인 질문과 클라이언트 도구 호출. Rust는 `result.text()`, Python은 `result.text`로 답변을 읽는다. |
+| `RunResult` | 마지막 완성 답변, 메시지, 사용량, 대기 중인 질문과 클라이언트 도구 호출. 본문과 첨부는 Rust의 `result.text()`와 `result.attachments()`, Python의 `result.text`와 `result.attachments`로 읽는다. |
 | `Frame` | Rust는 `text()`, `kind()`, `event()?`를 제공한다. 모르는 종류는 `None`이다. Python은 `event` 딕셔너리를 제공한다. 선택적 `seq`가 있다. 재접속 커서는 화면에 적용한 마지막 순번이다. |
 
 성공·승인 대기·취소·실패는 각각 `succeeded`, `interrupted`, `cancelled`, `failed`로 구분한다. 브라우저 도구를 요청한 run은 성공으로 끝나면서 `client_tool_calls`를 남길 수 있다. 서버 도구의 승인 답은 질문 ID로, 클라이언트 도구의 결과는 tool call ID로 제출한다. [Thread & Message](../components/messages.mdx) · [실행 결과](../components/runtime.mdx) · [브라우저의 결과 제출](../components/client-tools.mdx)
@@ -345,6 +348,7 @@ Rust에서는 [비동기 함수 등록 예제](../components/agents.mdx)를 참�
 | thread·run·message ID | 공백 없는 인쇄 가능한 ASCII 1~128자. 위반하면 `INVALID_ID`. |
 | 모델에 제시할 도구 이름 | 1~64자의 영문자·숫자·밑줄·하이픈. 첫 글자는 영문자 또는 밑줄. |
 | 도구 결과 | `ContextPolicy.tool_result_limit`은 기본 128 KiB, 허용 범위 1 KiB~1 MiB. 초과하면 UTF-8 문자 경계에서 자르고 생략 표시를 붙인다. |
+| [첨부 파일](../components/attachments.mdx#providers) | 파일당 16 MiB, 한 메시지 또는 모델 요청당 16개·합계 32 MiB. 반복한 파일은 매번 계산한다. |
 | 단일 저장 페이로드 | 최대 16 MiB − 1바이트. 입력 검증에서 초과하면 `INVALID_ARGUMENT`. 저장하는 JSON의 최대 깊이는 100. |
 | 저장할 오류 설명 | 최대 65,535바이트. 긴 설명은 문자 경계에서 잘린다. |
 

@@ -21,6 +21,7 @@
 //! the doc comment of every test that covers one of `schema_checks.sql`'s 28 groups names the
 //! group.
 
+pub mod attachments;
 pub mod build;
 pub mod concurrent;
 pub mod delegated_receipts;
@@ -99,6 +100,15 @@ impl Harness {
 macro_rules! contract_tests {
     ($harness:path, $skip:meta) => {
         contract_tests! { @expand $harness, $skip;
+            attachments: [
+                each_run_id_keeps_its_ordered_files_after_absorption,
+                standalone_retries_keep_the_original_delivery_and_version,
+                history_echoes_cannot_reselect_or_replace_files,
+                file_turns_wait_for_their_own_worker_and_resume_once,
+                model_and_tool_files_commit_once_with_their_events,
+                invalid_input_cannot_seed_a_file_selection,
+                dispatch_steps_share_the_pinned_input,
+            ],
             delegated_storage: [
                 a_fixed_root_deadline_fences_an_answer_during_a_pause,
                 expired_parent_prevents_a_grant_before_the_sweep,

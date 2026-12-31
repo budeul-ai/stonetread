@@ -100,7 +100,8 @@ Rust에서 `Runtime::builder().task_observer("receipts", desk)`로 `TaskObserver
 | `skill`·`skills` | 앱이 읽기를 허용한 Skill을 루트의 첫 모델 요청부터 활성화한다. 자식과 다른 Task에는 상속하지 않는다. 도구의 연결·승인 조건은 별도로 검사한다. |
 | `inherit_context` | 처음 접수할 때 이전 메시지 순번 64개 범위에서 공개된 사용자 발화와 Agent 답변을 최근 것부터 본문 합계 64 KiB까지 골라 원래 순서로 복사한다. 경계의 긴 본문은 UTF-8 문자 단위로 자른다. 이후 발화는 따라가지 않는다. |
 | `reply_to` | 이미 저장된 요청자의 질문을 **메시지 순번**으로 지정한다. 상속 범위는 해당 질문 직전까지다. 도구는 Rust의 `ctx.task_source()` 또는 Python의 `ctx.task_source`에서 엔진이 확인한 원문의 `message_id`와 `seq`를 얻는다. |
-| `publish_result` | 루트 Task가 완료되면 비어 있지 않은 최종 답 하나를 해당 대화의 assistant 메시지로 게시한다. 작업 완료, 메시지와 이벤트를 함께 커밋한다. |
+| [`delegate_attachments`](../components/attachments.mdx#task) | 이번 질문에 붙인 파일 중 지정한 판본을 선택한 직속 자식 Agent에만 전달한다. `inherit_context`는 이전 대화의 첨부를 복사하지 않는다. |
+| `publish_result` | 루트 Task가 완료되면 본문이나 파일이 있는 최종 답 하나를 해당 대화의 assistant 메시지로 게시한다. 파일 공개 권한이 없으면 답변 전체를 비공개로 유지한다. 게시할 때는 작업 완료, 메시지와 이벤트를 함께 커밋한다. |
 | `task.publish_result` | 비공개로 마친 답을 원래 요청자가 검토한 뒤 명시적으로 공개한다. 재호출해도 동일한 메시지 ID를 반환한다. |
 
 상속에서 도구 호출과 결과, 추론, 비공개 메시지, 특정 Agent 전용 메시지, 미완성 응답, 입력 요청에 대한 답변, 시스템 지침과 압축 요약을 제외한다. `reply_to`에는 요청자가 작성한 공개 질문의 순번만 쓸 수 있다. 요청자와 대화 접근권을 확인하는 책임은 앱에 있다. 자동 공개는 최종 답 전체를 대화 참여자가 읽어도 되는 작업에만 사용한다. 완료한 답에는 `metadata.taskId`가 붙고, 원문을 지정했다면 `metadata.replyTo`로 원문 메시지 ID도 전달한다. 작업 지시문과 진행 보고는 자동 게시하지 않는다.

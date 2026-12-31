@@ -6,7 +6,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use stonetread_core::{
-    Author, Collaboration, Error, ExecutionScope, Result, RunId, RunRef, ThreadNews,
+    AgentKey, Author, Collaboration, ContentPart, Error, ExecutionScope, FilePurpose, FileRef,
+    Message, Result, RunId, RunRef, TeamLink, TeamRecord, ThreadNews, files::FileContext,
 };
 
 pub use stonetread_core::TaskStatus;
@@ -26,6 +27,9 @@ pub struct TaskSnapshot {
     pub instruction: String,
     pub status: TaskStatus,
     pub result: Option<String>,
+    /// Ordered parts of the final answer. Plain text uses only `result`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<ContentPart>,
     pub error: Option<String>,
     pub progress: Vec<String>,
     pub input_tokens: u64,
@@ -33,6 +37,40 @@ pub struct TaskSnapshot {
 }
 
 impl TaskSnapshot {
+    /// Selected files in answer order. A reference does not grant read access.
+    pub fn attachments(&self) -> impl Iterator<Item = &FileRef> {
+        self.parts.iter().filter_map(ContentPart::as_file)
+    }
+
+    fn set_result(&mut self, answer: Option<&Message>) {
+        self.result = Some(answer.map_or_default(|m| m.content.clone()));
+        if let Some(message) = answer.filter(|m| m.is_public_task_text()) {
+            self.parts.clone_from(&message.parts);
+        }
+        self.limit_result(65_536);
+    }
+
+    // Bound the projection and the ordered parts together, preserving file order
+    // and the same truncation marker as a plain text report.
+    fn limit_result(&mut self, limit: usize) {
+        let Some(text) = self.result.as_mut().filter(|text| text.len() > limit) else {
+            return;
+        };
+        *text = crate::limits::tool_result(std::mem::take(text), limit);
+        let mut remaining = text.as_str();
+        self.parts.retain_mut(|part| {
+            let ContentPart::Text(chunk) = part else {
+                return true;
+            };
+            if let Some(rest) = remaining.strip_prefix(chunk.as_str()) {
+                remaining = rest;
+                return true;
+            }
+            std::mem::take(&mut remaining).clone_into(chunk);
+            !chunk.is_empty()
+        });
+    }
+
     pub(super) fn news(&self) -> ThreadNews {
         ThreadNews::TaskChanged {
             id: self.id.clone(),
@@ -112,6 +150,30 @@ impl Job {
             self.run.clone(),
         )
     }
+    pub fn link(&self, record: &TeamRecord) -> TeamLink {
+        TeamLink {
+            thread: record.thread.clone(),
+            root: record.root.clone(),
+            task: self.view.id.clone(),
+            instance: self.view.instance_id.clone(),
+        }
+    }
+    pub fn file_context(
+        &self,
+        record: &TeamRecord,
+        by: &Author,
+        purpose: FilePurpose,
+    ) -> FileContext {
+        let mut cx = FileContext::new(
+            &ExecutionScope::from(&record.thread),
+            by,
+            Some(&AgentKey::from(self.view.agent.as_str())),
+            purpose,
+        );
+        cx.team = Some(self.link(record));
+        cx.run_id = Some(self.run.clone());
+        cx
+    }
     pub fn enqueue(&mut self, input: String) {
         self.input = input;
         self.view.status = TaskStatus::Queued;
@@ -138,6 +200,9 @@ pub(super) struct Team {
     pub origin: Option<super::TaskOrigin>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub background: Vec<stonetread_core::Message>,
+    /// Only the root's own question, until its first private run is admitted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub question_parts: Vec<ContentPart>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_id: Option<stonetread_core::MessageId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -159,7 +224,11 @@ pub(super) fn invalid(message: &str) -> Error {
 }
 
 pub(super) fn text(value: &str) -> Result<&str> {
-    if value.trim().is_empty() || value.len() > 16384 {
+    instruction(value, false)
+}
+
+pub(super) fn instruction(value: &str, has_file: bool) -> Result<&str> {
+    if (!has_file && value.trim().is_empty()) || value.len() > 16384 {
         return Err(invalid(
             "a team message must contain 1 to 16384 bytes of non-blank text",
         ));
@@ -186,6 +255,7 @@ impl Team {
             instruction: instruction.into(),
             status: TaskStatus::Queued,
             result: None,
+            parts: Vec::new(),
             error: None,
             progress: Vec::new(),
             input_tokens: 0,
@@ -199,6 +269,7 @@ impl Team {
             launched_by: None,
             origin: None,
             background: Vec::new(),
+            question_parts: Vec::new(),
             source_id: None,
             question_hash: None,
             policy,
@@ -234,6 +305,7 @@ impl Team {
         );
         self.receipts.clear();
         self.background.clear();
+        self.question_parts.clear();
         self.board = Board::default();
         for job in self.jobs.values_mut() {
             job.input.clear();
@@ -246,10 +318,8 @@ impl Team {
                 job.view.instruction =
                     crate::limits::tool_result(std::mem::take(&mut job.view.instruction), 1024);
             }
-            for detail in [&mut job.view.result, &mut job.view.error]
-                .into_iter()
-                .flatten()
-            {
+            job.view.limit_result(1024);
+            if let Some(detail) = &mut job.view.error {
                 *detail = crate::limits::tool_result(std::mem::take(detail), 1024);
             }
         }
@@ -390,7 +460,7 @@ impl Team {
         }
         self.resume_ready(now);
     }
-    pub fn finish_turn(&mut self, id: &str, answer: String, now: i64) -> Result<()> {
+    pub fn finish_turn(&mut self, id: &str, answer: Option<&Message>, now: i64) -> Result<()> {
         let publish = self.options.publish_result;
         let children = self.children(id);
         let j = self.job_mut(id)?;
@@ -415,8 +485,10 @@ impl Team {
             j.view.status = TaskStatus::Waiting;
         } else {
             j.view.status = TaskStatus::Completed;
-            j.published = publish && j.view.parent_id.is_none() && !answer.trim().is_empty();
-            j.view.result = Some(crate::limits::tool_result(answer, 65536));
+            j.view.set_result(answer);
+            j.published = publish
+                && j.view.parent_id.is_none()
+                && super::conversation::completed_text(&j.view).is_ok();
         }
         self.resume_ready(now);
         Ok(())
@@ -426,6 +498,34 @@ impl Team {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounded_answers_keep_the_same_text_projection_and_file_order() {
+        let mut team = Team::new(
+            "root",
+            "lead",
+            &Author::user("owner"),
+            "review",
+            Collaboration::new(),
+            100,
+        );
+        let first = FileRef::new("first", 2, "first.png", "image/png", 15).expect("file");
+        let second = FileRef::new("second", 3, "second.png", "image/png", 16).expect("file");
+        let answer = Message::assistant("").with_parts(vec![
+            ContentPart::Text("Details".into()),
+            ContentPart::File(first.clone()),
+            ContentPart::Text("가".repeat(22_000)),
+            ContentPart::File(second.clone()),
+            ContentPart::Text("This text is too late".into()),
+        ]);
+        team.finish_turn("root", Some(&answer), 10)
+            .expect("finished turn");
+        let snapshot = &team.jobs["root"].view;
+        let text = snapshot.result.as_deref().expect("completed result");
+        assert_eq!(text, crate::limits::tool_result(answer.content, 65_536));
+        ContentPart::validate(&snapshot.parts, text).expect("identical projection");
+        assert!(snapshot.attachments().eq([&first, &second]));
+    }
 
     #[test]
     fn a_large_batch_of_errors_can_still_be_closed() {

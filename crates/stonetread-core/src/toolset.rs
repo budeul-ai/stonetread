@@ -12,6 +12,7 @@ use serde_json::Value;
 pub(crate) mod policy;
 pub use policy::ToolsetPolicy;
 
+use crate::FileRef;
 use crate::agent::RunStart;
 use crate::error::{Error, ErrorCode, Result};
 use crate::gate::PermissionDecision;
@@ -319,6 +320,10 @@ pub struct ToolsetOutput {
     pub content: String,
     /// The server said the tool failed. The content still goes to the model.
     pub is_error: bool,
+    /// Candidates for the final answer, subject to the host's publication checks.
+    pub attachments: Vec<FileRef>,
+    /// Files for the model to read with this result.
+    pub model_files: Vec<FileRef>,
 }
 
 impl ToolsetOutput {
@@ -327,7 +332,23 @@ impl ToolsetOutput {
         Self {
             content: content.into(),
             is_error: false,
+            attachments: Vec::new(),
+            model_files: Vec::new(),
         }
+    }
+
+    /// Offer a file for delivery with the answer, independently of what the model reads.
+    #[must_use]
+    pub fn attachment(mut self, file: FileRef) -> Self {
+        self.attachments.push(file);
+        self
+    }
+
+    /// Let the model read a file. This alone never attaches it to the answer.
+    #[must_use]
+    pub fn model_file(mut self, file: FileRef) -> Self {
+        self.model_files.push(file);
+        self
     }
 
     /// The server said the tool failed. The content still goes to the model.
@@ -782,8 +803,22 @@ mod tests {
             ToolsetOutput {
                 content: "no such file".into(),
                 is_error: true,
+                attachments: Vec::new(),
+                model_files: Vec::new(),
             }
         );
+    }
+
+    #[test]
+    fn a_toolset_can_send_a_screenshot_only_to_the_model() {
+        let screen = FileRef::new("screen", 1, "screen.png", "image/png", 57).unwrap();
+        let result = ToolsetOutput::new("").model_file(screen.clone());
+        assert_eq!(result.model_files, [screen]);
+        assert_eq!(result.attachments, []);
+        let report = FileRef::new("doc", 1, "report.pdf", "application/pdf", 201).unwrap();
+        let result = result.attachment(report.clone());
+        assert_eq!(result.attachments, [report]);
+        assert_eq!(result.model_files.len(), 1);
     }
 
     #[test]

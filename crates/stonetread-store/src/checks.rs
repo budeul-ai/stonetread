@@ -171,6 +171,17 @@ fn message_part(what: &str, content: &stonetread_core::JsonObject, enclosing: us
 
 /// A message: its ids, its content, its calls, and its JSON parts.
 pub(crate) fn message(message: &Message) -> Result<()> {
+    message.validate_parts()?;
+    message_fields(message)
+}
+
+/// Callers can supply input files but cannot manufacture a tool's delivery candidates.
+pub(crate) fn input_message(message: &Message) -> Result<()> {
+    message.validate_input_parts()?;
+    message_fields(message)
+}
+
+fn message_fields(message: &Message) -> Result<()> {
     message.id.validate()?;
     if let Some(author) = &message.author {
         author.validate()?;
@@ -184,7 +195,6 @@ pub(crate) fn message(message: &Message) -> Result<()> {
     if let Some(question) = &message.question_id {
         question.validate()?;
     }
-    check_payload_text("a message's content", &message.content)?;
     for call in &message.tool_calls {
         call.id.validate()?;
         check_stored_tool_name(&call.name)?;
@@ -245,7 +255,7 @@ pub(crate) fn team_message(
             seq,
             message: input,
         } => {
-            message(input)?;
+            input_message(input)?;
             if seq == 0
                 || record.version != 0
                 || input.role != stonetread_core::Role::User
@@ -428,7 +438,10 @@ pub(crate) fn team_owner(
 }
 
 pub(crate) fn new_run(request: &NewRun) -> Result<()> {
-    if request.request.source.is_some() || !request.request.task_roots.is_empty() {
+    if request.request.source.is_some()
+        || !request.request.task_roots.is_empty()
+        || !request.request.file_inputs.is_empty()
+    {
         return Err(Error::invalid_argument(
             "input and task identities can only be bound by the store",
         ));
@@ -503,7 +516,7 @@ pub(crate) fn new_run(request: &NewRun) -> Result<()> {
     if let Some(after) = &request.starts_after {
         after.validate()?;
     }
-    messages(&request.messages)?;
+    request.messages.iter().try_for_each(input_message)?;
     // A client tool is offered to the model, so its name follows the model's rule; a call the
     // model wrote is stored whatever it named (`check_stored_tool_name`, the column's bound),
     // and the engine tells the model the tool does not exist.
@@ -557,7 +570,7 @@ pub(crate) fn input(input: &ThreadInput) -> Result<()> {
             check_error_text(error)?;
         }
     }
-    messages(&input.messages)?;
+    input.messages.iter().try_for_each(input_message)?;
     // The screen's client tools become a queued run's (C1, C3): the same rules as a request's.
     if let Some(tools) = &input.client_tools {
         for tool in tools {
@@ -640,10 +653,18 @@ fn update(update: &ToolCallUpdate) -> Result<()> {
     if let Some(error) = &update.error {
         check_error_text(error)?;
     }
-    match &update.result {
-        Some(result) => message(result),
-        None => Ok(()),
+    if let Some(result) = &update.result {
+        message(result)?;
+        if (!result.deliverables.is_empty() || result.attachments().next().is_some())
+            && (result.role != stonetread_core::Role::Tool
+                || result.tool_call_id.as_ref() != Some(&update.tool_call_id))
+        {
+            return Err(Error::invalid_argument(
+                "file result belongs to a different tool call",
+            ));
+        }
     }
+    Ok(())
 }
 
 pub(crate) fn updates(updates: &[ToolCallUpdate]) -> Result<()> {

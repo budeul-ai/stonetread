@@ -44,9 +44,9 @@ fn deleted(thread: &ThreadId) -> Error {
     )
 }
 
-async fn owned(engine: &Engine, thread: &ThreadId, owner: &str) -> Result<Vec<TaskSnapshot>> {
+async fn owned(engine: &Engine, thread: &ThreadId, by: &Author) -> Result<Vec<TaskSnapshot>> {
     let mut tasks = engine.tasks(thread).await?;
-    tasks.retain(|task| task.requested_by.as_deref() == Some(owner));
+    tasks.retain(|task| task.requested_by.as_deref() == Some(by.id()));
     Ok(tasks)
 }
 
@@ -54,16 +54,27 @@ impl Runtime {
     /// Follow one authenticated requester's private task status, progress and results.
     /// The application must check access to the conversation and authenticate `by`.
     /// Each call registers before reading the first snapshot. Reconnect by calling again.
+    /// File access is checked on every delivery. A denial ends the watch with an error.
     pub async fn watch_tasks(&self, thread: &ThreadId, by: &Author) -> Result<TaskWatch> {
         by.validate()?;
         let watch = crate::agui::watch(self, [thread]).await?;
         let engine = self.task_watch_engine();
-        let first = owned(&engine, thread, by.id()).await?;
-        let state = (watch, engine, by.id().to_owned(), first.clone());
+        let first = owned(&engine, thread, by).await?;
+        engine.check_task_files(thread, by, &first).await?;
+        let state = (watch, engine, by.clone(), first, Some(thread.clone()));
         // Keep the consumed notification and its snapshot read in the same stream
         // state, so select! cancellation cannot skip the final transition.
-        let changes =
-            stream::try_unfold(state, |(mut watch, engine, owner, previous)| async move {
+        let changes = stream::try_unfold(
+            state,
+            |(mut watch, engine, owner, previous, initial)| async move {
+                if let Some(thread) = initial {
+                    // The first poll can follow registration by an arbitrary interval.
+                    engine.check_task_files(&thread, &owner, &previous).await?;
+                    return Ok(Some((
+                        previous.clone(),
+                        (watch, engine, owner, previous, None),
+                    )));
+                }
                 while let Some(change) = watch.next().await {
                     let change = change?;
                     if change.deleted {
@@ -71,13 +82,17 @@ impl Runtime {
                     }
                     let next = owned(&engine, &change.thread_id, &owner).await?;
                     if next != previous {
-                        return Ok(Some((next.clone(), (watch, engine, owner, next))));
+                        engine
+                            .check_task_files(&change.thread_id, &owner, &next)
+                            .await?;
+                        return Ok(Some((next.clone(), (watch, engine, owner, next, None))));
                     }
                 }
                 Ok(None)
-            });
+            },
+        );
         Ok(TaskWatch {
-            updates: stream::iter([Ok(first)]).chain(changes).boxed(),
+            updates: changes.boxed(),
         })
     }
 }

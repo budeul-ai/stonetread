@@ -31,8 +31,11 @@ async def test_subtree_limits_apply_to_both_entry_points() -> None:
                  subagents=[Subagent("desk", "Find material.")])
     desk = Agent("desk", model="scripted:desk", subagents=[Subagent("reader", "Read a page.")])
     worker = Agent("reader", model="scripted:reader")
-    plan = [Call("spawn_agent", {"agent": "desk", "task": "Prepare"}),
-            Call("wait_agent", {"tasks": [], "mode": "all", "timeout_ms": 30000}), Text("Done")]
+    plan: list[Call | Text] = [
+        Call("spawn_agent", {"agent": "desk", "task": "Prepare"}),
+        Call("wait_agent", {"tasks": [], "mode": "all", "timeout_ms": 30000}),
+        Text("Done"),
+    ]
     model = ScriptedProvider().script("lead", plan * 2).script("desk", [Text("A"), Text("B")])
     async with Runtime(store=MemoryStore(), agents=[lead, desk, worker], model_providers=[model]) as rt:
         with pytest.raises(InvalidArgumentError):

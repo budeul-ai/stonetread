@@ -10,6 +10,7 @@ from ._native import (
     Collaboration,
     Compaction,
     ContextPolicy,
+    FileRef,
     GateDecision,
     Gemini,
     MemoryStore,
@@ -33,6 +34,7 @@ from ._native import (
     ToolContext,
     ToolDispatch,
     ToolEvent,
+    ToolOutput,
     ToolTarget,
     VerifiedToolResult,
     gemini,
@@ -81,7 +83,7 @@ from ._records import (
 from ._resources import AgentResources, ToolsetSelection
 from ._runtime import ExecutionLimits, Runtime, Stream, WorkerSettings
 from ._tool import tool
-from . import a2ui, agui, definition, dispatch, errors, output, store, task, tools
+from . import a2ui, agui, definition, dispatch, errors, files, output, store, task, tools
 
 __all__ = [
     "AcceptedMessage",
@@ -101,6 +103,7 @@ __all__ = [
     "ContextPolicy",
     "ExecutionLimits",
     "ExternalMessage",
+    "FileRef",
     "FinishedRun",
     "FinishedTask",
     "GateDecision",
@@ -152,6 +155,7 @@ __all__ = [
     "ToolEffect",
     "ToolError",
     "ToolEvent",
+    "ToolOutput",
     "ToolResultRef",
     "ToolTarget",
     "ToolsetSelection",
@@ -165,6 +169,7 @@ __all__ = [
     "definition",
     "dispatch",
     "errors",
+    "files",
     "gemini",
     "load_skills_from_dir",
     "openai",

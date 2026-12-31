@@ -162,6 +162,7 @@ impl Team {
             instruction: instruction.clone(),
             status: TaskStatus::Queued,
             result: None,
+            parts: Vec::new(),
             error: None,
             progress: Vec::new(),
             input_tokens: 0,
@@ -318,7 +319,7 @@ impl Team {
 }
 
 /// Opt-in sharing is bounded by the parent's model input. Never forward a
-/// summary, hidden messages, raw tool data, or another task's mailbox.
+/// summary, files, hidden messages, raw tool data, or another task's mailbox.
 async fn conversation(live: &Live, exec: &Exec) -> Result<Option<String>> {
     use stonetread_core::{MessageQuery, Role, SubagentContext};
     if exec.name != "spawn_agent"

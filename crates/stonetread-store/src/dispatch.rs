@@ -12,6 +12,8 @@ pub(crate) struct Record {
     pub snapshot: DispatchSnapshot,
     author: Author,
     proof: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    has_files: bool,
     plan: DispatchPlan,
     position: usize,
 }
@@ -70,7 +72,7 @@ pub(crate) fn missing() -> Error {
 impl Record {
     pub fn new(thread: &ThreadId, msg: &Message, plan: &DispatchPlan) -> Result<Self> {
         thread.validate()?;
-        crate::checks::message(msg)?;
+        crate::checks::input_message(msg)?;
         if msg.role != Role::User
             || msg.question_id.is_some()
             || msg.incomplete
@@ -110,14 +112,20 @@ impl Record {
                 reason: None,
             });
         }
-        let proof = crate::receipt::digest_fields(&[
-            author.id(),
-            &msg.content,
-            &serde_json::Value::Object(msg.metadata.clone()).to_string(),
-        ]);
+        // Retain the exact digest of existing text-only dispatches.
+        let metadata = serde_json::Value::Object(msg.metadata.clone()).to_string();
+        let mut fields = vec![author.id(), msg.content.as_str(), metadata.as_str()];
+        let parts;
+        let has_files = msg.attachments().next().is_some();
+        if has_files {
+            parts = serde_json::json!(msg.parts).to_string();
+            fields.push(&parts);
+        }
+        let proof = crate::receipt::digest_fields(&fields);
         let mut record = Self {
             author,
             proof,
+            has_files,
             plan: plan.clone(),
             position: 0,
             snapshot: DispatchSnapshot {
@@ -215,6 +223,11 @@ impl Record {
         let step = &self.snapshot.steps[self.position];
         let request = StoredRunRequest {
             client_tools: self.plan.tools_at(self.position).map(<[_]>::to_vec),
+            file_inputs: if self.has_files {
+                vec![self.snapshot.message_seq]
+            } else {
+                Vec::new()
+            },
             dispatch_id: Some(self.snapshot.message_id.clone()),
             requested_by_name: self.author.display_name().map(str::to_owned),
             ..Default::default()

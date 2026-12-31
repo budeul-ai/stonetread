@@ -19,6 +19,7 @@ use stonetread::{
 
 use crate::bridge::type_name;
 use crate::errors;
+use crate::files;
 
 static RECORDS: PyOnceLock<Py<PyModule>> = PyOnceLock::new();
 static TIMEDELTA: PyOnceLock<Py<PyType>> = PyOnceLock::new();
@@ -603,6 +604,11 @@ fn message_fields<'py>(py: Python<'py>, message: &Message) -> PyResult<Record<'p
         .set("role", message.role.as_str())?
         .set("author", opt_author_to_py(py, message.author.as_ref())?)?
         .set("content", message.content.as_str())?
+        .set("parts", files::parts_to_py(py, &message.parts)?)?
+        .set(
+            "deliverables",
+            files::files_to_py(py, &message.deliverables)?,
+        )?
         .set(
             "tool_calls",
             list(py, &message.tool_calls, tool_call_to_py)?,
@@ -874,6 +880,7 @@ pub(crate) fn run_result_to_py<'py>(
 ) -> PyResult<Bound<'py, PyAny>> {
     outcome_fields(py, Record::new(py), &result.outcome)?
         .set("text", result.text())?
+        .set("attachments", files::files_to_py(py, result.attachments())?)?
         .set("messages", messages_to_py(py, &result.messages)?)?
         .set("usage", usage_to_py(py, &result.usage)?)?
         .set(
@@ -928,6 +935,7 @@ pub(crate) fn finished_run_to_py<'py>(
         .set("started_at", run.started_at)?
         .set("finished_at", run.finished_at)?
         .set("text", run.text())?
+        .set("attachments", files::files_to_py(py, run.attachments())?)?
         .set("messages", messages_to_py(py, run.messages())?)?
         .set("subagent_parent", subagent_parent_to_py(py, run.parent())?)?
         .build("FinishedRun")
@@ -1165,6 +1173,8 @@ pub(crate) fn message_from_py(obj: &Bound<'_, PyAny>) -> PyResult<Message> {
         role,
         author: opt_author(Some(&attr(obj, "author", what)?), "Message.author")?,
         content: string(&attr(obj, "content", what)?, "Message.content")?,
+        parts: files::parts_from_py(&attr(obj, "parts", what)?)?,
+        deliverables: files::files_from_py(&attr(obj, "deliverables", what)?)?,
         tool_calls,
         tool_call_id: opt_string(&attr(obj, "tool_call_id", what)?)?.map(Into::into),
         activity,

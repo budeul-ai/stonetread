@@ -278,7 +278,7 @@ async fn inspection_does_not_renew_a_grant_or_outlive_a_cancelled_dispatch() -> 
 #[tokio::test]
 async fn approval_after_restart_and_a_grant_identify_different_starts() -> anyhow::Result<()> {
     let store = MemoryStore::new();
-    check_restart(store.clone(), store).await
+    Box::pin(check_restart(store.clone(), store)).await
 }
 
 #[tokio::test]
@@ -287,7 +287,7 @@ async fn mysql_attempt_and_grant_survive_an_independent_runtime() -> anyhow::Res
     let Some(db) = TestDatabase::create("st_dispatch_proof").await else {
         return Ok(());
     };
-    check_restart(db.store(), db.second_store().await).await
+    Box::pin(check_restart(db.store(), db.second_store().await)).await
 }
 
 async fn check_restart(store: impl IntoStore, reopened: impl IntoStore) -> anyhow::Result<()> {

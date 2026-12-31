@@ -5,14 +5,15 @@
 //! (`.script(model, ..)`), which only requests for that model take. A request whose script is
 //! empty is a model error naming the model: the test called the model more than it planned.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use futures::future::BoxFuture;
 use stonetread_core::model::{
     ChatMessage, FinishReason, ModelError, ModelEvent, ModelProvider, ModelRequest, ModelSpec,
-    ModelStream, Usage,
+    ModelStream, ModelToolContext, Usage,
 };
+use stonetread_core::{ContentPart, FileRef};
 use tokio::sync::watch;
 
 /// A model provider that answers each request with the next reply of a script. Cheap to clone:
@@ -61,6 +62,12 @@ impl ScriptedProvider {
     #[must_use]
     pub fn then_text(self, text: impl Into<String>) -> Self {
         self.then(Reply::text(text))
+    }
+
+    /// The next reply consists of one file already saved by the test host.
+    #[must_use]
+    pub fn then_file(self, file: FileRef) -> Self {
+        self.then(Reply::file(file))
     }
 
     /// The next reply of the default script is a call of this tool.
@@ -148,10 +155,15 @@ impl ScriptedProvider {
     }
 
     /// The next reply for `request`, or the error of an exhausted script.
-    fn next_reply(&self, request: &ModelRequest) -> Result<Reply, ModelError> {
+    fn next_reply(
+        &self,
+        request: &ModelRequest,
+        parts: BTreeMap<usize, Vec<ContentPart>>,
+    ) -> Result<Reply, ModelError> {
         let mut state = self.state();
         state.requests.push(ScriptedRequest {
             request: request.clone(),
+            parts,
         });
         let key = state
             .scripts
@@ -239,13 +251,31 @@ impl ScriptedProvider {
 }
 
 impl ModelProvider for ScriptedProvider {
+    fn supports_files(&self, _: &str) -> bool {
+        true
+    }
+
     fn name(&self) -> &'static str {
         "scripted"
     }
 
     fn stream(&self, request: ModelRequest) -> BoxFuture<'_, Result<ModelStream, ModelError>> {
+        self.stream_with_tools(request, ModelToolContext::new())
+    }
+
+    fn stream_with_tools(
+        &self,
+        request: ModelRequest,
+        context: ModelToolContext,
+    ) -> BoxFuture<'_, Result<ModelStream, ModelError>> {
         Box::pin(async move {
-            let reply = self.next_reply(&request)?;
+            crate::files::validate_inputs(&request, &context)?;
+            for part in context.parts.values().flatten() {
+                if let ContentPart::File(file) = part {
+                    context.read_file(file).await?;
+                }
+            }
+            let reply = self.next_reply(&request, context.parts)?;
             if let Some(error) = reply.failure.clone() {
                 return Err(error);
             }
@@ -263,6 +293,9 @@ impl ModelProvider for ScriptedProvider {
 pub struct ScriptedRequest {
     /// The request.
     pub request: ModelRequest,
+    /// Ordered content selected for each position in `request.messages`,
+    /// including leading system messages. Contains references only.
+    pub parts: BTreeMap<usize, Vec<ContentPart>>,
 }
 
 impl ScriptedRequest {
@@ -292,6 +325,7 @@ impl ScriptedRequest {
 #[derive(Debug, Clone)]
 enum Part {
     Text(String),
+    File(FileRef),
     Call { name: String, arguments: String },
 }
 
@@ -340,6 +374,19 @@ impl Reply {
     /// A text answer.
     pub fn text(text: impl Into<String>) -> Self {
         Self::of(vec![Part::Text(text.into())])
+    }
+
+    /// A file-only answer using a previously saved reference.
+    #[must_use]
+    pub fn file(file: FileRef) -> Self {
+        Self::of(vec![Part::File(file)])
+    }
+
+    /// Append a previously saved file at this position in the answer.
+    #[must_use]
+    pub fn and_file(mut self, file: FileRef) -> Self {
+        self.parts.push(Part::File(file));
+        self
     }
 
     /// A call of this tool with these arguments, written as compact JSON.
@@ -463,6 +510,7 @@ impl Reply {
         let mut calls = 0u32;
         for part in &self.parts {
             match part {
+                Part::File(file) => events.push(ModelEvent::File(file.clone())),
                 Part::Text(text) => {
                     output_chars += text.chars().count();
                     events.extend(split(text).into_iter().map(ModelEvent::Text));

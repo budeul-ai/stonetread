@@ -294,22 +294,3 @@ fn user(message: &ChatMessage) -> bool {
         }
     )
 }
-
-// An endpoint can echo credentials in the error body, request ID, or URL.
-pub(super) fn private_error(error: ModelError) -> ModelError {
-    match error {
-        ModelError::Api { status, .. } => ModelError::Api {
-            status,
-            code: None,
-            message: "model request rejected".into(),
-            request_id: None,
-        },
-        ModelError::Transport(_) => {
-            ModelError::Transport("model connection failed or timed out".into())
-        }
-        ModelError::Protocol(_) => {
-            ModelError::Protocol("invalid or oversized model response".into())
-        }
-        other => other,
-    }
-}

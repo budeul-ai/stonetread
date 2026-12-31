@@ -761,7 +761,8 @@ impl Tx<'_> {
                 )
             }),
         )?;
-        if existing.is_some() {
+        if let Some(stored) = existing {
+            crate::rules::check_message_files(&message, &stored.parts, &stored.deliverables)?;
             return Ok(None);
         }
         message.tool_calls.clear();

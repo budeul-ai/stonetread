@@ -191,8 +191,7 @@ pub(super) async fn begin_step(
     };
     let result: Res<_> = async {
         let answers = unread_answers(&mut tx, &record).await?;
-        // B2, B3: a queued run of the same agent and requester, unless it has an order, picked
-        // skills, or carries a stopped step on.
+        // B2, B3: only an ordinary queued turn of the same agent and requester.
         let merge = if step.merge_queued && record.run.request.dispatch_id.is_none() {
             let requester = rows::author_column(record.run.requested_by.as_ref());
             tx.queued_run_of(&record.run.agent, &requester)
@@ -200,11 +199,7 @@ pub(super) async fn begin_step(
                 // A queued run with `continues` never sits beside a running run of its agent
                 // and requester through the trait (C1, C3 pick the running run first); the
                 // check stays as a safety net.
-                .filter(|queued| {
-                    queued.run.starts_after.is_none()
-                        && queued.run.request.skills.is_empty()
-                        && queued.run.continues.is_none()
-                })
+                .filter(|queued| crate::rules::mergeable(&queued.run))
         } else {
             None
         };

@@ -164,7 +164,8 @@ pub(crate) async fn maybe_compact(
             if (tokens as f64) < limit {
                 return Ok(false);
             }
-            let Some(through) = cut(live, window, keep_recent) else {
+            let limit = compaction_limit(live, window).await?;
+            let Some(through) = cut(live, window, keep_recent, limit) else {
                 return Ok(false);
             };
             auto(live, window, through, tokens, summary_model.as_deref()).await
@@ -173,9 +174,45 @@ pub(crate) async fn maybe_compact(
     }
 }
 
+/// Keep the original selected questions and the calls behind pending files.
+/// Results can be written by a later approval carrier. An unrelated run may
+/// compact this same history normally, without inheriting any file references.
+async fn compaction_limit(live: &Live, window: &Window) -> Result<u64, Exit> {
+    let mut limit = window
+        .first_unread
+        .into_iter()
+        .chain(live.owned.record.request.file_inputs.iter().copied())
+        .min()
+        .map_or(u64::MAX, |seq| seq.saturating_sub(1));
+    if !window
+        .results
+        .values()
+        .any(|row| !row.deliverables.is_empty() || row.attachments().next().is_some())
+    {
+        return Ok(limit);
+    }
+    let active = crate::files::chain(live).await?;
+    for row in window.results.values() {
+        if !row.incomplete
+            && (!row.deliverables.is_empty() || row.attachments().next().is_some())
+            && row.run_id.as_ref().is_some_and(|run| active.contains(run))
+            && let Some(call) = row
+                .tool_call_id
+                .as_ref()
+                .and_then(|id| window.calls.get(id))
+            && call.status == ToolCallStatus::Succeeded
+            && call.result_seq == Some(row.seq)
+            && active.contains(&call.run_id)
+        {
+            limit = limit.min(call.message_seq.saturating_sub(1));
+        }
+    }
+    Ok(limit)
+}
+
 /// The boundary of an automatic compaction: before the last `keep_recent` read messages, moved
 /// earlier out of a block; `None` when fewer than four messages would be summarized.
-fn cut(live: &Live, window: &Window, keep_recent: u32) -> Option<u64> {
+fn cut(live: &Live, window: &Window, keep_recent: u32, limit: u64) -> Option<u64> {
     let read = read_messages(live, window);
     let keep = usize::try_from(keep_recent).unwrap_or(usize::MAX);
     if read.len() <= keep {
@@ -183,11 +220,7 @@ fn cut(live: &Live, window: &Window, keep_recent: u32) -> Option<u64> {
     }
     let mut through = read[..read.len() - keep]
         .iter()
-        .rfind(|message| {
-            window
-                .first_unread
-                .is_none_or(|unread| message.seq < unread)
-        })?
+        .rfind(|message| message.seq <= limit)?
         .seq;
     // Never inside a block: forward to the block's last result when all its calls have one and
     // `keep_recent` messages still follow, else back before it. The cut may so
@@ -199,7 +232,7 @@ fn cut(live: &Live, window: &Window, keep_recent: u32) -> Option<u64> {
         };
         match block_end(window, block) {
             Some(end)
-                if window.first_unread.is_none_or(|unread| end < unread)
+                if end <= limit
                     && read.iter().filter(|stored| stored.seq > end).count() >= keep =>
             {
                 through = end;
@@ -210,8 +243,8 @@ fn cut(live: &Live, window: &Window, keep_recent: u32) -> Option<u64> {
     None
 }
 
-/// A summary can outlive the task. Leave the private host observation
-/// and the associated arguments out of both compaction interfaces.
+/// A summary can outlive the task. Keep only the text projection of files
+/// and omit private host observations and their associated arguments.
 fn compactable(live: &Live, window: &Window) -> Vec<StoredMessage> {
     let hidden: HashSet<_> = window
         .results
@@ -230,6 +263,8 @@ fn compactable(live: &Live, window: &Window) -> Vec<StoredMessage> {
         })
         .cloned()
         .map(|mut row| {
+            row.message.parts.retain(|part| part.as_file().is_none());
+            row.message.deliverables.clear();
             row.message
                 .tool_calls
                 .retain(|call| !hidden.contains(&call.id));
@@ -243,7 +278,7 @@ fn compactable(live: &Live, window: &Window) -> Vec<StoredMessage> {
 fn summary_text(live: &Live, window: &Window, through: u64) -> String {
     let part = Window {
         first_unread: window.first_unread,
-        kept: None,
+        kept: Vec::new(),
         compaction: window.compaction.clone(),
         messages: compactable(live, window)
             .into_iter()
@@ -655,7 +690,7 @@ async fn custom(
     let given = input.messages.iter().any(|stored| stored.seq == through);
     if !given
         || through <= previous_through_seq
-        || window.first_unread.is_some_and(|unread| through >= unread)
+        || through > compaction_limit(live, window).await?
         || inside_block(live, window, through).is_some()
         || output.summary.trim().is_empty()
     {

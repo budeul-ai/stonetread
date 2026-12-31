@@ -46,9 +46,9 @@ use conversation::{TaskInput, TaskOptions};
 pub(crate) use scheduler::{Scheduler, kick, sweep};
 use sha2::{Digest, Sha256};
 pub use state::{TaskSnapshot, TaskStatus};
-use state::{Team, invalid, text};
+use state::{Team, invalid};
 use stonetread_core::{
-    AgentKey, Author, Collaboration, Error, Result, TeamRecord, TeamStore, ThreadId,
+    AgentKey, Author, Collaboration, Error, FileRef, Result, TeamRecord, TeamStore, ThreadId,
 };
 
 pub(crate) fn policies(
@@ -151,8 +151,8 @@ async fn save(
         team.settled_at_ms = Some(now_ms(inner).await?);
     }
     record.active = active || !team.observers.is_empty();
+    let result = conversation::publication(inner, &record, team, previous.as_ref()).await?;
     record.state = serde_json::to_value(&*team).map_err(|e| Error::store(e.to_string()))?;
-    let result = conversation::publication(team, previous.as_ref())?;
     let store = storage(inner)?;
     let plan = |moment: &stonetread_core::ThreadMoment| inner.translator.news(moment);
     let post = if let Some(message) = question {
@@ -315,7 +315,8 @@ impl TaskRequest {
     }
 
     /// Commit the user message and the task together. The message ID is the
-    /// request key. The message must belong to the requester.
+    /// request key. The message must belong to the requester. The root gets
+    /// its ordered parts, including file-only input. Children get no files by default.
     #[must_use]
     pub fn for_message(
         thread: impl Into<ThreadId>,
@@ -330,6 +331,22 @@ impl TaskRequest {
             input: TaskInput::Question(Box::new(message)),
             options: TaskOptions::default(),
         }
+    }
+
+    /// Pass a subset of the original question's files to new direct child
+    /// instances of this agent. Select exact revisions in their original order.
+    /// Repeating a key replaces its selection. Access is checked at delegation
+    /// and for model use. Follow-ups and grandchildren do not inherit the files.
+    #[must_use]
+    pub fn delegate_attachments(
+        mut self,
+        agent: impl Into<AgentKey>,
+        files: impl IntoIterator<Item = FileRef>,
+    ) -> Self {
+        self.options
+            .delegate_attachments
+            .insert(agent.into(), files.into_iter().collect());
+        self
     }
 
     /// Limit each subtree led by a delegated task of `agent`. The task itself
@@ -402,7 +419,7 @@ impl TaskRequest {
         self
     }
 
-    /// Give the root the preceding public conversation, excluding tool and hidden data.
+    /// Give the root prior public text, excluding files, tools and hidden data.
     #[must_use]
     pub const fn inherit_context(mut self, enabled: bool) -> Self {
         self.options.inherit_context = enabled;
@@ -410,6 +427,7 @@ impl TaskRequest {
     }
 
     /// Authorize publishing the root's successful final answer to all participants.
+    /// If file access is denied at publication the whole answer stays private.
     #[must_use]
     pub const fn publish_result(mut self, enabled: bool) -> Self {
         self.options.publish_result = enabled;
@@ -453,7 +471,8 @@ impl TaskHandle {
             .await
     }
 
-    /// The latest committed state of this task. A deleted conversation's
+    /// The latest committed state for the trusted host. Authorize the reader
+    /// before disclosing private text or file references. A deleted conversation's
     /// remaining rows are inaccessible even before the purge finishes.
     pub async fn snapshot(&self) -> Result<TaskSnapshot> {
         let record = load(&self.inner, root_of(&self.id)).await?;
@@ -538,13 +557,12 @@ impl Engine {
         {
             return Err(invalid("store does not support delegated approvals"));
         }
-        options.validate()?;
+        options.validate(question)?;
         self.inner.open()?;
         thread.validate()?;
         agent.validate()?;
         by.validate()?;
         stonetread_core::MessageId::from(request_id).validate()?;
-        text(instruction)?;
         let limits = &self.inner.settings.limits;
         let policy = self
             .inner
@@ -582,7 +600,7 @@ impl Engine {
         };
         for attempt in 0..64 {
             let mut candidate = team.clone();
-            conversation::capture(&self.inner, thread, &mut candidate, question).await?;
+            conversation::capture(&self.inner, thread, &agent, &mut candidate, question).await?;
             if let Some((call, approved)) = &check {
                 call.recheck(self, approved, &candidate.policy).await?;
             }

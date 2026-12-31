@@ -594,8 +594,8 @@ fn child_request(live: &Live, child: &Child, background: Option<String>) -> NewR
 /// The parent's conversation as the background of a `Conversation` child: the parent agent's
 /// compaction summary and the person message it kept, then every message it reads before the
 /// `delegate_task` call's message (`before`) that a person or an agent wrote with words, as
-/// `[name] text`. `None` when there is nothing to copy. Read from stored rows only, so a child
-/// admitted again gets the same request.
+/// `[name] text`. Files are never inherited. `None` when there is nothing to copy.
+/// Read from stored rows only, so a child admitted again gets the same request.
 async fn background(
     store: &StoreReads,
     scope: &ExecutionScope,

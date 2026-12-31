@@ -1,5 +1,6 @@
 //! Translate StoneTread's model input into native Content and Part objects.
 use serde_json::{Map, Value, json};
+use stonetread_core::ContentPart;
 use stonetread_core::model::{
     ChatMessage, ModelError, ModelParams, ModelRequest, ModelToolContext, ToolCallRequest,
 };
@@ -10,27 +11,68 @@ fn content(role: &str, text: &str) -> Value {
     json!({"role":role, "parts":[{"text":text}]})
 }
 
-fn results(messages: &[ChatMessage], calls: &[ToolCallRequest], ids: &[Option<String>]) -> Value {
+async fn results(
+    messages: &[ChatMessage],
+    calls: &[ToolCallRequest],
+    ids: &[Option<String>],
+    context: &ModelToolContext,
+    first_index: usize,
+    model: &str,
+) -> Result<Value, ModelError> {
     let mut parts = Vec::with_capacity(calls.len());
     for ((call, id), response) in calls.iter().zip(ids).zip(messages) {
-        let content = response.text();
-        let output = serde_json::from_str::<Value>(content)
+        let text = response.text();
+        let output = serde_json::from_str::<Value>(text)
             .ok()
             .filter(|v| v.is_object() || v.is_array())
-            .unwrap_or_else(|| json!(content));
+            .unwrap_or_else(|| json!(text));
         let mut result = json!({"name":call.name, "response":{"output":output}});
         if let Some(id) = id {
             result["id"] = json!(id);
         }
+        if let Some(input) = context.parts.get(&(first_index + parts.len())) {
+            let version = model
+                .trim_start_matches("models/")
+                .strip_prefix("gemini-")
+                .and_then(|s| s.split(['-', '.']).next()?.parse::<u32>().ok());
+            if version.is_none_or(|major| major < 3) {
+                return Err(config(
+                    "multimodal function responses require Gemini 3 or later",
+                ));
+            }
+            // Each reference is local to this result. Even two files sharing
+            // a name have distinct display names within a parallel tool turn.
+            let mut media = Vec::new();
+            let mut items = Vec::new();
+            for part in input {
+                match part {
+                    ContentPart::Text(text) => items.push(json!(text)),
+                    ContentPart::File(file) => {
+                        let label = format!("part-{}-{}", parts.len(), media.len());
+                        let data = crate::files::encode(context, file, false).await?;
+                        items.push(json!({"$ref":label}));
+                        media.push(json!({"inlineData":{
+                            "mimeType":file.mime_type, "data":data, "displayName":label
+                        }}));
+                    }
+                }
+            }
+            result["response"]["output"] = Value::Array(items);
+            result["parts"] = Value::Array(media);
+        }
         parts.push(json!({"functionResponse":result}));
     }
-    json!({"role":"user", "parts":parts})
+    Ok(json!({"role":"user", "parts":parts}))
 }
 
-fn contents(request: &ModelRequest, context: &ModelToolContext) -> Result<Vec<Value>, ModelError> {
+async fn contents(
+    request: &ModelRequest,
+    context: &ModelToolContext,
+) -> Result<Vec<Value>, ModelError> {
     let mut output = Vec::new();
     let mut messages = request.messages();
     while let Some((message, rest)) = messages.split_first() {
+        let index = request.messages.len() - messages.len();
         messages = rest;
         match message {
             ChatMessage::System { .. } => {
@@ -38,7 +80,23 @@ fn contents(request: &ModelRequest, context: &ModelToolContext) -> Result<Vec<Va
                     "Gemini system instructions must precede the conversation",
                 ));
             }
-            ChatMessage::User { content: text, .. } => output.push(content("user", text)),
+            ChatMessage::User { content: text, .. } => {
+                let Some(input) = context.parts.get(&index) else {
+                    output.push(content("user", text));
+                    continue;
+                };
+                let mut parts = Vec::with_capacity(input.len());
+                for part in input {
+                    parts.push(match part {
+                        ContentPart::Text(text) => json!({"text":text}),
+                        ContentPart::File(file) => {
+                            let data = crate::files::encode(context, file, false).await?;
+                            json!({"inlineData":{"mimeType":file.mime_type,"data":data}})
+                        }
+                    });
+                }
+                output.push(json!({"role":"user", "parts":parts}));
+            }
             ChatMessage::Assistant {
                 content: text,
                 tool_calls,
@@ -66,7 +124,17 @@ fn contents(request: &ModelRequest, context: &ModelToolContext) -> Result<Vec<Va
                 match replay {
                     Ok((parts, ids)) => {
                         output.push(json!({"role":"model","parts":parts}));
-                        output.push(results(replies, tool_calls, &ids));
+                        output.push(
+                            results(
+                                replies,
+                                tool_calls,
+                                &ids,
+                                context,
+                                index + 1,
+                                &request.model,
+                            )
+                            .await?,
+                        );
                     }
                     Err(_) if tail.iter().any(|m| matches!(m, ChatMessage::User { .. })) => {
                         // Prior turns can be incomplete after a tool is removed or the
@@ -154,12 +222,13 @@ fn generation(model: &str, params: ModelParams) -> Result<Map<String, Value>, Mo
     Ok(settings)
 }
 
-pub(super) fn encode(
+pub(super) async fn encode(
     request: &ModelRequest,
     mut params: ModelParams,
     context: &ModelToolContext,
 ) -> Result<(Value, bool), ModelError> {
-    let mut body = json!({"contents":contents(request,context)?});
+    let mut body = json!({});
+    body["contents"] = Value::Array(contents(request, context).await?);
     let instructions = request.instructions();
     if !instructions.is_empty() {
         body["systemInstruction"] = json!({"parts":[{"text": instructions}]});

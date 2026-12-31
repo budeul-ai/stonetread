@@ -60,10 +60,13 @@ pub(super) fn request_in(
     plan: EventPlan<'_>,
 ) -> Result<RunRequested> {
     let admission = standalone_admission(&request)?;
+    let files = crate::receipt::RunFiles::new(&request);
     // R2: asking again with a run id the thread has attaches to that run.
     if let Some(existing) = tx.rows.run(&request.run_id) {
         if let Some(admission) = admission {
             check_standalone_replay(&request, admission, tx.rows.admission)?;
+        } else {
+            files.verify(tx.rows.receipts.get(&files.key))?;
         }
         return Ok(RunRequested {
             how: RequestOutcome::Existing,
@@ -87,6 +90,7 @@ pub(super) fn request_in(
     for message in request.messages {
         stored.extend(tx.store_message(message, None)?);
     }
+    crate::rules::bind_files(&mut request.request, &stored);
     if single {
         request.request.source = crate::rules::input_source(request.requested_by.as_ref(), &stored);
     }
@@ -102,17 +106,7 @@ pub(super) fn request_in(
         let Some(run) = tx.rows.run_mut(&queued) else {
             return Err(Error::store("the queued run went missing"));
         };
-        // Two admissions share one model turn. Neither message is authoritative alone.
-        run.request.source = None;
-        for skill in &request.request.skills {
-            if !run.request.skills.contains(skill) {
-                run.request.skills.push(skill.clone());
-            }
-        }
-        // The latest screen's offer wins, an empty one included; not given leaves them.
-        if let Some(tools) = &request.request.client_tools {
-            run.request.client_tools = Some(tools.clone());
-        }
+        crate::rules::absorb_request(&mut run.request, &request.request);
         // A carrying run waits for nothing, so a later order is dropped (O5); and a run
         // never waits for itself.
         if let Some(after) = starts_after
@@ -151,6 +145,11 @@ pub(super) fn request_in(
         tx.add_run(run);
         (RequestOutcome::Queued, run_id)
     };
+    if (request.run_id_given || how == RequestOutcome::Queued)
+        && let Some((key, entry)) = files.into_entry()
+    {
+        std::sync::Arc::make_mut(&mut tx.rows.receipts).insert(key, entry);
+    }
     // R6.
     let shown: Vec<_> = stored.iter().filter(|m| m.visible).cloned().collect();
     if !shown.is_empty() {

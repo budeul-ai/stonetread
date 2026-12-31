@@ -52,7 +52,7 @@ function digest(messages) {
       default:
         shown = m.role;
     }
-    out[m.id] = shown;
+    out[m.id] = m.metadata?.stonetread?.hasAttachments === true ? `${shown}|attachments` : shown;
   }
   return out;
 }
