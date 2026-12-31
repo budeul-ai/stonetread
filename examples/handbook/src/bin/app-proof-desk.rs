@@ -7,6 +7,12 @@ use serde_json::json;
 use stonetread::prelude::*;
 use stonetread::testing::{Pause, Reply, ScriptedProvider, ScriptedToolset};
 use stonetread::{Ask, ClockOffset, RememberOffer, ToolCallStatus};
+use stonetread::{
+    Grant, GrantQuery, QuestionKind, Remember, TaskStatus, ToolEffect,
+    task::{
+        TaskAction, TaskEvent, TaskGraph, TaskInputKey, TaskInputStatus, TaskNode, TaskObservation,
+    },
+};
 
 #[path = "app-proof-desk/typesetter.rs"]
 mod typesetter;
@@ -71,8 +77,11 @@ impl Book {
             .clock(self.clock.clone())
             .store(self.store.clone())
             .model_provider(model.clone())
-            .max_concurrent_runs(2)
-            .flush_interval(Duration::from_millis(2))
+            .worker(stonetread::WorkerSettings {
+                max_concurrent_runs: 2,
+                flush_interval: Duration::from_millis(2),
+                ..stonetread::WorkerSettings::default()
+            })
             .delegated_approvals(true)
             .agent(agent("copy").tool(read).build()?)
             .agent(agent("art").toolset(plates.clone()).build()?)
@@ -106,13 +115,15 @@ impl Desk<'_> {
         self.model
             .queue_for("art", Reply::text("도판 검토를 마쳤습니다."));
         self.rt
-            .start_task_with(
-                &self.book.thread,
-                "art",
-                &self.book.editor,
-                id,
-                "사진의 인쇄 해상도를 확인하세요.",
-                options,
+            .start_task(
+                TaskRequest::new(
+                    &self.book.thread,
+                    "art",
+                    &self.book.editor,
+                    id,
+                    "사진의 인쇄 해상도를 확인하세요.",
+                )
+                .options(options),
             )
             .await
     }
@@ -246,7 +257,7 @@ async fn accept_sheet(desk: &Desk<'_>, copy: &TaskHandle, pause: Pause) -> Resul
         .input_receipt(by, key)
         .await?
         .context("조판 통지의 접수 기록 누락")?;
-    let usage = desk.rt.task_usage(&desk.book.thread, copy.id(), by).await?;
+    let usage = copy.usage(by).await?;
     ensure!(scheduled.status == TaskInputStatus::Scheduled && scheduled.seq == receipt.seq);
     ensure!(usage.run_ids.len() == 2 && scheduled.run_id.as_ref() == usage.run_ids.last());
     ensure!(copy.deliver_event(by, event).await? == scheduled);
@@ -313,13 +324,13 @@ async fn review(dpi: u16) -> Result<Option<String>> {
         Reply::text("조판 확인 전입니다.").pause_after(0, pause.clone()),
     );
     let (copy, art) = tokio::try_join!(
-        desk.rt.start_task(
+        desk.rt.start_task(TaskRequest::new(
             &book.thread,
             "copy",
             by,
             "p8-copy",
             "8쪽 설명의 줄바꿈을 확인하세요."
-        ),
+        )),
         desk.inspect("p8-photo", reuse())
     )?;
     pause.entered().await;
@@ -358,7 +369,13 @@ async fn review(dpi: u16) -> Result<Option<String>> {
             );
             let final_note = desk
                 .rt
-                .start_task(&book.thread, "editor", by, "p8-signoff", &notes)
+                .start_task(TaskRequest::new(
+                    &book.thread,
+                    "editor",
+                    by,
+                    "p8-signoff",
+                    &notes,
+                ))
                 .await?;
             let result = final_note.wait().await?;
             ensure!(result.status == TaskStatus::Completed);
@@ -461,13 +478,15 @@ mod tests {
                 .queue_for("copy", Reply::text("검토 중").pause_after(0, pause.clone()));
             let copy = desk
                 .rt
-                .start_task_with(
-                    &book.thread,
-                    "copy",
-                    &book.editor,
-                    "deadline",
-                    "마감 전 검토",
-                    TaskOptions::new().task_timeout(Duration::from_secs(10)),
+                .start_task(
+                    TaskRequest::new(
+                        &book.thread,
+                        "copy",
+                        &book.editor,
+                        "deadline",
+                        "마감 전 검토",
+                    )
+                    .options(TaskOptions::new().task_timeout(Duration::from_secs(10))),
                 )
                 .await?;
             pause.entered().await;

@@ -99,10 +99,6 @@ impl MemoryAgents {
 }
 
 impl AgentSource for MemoryAgents {
-    fn writable_store(&self) -> Option<Arc<dyn AgentStore>> {
-        Some(Arc::new(self.clone()))
-    }
-
     fn get_for_run<'a>(&'a self, start: &'a RunStart) -> RunDefinitionRead<'a> {
         Box::pin(async move {
             start.agent().validate()?;

@@ -105,7 +105,7 @@ impl Engine {
         if !ToolInvocation::is_root(root) {
             return Err(missing());
         }
-        let store = self.inner.store.as_ref();
+        let store = &self.inner.reads();
         let request = store
             .tool_invocation(root)
             .await?
@@ -126,7 +126,7 @@ impl Engine {
     ) -> Result<Option<ToolInvocationSnapshot>> {
         let root = request.root_id();
         let scope = ExecutionScope::standalone(root);
-        let store = self.inner.store.as_ref();
+        let store = &self.inner.reads();
         let missing = || Error::run_not_found(&scope, root);
         let run_query = RunQuery::new(&scope);
         let runs = store.runs(&run_query).await?;
@@ -226,7 +226,7 @@ impl Engine {
         state: &mut ToolInvocationSnapshot,
     ) -> Result<()> {
         let scope = &state.run.scope;
-        let store = self.inner.store.as_ref();
+        let store = &self.inner.reads();
         let questions = store
             .questions(&QuestionQuery::new(scope).tool_call(request.tool_call_id()))
             .await?;
@@ -405,7 +405,7 @@ pub(crate) async fn failed_closings(
         Status::Running,
     ]);
     let calls = crate::lease::within_store_deadline(
-        inner.settings.store_write_timeout,
+        inner.settings.worker.store_write_timeout,
         inner.store.tool_calls(&query),
     )
     .await?;

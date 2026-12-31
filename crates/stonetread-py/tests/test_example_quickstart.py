@@ -3,7 +3,8 @@
 import pytest
 
 import stonetread
-from stonetread import Frame, Runtime
+from stonetread import Runtime, WorkerSettings
+from stonetread.agui import Frame
 from stonetread.testing import Call, ScriptedProvider, Text
 
 import asyncio
@@ -63,7 +64,8 @@ async def quickstart_block_2(runtime: Runtime, thread: str) -> None:
 
 
 from fastapi.responses import StreamingResponse
-from stonetread import Runtime, SSE_HEADERS
+from stonetread import Runtime
+from stonetread.agui import SSE_HEADERS
 
 
 async def sse_reply(runtime: Runtime, thread: str, body: bytes, user: str) -> StreamingResponse:
@@ -86,7 +88,7 @@ def quickstart_runtime(model: ScriptedProvider) -> Runtime:
         model="scripted",
         tools=[weather],
     )
-    return Runtime(store=MemoryStore(), model_providers=[model], agents=[agent], flush_interval=0.001)
+    return Runtime(store=MemoryStore(), model_providers=[model], agents=[agent], worker=WorkerSettings(flush_interval=0.001))
 
 
 @pytest.mark.asyncio

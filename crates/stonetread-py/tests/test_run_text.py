@@ -8,9 +8,19 @@ from dataclasses import replace
 import pytest
 
 from stonetread import (
-    Agent, Answer, Author, InvalidArgumentError, MemoryStore, Message, MysqlStore,
-    RunTextCursor, RunTextEvent, Runtime, ShutDownError, ThreadDeletedError, tool,
+    WorkerSettings,
+    Agent,
+    Answer,
+    Author,
+    MemoryStore,
+    Message,
+    RunTextCursor,
+    RunTextEvent,
+    Runtime,
+    tool,
 )
+from stonetread.errors import InvalidArgumentError, ShutDownError, ThreadDeletedError
+from stonetread.store import MysqlStore
 from stonetread.testing import Call, Pause, Reply, ScriptedProvider, Text
 
 pytestmark = pytest.mark.asyncio
@@ -19,7 +29,7 @@ pytestmark = pytest.mark.asyncio
 def desk(store: MemoryStore | MysqlStore, model: ScriptedProvider, agent: Agent | None = None) -> Runtime:
     return Runtime(
         store=store, agents=[agent or Agent("desk", model="scripted")],
-        model_providers=[model], flush_interval=0.003, handle_signals=False,
+        model_providers=[model], worker=WorkerSettings(flush_interval=0.003), handle_signals=False,
     )
 
 
@@ -123,7 +133,7 @@ async def test_questions_end_the_run() -> None:
         question = (await run.wait()).interrupts[0]
         stopped = [RunTextEvent("finished", status="interrupted")]
         assert [item async for item in rt.subscribe_run_text("room", run.run_id, by="ann")] == stopped
-        resumed = await rt.answer(run, [Answer.approve(question.id)], by="ann")
+        resumed = await run.answer([Answer.approve(question.id)], by="ann")
         assert resumed.run_id != run.run_id
         new = [item async for item in rt.subscribe_run_text("room", resumed.run_id, by="ann")]
         assert [item.delta for item in new if item.kind == "delta"] == ["Ready"]
@@ -190,7 +200,7 @@ async def test_cancelled_and_failed() -> None:
             stream = rt.subscribe_run_text("room", run.run_id, by="ann")
             assert (await anext(stream)).kind == "start"
             assert (await anext(stream)).kind == "delta"
-            await rt.cancel(run)
+            await run.cancel()
         finally:
             pause.release()
         tail = [item async for item in stream]
@@ -245,7 +255,7 @@ async def test_queued_cancellation() -> None:
             await pause.entered()
             second = await rt.run("room", "desk", requested_by="ben", messages=[Message.user("Second")])
             stream = await rt.subscribe_run_text("room", second.run_id, by="ben").open()
-            await rt.cancel(second)
+            await second.cancel()
             assert [item async for item in stream] == [RunTextEvent("finished", status="cancelled")]
         finally:
             pause.release()

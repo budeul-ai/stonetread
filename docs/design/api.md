@@ -4,6 +4,27 @@
 
 [설치와 첫 실행](../examples/quickstart.md)에 두 언어의 준비 명령이 있다. Rust 앱은 `stonetread`를 추가한다. `mcp`와 `openai-responses`는 선택 기능이다. Cargo에서 `st = { package = "stonetread", version = "0.1" }`처럼 의존성 이름을 바꿔도 `st::tool`과 `st::toolset`을 사용할 수 있다. Python 배포판과 import 이름은 모두 `stonetread`다. `stonetread-py`는 Rust 확장을 빌드하는 저장소 내부 패키지 이름이다.
 
+## 공개 import 경로 {#imports}
+
+Rust는 `use stonetread::prelude::*;`로 Agent 생성·도구 선언·실행과 협업 요청을 시작한다. Python은 `from stonetread import Agent, MemoryStore, Runtime`처럼 사용하는 이름을 가져온다. [Rust 예제](../../examples/handbook/src/bin/import-paths.rs)와 [Python 예제](../../examples/handbook/python/import-paths.py)는 같은 YAML을 발행하고 첫 응답을 확인한다.
+
+이전 루트 import와 Rust prelude에서 고급 기능을 쓰던 코드는 아래 모듈을 명시한다. 같은 이름의 옛 경로는 유지하지 않는다.
+
+| 기능 | Rust | Python |
+|---|---|---|
+| 정의 검증·저장 | `use stonetread::definition::{AgentStore, CheckedAgent};` | `from stonetread.definition import AgentStore, CheckedAgent` |
+| 선언·검사한 자원 | `use stonetread::{AgentResources, ToolsetSelection};` | `from stonetread import AgentResources, ToolsetSelection` |
+| 워커와 실행 한도 | `use stonetread::{WorkerSettings, ExecutionLimits};` | `from stonetread import WorkerSettings, ExecutionLimits` |
+| MySQL | `use stonetread::store::MysqlStore;` | `from stonetread.store import MysqlStore` |
+| 예약과 재시도 | `use stonetread::jobs::{job, Jobs};` | Rust 전용 |
+| 순차 실행 | `use stonetread::dispatch::DispatchPlan;` | `from stonetread.dispatch import DispatchPlan` |
+| 독립 작업 간 의존성 | `use stonetread::task::TaskGraph;` | `from stonetread.task import TaskGraph` |
+| 공개 출력 | `use stonetread::output::OutputCursor;` | `from stonetread.output import OutputCursor` |
+| AG-UI | `use stonetread::agui::AguiRunOptions;` | `from stonetread.agui import AguiRunOptions` |
+| 특정 오류 | `use stonetread::ErrorCode;` | `from stonetread.errors import InvalidArgumentError` |
+
+Rust의 `AgentStore`와 `AgentSource` 같은 trait은 해당 메서드를 사용하는 스코프에 가져온다. `mysql`은 기본 기능이고 `mcp`, `telemetry`, `otlp`, `openai-responses`는 선택 기능이다. MCP와 관측 설정은 각각 `stonetread::mcp`, `stonetread::telemetry`에서 가져온다.
+
 ## 순차 실행 계획
 
 [DispatchPlan](multi-agent.md)은 메시지와 실행 순서를 함께 저장한다. `dispatch`로 시작하고 `dispatch_handle`로 다시 연다. `wait`는 입력을 기다리는 중에도 반환하고 `cancel`은 후속 단계까지 중단한다. 화면 요청에는 메시지별로 계획을 지정하는 `dispatch_agui`를 사용한다.
@@ -18,21 +39,22 @@
 | --- | --- | --- |
 | 실행 계획 접수 | `dispatch(&thread, message, plan)` | `dispatch(thread, message, plan=plan)` |
 | 메시지 ID로 계획 열기 | `dispatch_handle(&thread, message_id)` | `dispatch_handle(thread, message_id)` |
-| run이 속한 계획 찾기 | `dispatch_for_run(&run.run_ref())` | `dispatch_for_run(run)` |
+| run이 속한 계획 찾기 | `run.dispatch()` | `run.dispatch()` |
 | 대화에서 run 시작 | `run(RunRequest::new(&thread, key).message(message))` | `run(thread, key, messages=[message])` |
 | 대화 없는 작업 시작 | `run(RunRequest::threadless(key).run_id(id).messages(messages))` | `run(agent=key, threadless=True, run_id=id, messages=messages)` |
 | 서버가 지정한 도구 한 건 실행 | [`invoke_tool(request)`](permissions.md#host-invocation) | Rust 전용 |
 | 단건 호출의 현재 실행·승인·결과 확인 | `tool_invocation(request.root_id(), &viewer)` | Rust 전용 |
-| 기존 run 열기 | `run_handle(&RunRef::new(&thread, id))` | `run_handle(thread, id)` |
-| 독립 작업의 루트 run 열기 | `run_handle(&RunRef::threadless(id))` | `run_handle(run_id=id)` |
-| 독립 작업의 후속 run 열기 | `run_handle(&RunRef::standalone_child(root, id))` | `run_handle(run_id=id, root_run_id=root)` |
-| run 중지 요청 | `cancel(&run.run_ref())` | `cancel(run)` 또는 `cancel(run.run_ref)` |
+| 기존 run 열기 | `run_handle(&RunRef::new(&thread, id))` | `run_handle(RunRef(thread, id))` |
+| 독립 작업의 루트 run 열기 | `run_handle(&RunRef::threadless(id))` | `run_handle(RunRef(None, id))` |
+| 독립 작업의 후속 run 열기 | `run_handle(&RunRef::standalone_child(root, id))` | `run_handle(RunRef(None, id, root))` |
+| 원 실행과 후속 실행 진행 확인 | `run.progress(&user)` | Rust 전용 |
+| run 중지 요청 | `run.cancel()` | `run.cancel()` |
 | 대화의 대기·실행 작업 중지 | `cancel_thread(&thread)` | `cancel_thread(thread)` |
 | 메시지만 추가 | `append(&thread, messages)` | `append(thread, messages)` |
-| 특정 run의 질문에 답하기 | `answer_run(&run.run_ref(), answers, &user)` | `answer(run, answers, by=user)` |
-| 정책 변경으로 승인 질문 한 건 철회 | [`withdraw_approval(&run.run_ref(), &question)`](permissions.md#withdraw-approval) | Rust 전용 |
+| 특정 run의 질문에 답하기 | `run.answer(answers, &user)` | `run.answer(answers, by=user)` |
+| 정책 변경으로 승인 질문 한 건 철회 | [`run.withdraw_approval(&question)`](permissions.md#withdraw-approval) | Rust 전용 |
 | 대화에서 질문에 답하기 | `answer(&thread, answers, &user)` | `answer(thread, answers, by=user)` |
-| 질문·답변과 요청 ID를 함께 접수 | `answer_once(&thread, request_id, answers, &user)` 또는 `answer_run_once(&run.run_ref(), request_id, answers, &user)` | `answer_once(thread_or_run, answers, by=user, request_id=request_id)` |
+| 질문·답변과 요청 ID를 함께 접수 | `answer_once(&thread, request_id, answers, &user)` 또는 `run.answer_once(request_id, answers, &user)` | `run.answer_once(answers, by=user, request_id=request_id)` 또는 `answer_once(thread, answers, by=user, request_id=request_id)` |
 | 브라우저 도구 결과 제출 | `submit_tool_results(&thread, results)` | `submit_tool_results(thread, results)` |
 
 `run()`과 `run_handle()`은 `RunHandle`을 반환한다. `run.wait()`는 해당 실행의 결과를 기다린다. 대화 run은 같은 thread의 메시지를 읽고 실행 순서를 공유한다. 독립 작업은 고유한 루트 ID로 이력을 구분한다. 접수 응답이 유실될 수 있는 작업은 호출 전에 `run_id`를 정한 뒤 재시도할 때 같은 입력과 ID를 사용한다. [실행 범위와 재접속](../components/runtime.mdx)
@@ -43,9 +65,9 @@
 
 | 작업 | Rust | Python |
 | --- | --- | --- |
-| 새 작업 접수 또는 동일한 요청 재전송 | `start_task(&thread, key, &user, request_id, text)` | `start_task(thread, key, text, by=user, request_id=request_id)` |
-| 대화 상속과 결과 공개를 선택해 시작 | `start_task_with(&thread, key, &user, request_id, text, options)` | `start_task(thread, key, text, by=user, request_id=request_id, inherit_context=True, publish_result=True)` |
-| 새 공개 질문과 Task의 원자적 접수 | `start_task_for_message(&thread, key, &user, message, options)` | `start_task_for_message(thread, key, message, by=user, inherit_context=True, publish_result=True)` |
+| 새 작업 접수 또는 동일한 요청 재전송 | `start_task(TaskRequest::new(&thread, key, &user, request_id, text))` | `start_task(thread, key, text, by=user, request_id=request_id)` |
+| 대화 상속과 결과 공개를 선택해 시작 | `start_task(TaskRequest::new(&thread, key, &user, request_id, text).options(options))` | `start_task(thread, key, text, by=user, request_id=request_id, inherit_context=True, publish_result=True)` |
+| 새 공개 질문과 Task의 원자적 접수 | `start_task(TaskRequest::for_message(&thread, key, &user, message).options(options))` | `start_task(thread, key, message, by=user, inherit_context=True, publish_result=True)` |
 | 완료된 답변 게시 | `task.publish_result(&user)` | `task.publish_result(by=user)` |
 | 여러 작업의 종료 상태 확인 | `wait_tasks(&thread, [&a, &b], &user)` | `wait_tasks(thread, [a, b], by=user)` |
 | 모두 성공한 뒤 다음 질문 접수 | `run(request.wait_for([&a, &b]))` | `run(thread, key, messages=[message], requested_by=user, wait_for=[a, b])` |
@@ -73,7 +95,7 @@
 | [독립 작업 간 의존·중단 판단](task-and-run.md#task-graph) | `TaskGraph::new(nodes)?.plan(states, limit)?` | `TaskGraph(nodes).plan(states, max_active=limit)` |
 | 요청자별 작업 목록 구독 | `watch_tasks(&thread, &user)` | `watch_tasks(thread, by=user)` |
 | [한 작업의 비공개 이벤트 재생](collaboration.md#task-events) | `subscribe_task(&thread, task_id, &user, Subscribe::after(seq))` | `subscribe_task(thread, task_id, by=user, after=seq)` |
-| 작업별 실행 ID와 사용량 조회 | `task_usage(&thread, task_id, &user)` | `task_usage(thread, task_id, by=user)` |
+| 작업별 실행 ID와 사용량 조회 | `task.usage(&user)` | `task.usage(by=user)` |
 
 독립 Task에서 질문이 열리면 상태가 `waiting_input`이 된다. `task.wait()`는 종료를 기다린다. 승인 화면을 띄우려면 `wait_for_questions`나 `questions_for`를 사용한다. `TaskOptions::new().refuse_questions(true)`로 질문을 막을 수 있다. `.reuse_thread_grants(true)`로 원래 대화의 허용을 재사용할 수 있다. Python은 두 시작 API의 같은 이름의 키워드 인자를 받는다. 두 옵션의 기본값은 `false`다. [위임 승인](delegated-approvals.md)
 
@@ -162,27 +184,33 @@ Rust의 `runtime.shutdown().await`와 Python의 `await runtime.shutdown()`이 �
 
 ### 설정과 기본값
 
+일반적인 메모리 실행 예제는 저장소, 모델 제공자와 Agent만 지정한다. 운영 코드에서는 필요한 값만 두 그룹으로 전달한다. Rust는 `.worker(WorkerSettings { .. })`와 `.limits(ExecutionLimits { .. })`, Python은 `worker=WorkerSettings(...)`와 `limits=ExecutionLimits(...)`를 사용한다. Rust에서 같은 그룹을 다시 지정하면 전체 그룹이 교체된다. 대화 문맥은 기존 `ContextPolicy`에 둔다. 승인 위임과 질문 열람·답변 권한은 각각 명시적으로 설정한다.
+
+`worker.store_retry_for`를 생략하면 기본 간격으로 세 번 재시도한다. 선택적인 작업 한도를 생략하면 그 한도는 적용하지 않는다. 시간과 횟수를 0으로 지정하면 잘못된 필드 경로를 포함한 오류가 발생한다. Rust `build_validator()`는 모델·도구 등록과 실행 제한을 검사하고 워커 설정은 사용하지 않는다.
+
 | 설정 | 기본값 | 조정하는 동작 |
 | --- | --- | --- |
-| `lease_duration` | 15초 | 워커의 담당 기한. `flush_interval`의 세 배 이상이어야 한다. |
-| `flush_interval` | 100ms | 이벤트를 모아 저장하고 다른 워커의 기록을 확인하는 주기 |
-| `max_concurrent_runs` | 64 | 한 워커가 동시에 담당하는 run 수 |
-| `max_attempts` | 5 | 워커 실패 허용 한도. 정상 종료로 인계한 경우는 실패 횟수에서 제외한다. |
-| `shutdown_timeout` | 20초 | 종료 시 실행 중인 작업이 저장 지점에 도달하기를 기다리는 시간 |
-| `client_tool_timeout` | 60초 | 브라우저 도구의 결과를 기다리는 시간 |
-| `question_timeout` | 일반 질문은 기본 만료 없음 | 질문에 기간을 설정하지 않았을 때 적용한다. [위임 질문의 기한](delegated-approvals.md#clock)은 별도 상한이 있다. |
+| `worker.name` | 자동 생성 | 워커 식별자. 직접 정하면 공백 없는 인쇄 가능한 ASCII 1~128자를 사용한다. |
+| `worker.lease_duration` | 15초 | 워커의 담당 기한. `worker.flush_interval`의 세 배 이상이어야 한다. |
+| `worker.flush_interval` | 100ms | 이벤트를 모아 저장하고 다른 워커의 기록을 확인하는 주기 |
+| `worker.max_concurrent_runs` | 64 | 한 워커가 동시에 담당하는 run 수 |
+| `worker.max_attempts` | 5 | 워커 실패 허용 한도. 정상 종료로 인계한 경우는 실패 횟수에서 제외한다. |
+| `worker.shutdown_timeout` | 20초 | 종료 시 실행 중인 작업이 저장 지점에 도달하기를 기다리는 시간 |
+| `worker.observer_retry_for` | 24시간 | 완료 시각을 기준으로 observer 전달을 재시도하는 기간 |
+| `worker.store_write_timeout` | 15초 | 펜스로 보호하는 개별 쓰기, 소유권 변경·갱신, 커밋 확인 및 인계 복구 조회의 마감. 인계 이벤트는 페이지마다 적용한다. 결과를 모르는 쓰기는 같은 내용과 순번으로 재시도한다. |
+| `worker.store_retry_for` | 기본 세 번 재시도 | 일시적인 `STORE_FAILED`를 처음 받은 뒤 펜스 쓰기에 쓸 총 재시도 시간. 양수이며 최대 24시간이다. 설정하면 50ms, 200ms, 이후 800ms 간격으로 남은 시간 안에서 재시도한다. |
+| `limits.subagent_timeout` | 30분 | 개별 위임 기한을 생략한 경우에 적용한다. 1초부터 24시간까지 허용한다. |
+| `limits.max_subagents_per_step` | 8 | 한 단계에서 대기할 위임 수. 1~64개까지 허용한다. |
+| `limits.client_tool_timeout` | 60초 | 브라우저 도구의 결과를 기다리는 시간 |
+| `limits.question_timeout` | 일반 질문은 기본 만료 없음 | 질문에 기간을 설정하지 않았을 때 적용한다. [위임 질문의 기한](delegated-approvals.md#clock)은 별도 상한이 있다. |
+| `limits.hook_timeout` | 제한 없음 | Resolver, context source, gate 등 앱 콜백을 기다리는 시간. 이미 시작된 동기 콜백의 부수효과는 반환 이후에도 남을 수 있다. |
+| `limits.tool_timeout` | 제한 없음 | 디스패치한 도구의 실행을 기다리는 시간. 보낸 요청의 결과를 알 수 없는 경우에는 결과 불명으로 처리한다. |
+| `limits.max_parallel_tools` | 제한 없음 | 한 단계에서 동시에 디스패치하는 도구 수 |
+| `limits.operation_max_model_calls` | 제한 없음 | 최초 run과 이어지는 run에서 함께 쓰는 모델 호출 수. 압축과 이전 시도에서 예약한 호출을 포함한다. |
+| `limits.operation_max_tokens` | 제한 없음 | 제공자가 보고하거나 엔진이 추정한 입력·출력 토큰 합계. 한도에 도달하면 다음 모델 요청을 막는다. 이미 보낸 요청의 사용량으로 한도를 넘을 수 있다. |
+| `limits.operation_timeout` | 제한 없음 | 같은 작업의 run들이 실행 중이었던 시간의 합. 대기열과 run 사이의 승인·클라이언트 대기는 제외하며, 실행 중의 워커 복구 시간은 포함한다. |
 | `delegated_approvals` | 꺼짐 | 독립 Task와 하위 Agent가 도구 승인, 정책 입력, 재실행 여부를 물을 수 있게 한다. |
-| `observer_retry_for` | 24시간 | 완료 시각을 기준으로 observer 전달을 재시도하는 기간 |
-| `store_write_timeout` | 15초 | 펜스로 보호하는 개별 쓰기, 소유권 변경·갱신, 커밋 확인 및 인계 복구 조회의 마감. 인계 이벤트는 페이지마다 적용한다. 결과를 모르는 쓰기는 같은 내용과 순번으로 재시도한다. |
-| `store_retry_for` | 기본 세 번 재시도 | 일시적인 `STORE_FAILED`를 처음 받은 뒤 펜스 쓰기에 쓸 총 재시도 시간. 양수이며 최대 24시간이다. 설정하면 50ms, 200ms, 이후 800ms 간격으로 남은 시간 안에서 재시도한다. |
-| `hook_timeout` | 제한 없음 | Resolver, context source, gate 등 앱 콜백을 기다리는 시간. 이미 시작된 동기 콜백의 부수효과는 반환 이후에도 남을 수 있다. |
-| `tool_timeout` | 제한 없음 | 디스패치한 도구의 실행을 기다리는 시간. 보낸 요청의 결과를 알 수 없는 경우에는 결과 불명으로 처리한다. |
-| `max_parallel_tools` | 제한 없음 | 한 단계에서 동시에 디스패치하는 도구 수 |
-| `operation_max_model_calls` | 제한 없음 | 최초 run과 이어지는 run에서 함께 쓰는 모델 호출 수. 압축과 이전 시도에서 예약한 호출을 포함한다. |
-| `operation_max_tokens` | 제한 없음 | 제공자가 보고하거나 엔진이 추정한 입력·출력 토큰 합계. 한도에 도달하면 다음 모델 요청을 막는다. 이미 보낸 요청의 사용량으로 한도를 넘을 수 있다. |
-| `operation_timeout` | 제한 없음 | 같은 작업의 run들이 실행 중이었던 시간의 합. 대기열과 run 사이의 승인·클라이언트 대기는 제외하며, 실행 중의 워커 복구 시간은 포함한다. |
 | Rust `retire_observer(name)`, Python `retired_observers` | 빈 목록 | 지정한 이름의 처리 기한이 지난 미전달 행을 포기한다. 해당 observer를 전달할 구버전 워커가 배출된 뒤에 설정한다. |
-| `worker_name` | 자동 생성 | 워커 식별자. 직접 정하면 공백 없는 인쇄 가능한 ASCII 1~128자를 사용한다. |
 
 Rust는 `Duration`, Python은 초 또는 `datetime.timedelta`로 기간을 전달한다. `context_policy`와 `output_speed`는 Runtime의 기본 정책이며 agent별로 재정의할 수 있다. [EngineSettings](../../crates/stonetread-engine/src/settings.rs) · [운영 예제](../examples/operations.md)
 
@@ -198,7 +226,7 @@ v0.1.0 이후 추가된 [도구 호출 한도](../components/agents.mdx#tool-cal
 
 ## 런타임 Agent 정의
 
-`RuntimeBuilder::catalog`로 구현 목록을 등록하고 `agent_source`로 정의를 불러온다. `agent_resolver`와 함께 등록할 수 없다. 앱이 조회를 허용한 뒤 `Runtime::lookup_agent`로 저장된 정의와 버전을 읽는다. `Runtime::check_agent`로 정적 구성을 확인하고 `CheckedAgent::uses`로 실제 대상을 검사한다. `agent_policy`로 실행 권한을 확인하고 `agent_layer`로 앱 설정을 더한다. [파일과 DB 정의](agent-definitions.md)
+`RuntimeBuilder::catalog`로 구현 목록을 등록하고 `agent_source`로 정의를 불러온다. `agent_resolver`와 함께 등록할 수 없다. 앱이 조회를 허용한 뒤 `Runtime::lookup_agent`로 저장된 정의와 버전을 읽는다. `Runtime::check_agent`로 정적 구성을 확인하고 `CheckedAgent::resources`로 실제 대상을 검사한다. [`agent_policy`](agent-definitions.md#execution-policy)는 고정·소스·사용자 지정 Agent의 실행 권한을 확인한다. `source_layer`는 소스의 정의에만 앱 설정을 더한다. [파일과 DB 정의](agent-definitions.md)
 
 ## ModelProvider {#model-provider}
 
@@ -272,10 +300,10 @@ Rust `Skill::from_dir(path)?.approval(Approval::new().remember_by_name()).pin_co
 | 부모 대화 사본 전달 | `.context(SubagentContext::Conversation)` | `context="conversation"` |
 | 해당 자식의 질문 금지 | `.refuse_questions(true)` | `Subagent("researcher", "자료 조사", refuse_questions=True)` |
 | 위임 내역 조회 | `runtime.subagent_runs(&thread).await?` | `await runtime.subagent_runs(thread)` |
-| 자식의 메시지 조회 | `runtime.run_messages(&run_ref).await?` | `await runtime.run_messages(run_ref)` |
+| 자식의 메시지 조회 | `runtime.run_handle(&run_ref).await?.messages().await?` | `await (await runtime.run_handle(run_ref)).messages()` |
 | 대화 상태 확인 | `runtime.thread_activity(&thread).await?` | `await runtime.thread_activity(thread)` |
 
-자식만 기다릴 때 `wait()`는 결과를 읽는 후속 run까지 따라간다. 자식이 승인을 요청하면 `Interrupted`로 돌아와 앱이 답할 수 있다. 승인이나 Client Tool 결과도 필요하면 현재 run의 결과를 반환한다. 자식이 작업 중이면 `subagents_pending`이 참이고 `is_idle()`은 거짓이다. 기본 제한은 자식당 30분(`subagent_timeout`), 단계당 8건(`max_subagents_per_step`)이다. [부모 추적과 복구](subagents.md)
+자식만 기다릴 때 `wait()`는 결과를 읽는 후속 run까지 따라간다. 자식이 승인을 요청하면 `Interrupted`로 돌아와 앱이 답할 수 있다. 승인이나 Client Tool 결과도 필요하면 현재 run의 결과를 반환한다. 자식이 작업 중이면 `subagents_pending`이 참이고 `is_idle()`은 거짓이다. 기본 제한은 자식당 30분(`limits.subagent_timeout`), 단계당 8건(`limits.max_subagents_per_step`)이다. [부모 추적과 복구](subagents.md)
 
 ## Message, RunHandle, Frame
 

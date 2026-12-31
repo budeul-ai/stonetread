@@ -1,13 +1,7 @@
 import asyncio
 
-from stonetread import (
-    Agent,
-    AgentNotFoundError,
-    MemoryStore,
-    Message,
-    RunStart,
-    Runtime,
-)
+from stonetread import Agent, MemoryStore, Message, RunStart, Runtime
+from stonetread.errors import AgentNotFoundError
 from stonetread.testing import ScriptedProvider, Text
 
 

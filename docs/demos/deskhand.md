@@ -260,7 +260,7 @@ S1, S11, S16의 e는 실제 모델을 쓰고 나머지는 `--scripted`다.
 | S4 `s04-two-agents-setup-fails` | 한 메시지가 agent 둘을 부른다. 답을 읽지 않은 agent의 조립이 실패한다 |
 | S5 `s05-kill-mid-tool` | 도구 도중의 `kill -9`. idempotent가 아닌 도구와 idempotent인 도구. 인계 시간, 모델이 받는 글, 화면 |
 | S6 `s06-stop-on-last-words` | 승인으로 끝나는 답의 마지막 글자가 나가는 중에 중지 |
-| S7 `s07-sigterm-handover` | 한 run 안에서 SIGTERM 세 번. 넘겨주기, 실패로 세는지, `shutdown_timeout`보다 긴 단계 |
+| S7 `s07-sigterm-handover` | 한 run 안에서 SIGTERM 세 번. 넘겨주기, 실패로 세는지, `worker.shutdown_timeout`보다 긴 단계 |
 | S8 `s08-slow-db` | 프록시로 DB를 5초, 30초 멈춘다 |
 | S9 `s09-mcp-kill-account` | MCP 호출 도중 `kill -9`, 그 사이에 toolset의 계정을 바꾼다 |
 | S10 `s10-stop-slow-tool` | 느린 도구 도중 중지, 그다음 새 메시지 |
@@ -269,10 +269,10 @@ S1, S11, S16의 e는 실제 모델을 쓰고 나머지는 `--scripted`다.
 | S13 `s13-sse` | `Last-Event-ID`로 답 도중에 다시 붙기, 열린 승인이 있을 때 붙기, 두 번째 화면 |
 | S14 `s14-archive-delete` | run이 도는 thread를 보관하고 지운다 |
 | S15 `s15-failures` | 늘 실패하는 observer, panic하는 도구, 돌아오지 않는 gate와 중지 |
-| S16 `s16-own` | SIGTERM 여섯 번과 `max_attempts`, 모델 실패, 답과 새 메시지를 한 요청에, 일하는 중의 합치기, thread를 건너는 run 요약(실제 모델) |
+| S16 `s16-own` | SIGTERM 여섯 번과 `worker.max_attempts`, 모델 실패, 답과 새 메시지를 한 요청에, 일하는 중의 합치기, thread를 건너는 run 요약(실제 모델) |
 | S17 `s17-approval-carriers-fail` | 승인한 호출을 이어 갈 run이 모두 시작 전에 실패한다. 호출은 `failed`, 모델과 화면이 까닭을 받는다 |
 | S18 `s18-handover-young-old` | SIGTERM으로 넘긴 run을 막 뜬 프로세스와 오래 뜬 프로세스가 각각 얼마 만에 가져가는가 |
-| S19 `s19-observer-gives-up` | 늘 실패하는 observer를 `observer_retry_for`(20초) 뒤에 그만두고 ERROR 한 줄을 남긴다 |
+| S19 `s19-observer-gives-up` | 늘 실패하는 observer를 `worker.observer_retry_for`(20초) 뒤에 그만두고 ERROR 한 줄을 남긴다 |
 | S20 `s20-sigterm-many` | 한 run 안에서 SIGTERM으로 열 번 넘기고, 넘길 때마다 다른 프로세스가 가져가는 시간을 잰다 |
 | S21 `s21-long-thread` | 끝난 run이 100개인 긴 thread: 메시지 목록 전체를 실은 요청, 그 thread의 중지, thread 30개를 한꺼번에. 시간을 잰다(`perf_long_thread.py`). `PERF_BIN`, `PERF_DB`로 다른 빌드를 다른 데이터베이스에서 돌려 견준다 |
 | S22 `s22-answer-then-die` | 답을 받은 프로세스를 답한 직후에 `kill -9`해도 다른 프로세스가 호출을 한 번 실행한다. 답 도중에 끊긴 화면이 다른 프로세스에 `Last-Event-ID`로 다시 붙는다 |

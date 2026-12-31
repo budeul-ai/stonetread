@@ -36,6 +36,10 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use stonetread::agui::{self, RunAgentInput};
 use stonetread::prelude::*;
+use stonetread::{
+    ErrorCode, Outcome, PendingQuestion, Received, Remember, RunStatus, Subscribe, ToolCall,
+    shutdown_signal, store::MysqlStore,
+};
 
 #[rustfmt::skip] // added: the page's lines stay as written
 #[derive(Clone)]
@@ -239,6 +243,7 @@ mod one_agent {
     use axum::Router;
     use stonetread::agui;
     use stonetread::prelude::*;
+    use stonetread::{shutdown_signal, store::MysqlStore};
 
     #[derive(Clone)]
     struct App {
@@ -566,8 +571,11 @@ async fn the_runtime(
                 }
             }
         })
-        .flush_interval(Duration::from_millis(2))
-        .shutdown_timeout(shutdown_timeout)
+        .worker(stonetread::WorkerSettings {
+            flush_interval: Duration::from_millis(2),
+            shutdown_timeout,
+            ..stonetread::WorkerSettings::default()
+        })
         .build()
         .await
         .unwrap()

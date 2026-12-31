@@ -2,6 +2,7 @@
 use serde_json::json;
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
+use stonetread::ToolEffect;
 use stonetread::prelude::*;
 use stonetread::testing::{Reply, ScriptedProvider};
 
@@ -113,21 +114,20 @@ async fn main() -> stonetread::Result<()> {
         .expect("new restriction")
         .held
         .insert("A".into());
-    assert!(first.withdraw_approval(&batch.run_ref(), held).await?);
+    assert!(batch.withdraw_approval(held).await?);
+    let original = batch.run_ref();
+    drop(batch);
     first.shutdown().await;
 
     // Replaying the same policy update after a restart is harmless.
     let next = open(store, &library, &model).await?;
-    assert!(next.withdraw_approval(&batch.run_ref(), held).await?);
+    let batch = next.run_handle(&original).await?;
+    assert!(batch.withdraw_approval(held).await?);
     let remaining = next.questions_for(&thread, &librarian).await?;
     assert_eq!(remaining.len(), 1);
     assert_ne!(remaining[0].id, held.id);
-    let done = next
-        .answer_run(
-            &batch.run_ref(),
-            [Answer::approve(&remaining[0].id)],
-            &librarian,
-        )
+    let done = batch
+        .answer([Answer::approve(&remaining[0].id)], &librarian)
         .await?
         .wait()
         .await?;

@@ -6,6 +6,7 @@ use serde::Deserialize;
 use stonetread::agui;
 use stonetread::prelude::*;
 use stonetread::testing::ScriptedProvider;
+use stonetread::{ErrorCode, Subscribe, shutdown_signal};
 
 #[derive(Deserialize)]
 struct Cursor {

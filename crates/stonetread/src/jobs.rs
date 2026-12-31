@@ -2,16 +2,17 @@
 //!
 //! ```
 //! use stonetread::prelude::*;
+//! use stonetread::jobs::{JobResult, Jobs, MemoryJobs, job};
 //! # async fn demo() -> stonetread::Result<()> {
 //! #[derive(serde::Serialize, serde::Deserialize)]
 //! struct Changed { revision: u64 }
-//!
+//! //!
 //! #[job]
 //! async fn index(event: Changed) -> JobResult {
 //!     println!("Index revision {}", event.revision);
 //!     Ok(())
 //! }
-//!
+//! //!
 //! let queue = Jobs::new().on(index).start(MemoryJobs::new()).await?;
 //! let ids = queue.emit("revision-3", Changed { revision: 3 }).await?;
 //! assert_eq!(ids[0].name(), "index");
@@ -33,8 +34,8 @@ use sha2::{Digest, Sha256};
 use std::{any::TypeId, collections::BTreeMap, sync::Arc, time::Duration};
 use stonetread_core::{DataMap, Error, Result};
 
-pub use crate::job;
 pub use attempt::JobContext;
+pub use stonetread_macros::job;
 #[cfg(feature = "mysql")]
 pub use stonetread_store::MysqlJobs;
 pub use stonetread_store::jobs::{

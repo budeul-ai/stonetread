@@ -43,13 +43,14 @@ async fn main() -> anyhow::Result<()> {
         .pending_questions
         .pop()
         .context("approval")?;
-    rt.answer_run(&original, [Answer::approve(&approval.id)], &member)
+    run.answer([Answer::approve(&approval.id)], &member)
         .await?
         .wait()
         .await?;
 
-    // The client still holds only the original run ID.
-    let progress = rt.run_progress(&original, &member).await?;
+    // A reconnecting client has the original identity, not the continuation ID.
+    drop(run);
+    let progress = rt.run_handle(&original).await?.progress(&member).await?;
     ensure!(progress.origin == original);
     ensure!(progress.current.run_id != original.run_id);
     ensure!(progress.usage == Usage::new(55, 15));

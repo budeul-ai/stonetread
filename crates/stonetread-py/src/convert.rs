@@ -935,7 +935,7 @@ pub(crate) fn finished_run_to_py<'py>(
 
 pub(crate) fn team_to_py<'py>(
     py: Python<'py>,
-    link: Option<&stonetread::TeamLink>,
+    link: Option<&stonetread::task::TeamLink>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let Some(team) = link else {
         return Ok(py.None().into_bound(py));

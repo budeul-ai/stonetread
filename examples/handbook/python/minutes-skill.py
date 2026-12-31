@@ -14,7 +14,7 @@ async def main() -> None:
     skill = Skill("meeting-notes", "회의 결과를 회의록으로 정리할 때 사용한다.",
                   "결정 사항은 format_decision으로 정리한다. 담당자와 기한도 적는다.")
     minutes = SkillToolset(skill, tools=[format_decision])
-    agent = Agent("office", model="scripted", toolsets=[minutes])
+    agent = Agent("office", model="scripted", skills=[minutes])
     model = ScriptedProvider([
         Call("format_decision", {"decision": "금요일 배포"}), Text("- 결정: 금요일 배포"),
     ])

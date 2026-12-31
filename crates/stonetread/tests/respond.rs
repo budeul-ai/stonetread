@@ -8,7 +8,11 @@ use serde_json::{Value, json};
 use stonetread::agui::{Event, StreamCheck};
 use stonetread::store::RunRecord;
 use stonetread::testing::{Pause, Reply, ScriptedProvider};
-use stonetread::{Frame, ToolCallStatus, prelude::*};
+use stonetread::{
+    ErrorCode, ExecutionScope, OutputSpeed, RunStatus, Subscribe, Subscription,
+    agui::AguiRunOptions,
+};
+use stonetread::{ToolCallStatus, agui::Frame, prelude::*};
 use support::sse::{shown_text, type_of};
 use support::{approval_tool, builder, request, runs, scripted_agent, wait_until, within};
 

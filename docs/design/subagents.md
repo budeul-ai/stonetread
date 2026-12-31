@@ -37,7 +37,7 @@ let lead = Agent::builder("lead")
 
 - `Subagent::new(key)`의 키는 Agent 키의 규칙을 따른다. `description`은 필수이고 최대 1,024자다. 설명이 없거나 같은 키를 두 번 등록하면 `Agent::build()`가 `INVALID_ARGUMENT`로 거절한다.
 - `Subagent::refuse_questions(true)` 또는 Python `Subagent(..., refuse_questions=True)`로 이 자식의 질문만 차단할 수 있다. 유효한 기존 허용은 적용한다.
-- `timeout`을 생략하면 `EngineSettings::subagent_timeout`(기본 30분)을 쓴다.
+- `timeout`을 생략하면 `limits.subagent_timeout`(기본 30분)을 쓴다.
 - `context`는 자식이 무엇에서 시작하는지 정한다(아래 "자식의 문맥"). 생략하면 `SubagentContext::Task`다. 모델은 이것을 바꿀 수 없다.
 - Subagent가 하나라도 있으면 프레임워크가 `delegate_task` 도구를 그 Agent의 도구 목록에 더한다. 그 Agent 자신의 도구가 `delegate_task`라는 이름이면 `Agent::build()`가 `INVALID_ARGUMENT`로 거절한다(Subagent가 없는 Agent는 그 이름을 쓸 수 있다). Client Tool과 Toolset 도구는 run을 조립할 때에야 알 수 있으므로, 그 이름이면 그 run이 `TOOL_NAME_CONFLICT`로 실패한다.
 - 등록한 Subagent의 키와 설명, 기한, 문맥, 질문 제한을 `AgentSnapshot`에 저장한다(`SubagentSnapshot`). 기한은 run이 시작할 때의 값으로 채워 둔다(`timeout_ms`). 인계받은 워커와 이어 가는 run은 스냅숏의 목록을 쓰므로, 그 사이에 Agent 정의가 바뀌어도 세워 둔 호출에는 영향이 없다.
@@ -92,9 +92,9 @@ let lead = Agent::builder("lead")
 
 - 결과를 넣는 것은 엔진뿐이다. `submit_tool_results`와 AG-UI 요청의 tool 메시지로 온 결과는 `awaiting_subagent` 호출에 닿지 못하고 `TOOL_CALL_NOT_FOUND`로 거절한다. `answer`도 `kind = subagent` 질문을 받지 않는다(`INVALID_ARGUMENT`).
 - 화면에 답을 요구하지 않는다. `RUN_FINISHED`의 interrupt 목록, `RunResult`의 기다리는 질문과 Client Tool 호출, `snapshot()`의 `pending_questions`에 들지 않는다.
-- 기한은 `client_tool_timeout`이 아니라 그 Subagent의 `timeout`이다.
+- 기한은 `limits.client_tool_timeout`이 아니라 그 Subagent의 `timeout`이다.
 
-같은 단계에 서버 도구와 `delegate_task`가 섞여 있으면 서버 도구는 그 단계에서 실행하고, `delegate_task`만 세워 둔다. 한 단계의 `delegate_task`가 `max_subagents_per_step`(기본 8)을 넘으면 넘는 호출은 실행하지 않고 "Not run: at most {n} sub-agents can be started in one step."으로 실패한다.
+같은 단계에 서버 도구와 `delegate_task`가 섞여 있으면 서버 도구는 그 단계에서 실행하고, `delegate_task`만 세워 둔다. 한 단계의 `delegate_task`가 `limits.max_subagents_per_step`(기본 8)을 넘으면 넘는 호출은 실행하지 않고 "Not run: at most {n} sub-agents can be started in one step."으로 실패한다.
 
 부모 run은 `succeeded`로 끝나고 자식의 결과를 기다리는 질문이 열린다. 이 대화에서 같은 Agent의 새 run은 대기한다(O3). 같은 요청자가 보낸 새 메시지는 대기 중인 run에 합쳐지고(R3), 마지막 자식의 결과나 만료가 그 run을 깨운다(C1). 다른 Agent는 계속 실행할 수 있다.
 
@@ -124,7 +124,7 @@ let lead = Agent::builder("lead")
   - 부모 대화에서 자식 Agent의 허용을 찾는다. 적합한 허용이 없으면 기본적으로 거절하고 그 사실을 자식 모델에 전달한다. 위임 승인을 켜면 승인, 정책 입력 또는 재실행 질문을 남길 수 있다.
   - 질문 기한은 부모가 기다릴 남은 시간의 절반을 넘지 않는다. 남은 시간의 절반이 60초 미만이면 질문하지 않는다. 결과를 모르는 호출은 [재실행 규칙](permissions.md)에 따르며, 승인 재전송은 재실행 동의로 사용하지 않는다.
   - `post_question`은 위임 승인을 켜도 사용할 수 없다. 모델이 사용자에게 직접 묻는 일반 질문과 도구 실행을 위한 승인은 따로 다룬다.
-- **그 밖에는 여느 run이다.** `max_steps`, 작업 예산(`operation_*`), 압축, lease와 인계, `max_concurrent_runs`가 그대로 적용된다. 자식의 사용량은 자식의 `FinishedRun`에 있고 부모의 합계에는 넣지 않는다.
+- **그 밖에는 여느 run이다.** `max_steps`, 작업 예산(`operation_*`), 압축, lease와 인계, `worker.max_concurrent_runs`가 그대로 적용된다. 자식의 사용량은 자식의 `FinishedRun`에 있고 부모의 합계에는 넣지 않는다.
 
 #### 단계 한도
 
@@ -259,7 +259,7 @@ let lead = Agent::builder("lead")
 | 호출 | 돌려주는 것 |
 | --- | --- |
 | `Runtime::subagent_runs(&thread)` | 대화에서 맡긴 일의 목록(`SubagentRun`): tool call, Agent 키, 맡긴 부모 run, 자식의 `RunRef`, 자식 run의 지금 상태(접수 전이면 `None`) |
-| `Runtime::run_messages(&run_ref)` | 독립 실행 범위에 저장된 메시지. 자식의 진행을 화면에 보일 때 쓴다. 대화의 run이면 `INVALID_ARGUMENT`, 없는 run이면 `RUN_NOT_FOUND` |
+| `run.messages()` | 독립 실행 범위에 저장된 메시지. 자식의 진행을 화면에 보일 때 쓴다. 대화의 run이면 `INVALID_ARGUMENT`, 없는 run이면 `RUN_NOT_FOUND` |
 | `Runtime::run_handle(&run_ref)` | 자식 run의 handle |
 | `Runtime::thread_activity(&thread)` | 대화가 아직 일하는지(`ThreadActivity`): 도는 run, 지금 시작할 수 있는 줄 선 run, 아직 시도하지 않은 observer, 자식을 기다리는 `delegate_task` 호출(`subagents_pending`). `is_idle()`은 넷 다 아닐 때 참이고, `until_idle`이 스트림을 닫는 기준과 같다 |
 
@@ -270,8 +270,8 @@ let lead = Agent::builder("lead")
 | 설정 | 기본값 | 뜻 |
 | --- | --- | --- |
 | `delegated_approvals` | 꺼짐 | 자식이 도구 실행을 위해 사람의 답을 기다릴 수 있다. |
-| `subagent_timeout` | 30분 | Subagent에 `timeout`이 없을 때의 기한. 1초에서 24시간 |
-| `max_subagents_per_step` | 8 | 한 단계에서 세워 둘 수 있는 `delegate_task` 호출의 수. 1에서 64 |
+| `limits.subagent_timeout` | 30분 | Subagent에 `timeout`이 없을 때의 기한. 1초에서 24시간 |
+| `limits.max_subagents_per_step` | 8 | 한 단계에서 세워 둘 수 있는 `delegate_task` 호출의 수. 1에서 64 |
 
 `RuntimeBuilder`에도 같은 이름의 메서드가 있고, 범위를 벗어나면 `build()`가 `INVALID_ARGUMENT`로 거절한다.
 

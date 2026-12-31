@@ -20,11 +20,16 @@ use crate::message::Message;
 use crate::model::{ModelParams, ToolSpec};
 use crate::policy::{ContextPolicy, OutputSpeed};
 use crate::run::{FinishedRun, SubagentParent};
-use crate::skill::{Skill, SkillSnapshot};
-use crate::tool::{DELEGATE_TOOL_NAME, IntoTool, RESERVED_TOOL_NAMES, Tool, ToolGroup, ToolMember};
+use crate::skill::Skill;
+use crate::tool::{DELEGATE_TOOL_NAME, IntoTool, RESERVED_TOOL_NAMES, Tool, ToolGroup};
 use crate::toolset::{Toolset, ToolsetTool, check_toolset_name, split_toolset_tool};
 
+mod authorization;
+#[doc(hidden)]
+pub use authorization::AgentPolicyFn;
 mod effects;
+mod snapshot;
+pub use snapshot::{AgentSnapshot, SubagentSnapshot, ToolBudgetSnapshot, ToolsetSnapshot};
 
 /// How many steps a run may take unless the agent says otherwise (api.md's example).
 const DEFAULT_MAX_STEPS: u32 = 20;
@@ -99,6 +104,7 @@ impl Agent {
     /// Starts an agent with the key the application gives it.
     pub fn builder(key: impl Into<AgentKey>) -> AgentBuilder {
         AgentBuilder {
+            skill_only: BTreeSet::new(),
             agent: Self {
                 tool_only: false,
                 definition_revision: None,
@@ -194,11 +200,84 @@ impl Agent {
         &self.toolsets
     }
 
+    // Resolve exact local names before inspecting the remote namespace. This is
+    // also the final check for declarative agents, including host-added layers.
+    fn bind_skill_refs(&mut self, restricted: &BTreeSet<String>) -> Result<()> {
+        for name in restricted {
+            let mut local = false;
+            for tool in &self.tools {
+                if tool.name() == name || tool.member().is_some_and(|m| &m.namespace == name) {
+                    self.skill_tool_names.insert(tool.name().to_owned());
+                    local = true;
+                }
+            }
+            let remote = self.toolsets.iter().any(|set| set.name() == name);
+            if local == remote {
+                return Err(Error::invalid_argument(format!(
+                    "unknown or ambiguous skill-only registration `{name}`"
+                )));
+            }
+            if remote {
+                self.skill_toolset_sources.entry(name.clone()).or_default();
+            }
+        }
+        for skill in &self.skills {
+            for name in skill.tool_refs() {
+                if self.tools.iter().any(|tool| tool.name() == name) {
+                    if let Some((prefix, member)) = split_toolset_tool(name)
+                        && self
+                            .skill_toolset_sources
+                            .get(prefix)
+                            .is_some_and(|members| members.contains(member))
+                    {
+                        return Err(Error::invalid_argument(format!(
+                            "tool `{name}` shadows a selected toolset member"
+                        )));
+                    }
+                    if self
+                        .skill_toolsets
+                        .iter()
+                        .any(|s| s.tools.iter().any(|t| t.name() == name))
+                    {
+                        return Err(Error::invalid_argument(format!(
+                            "inline tool `{name}` cannot be referenced separately"
+                        )));
+                    }
+                    if !self.skill_tool_names.contains(name) {
+                        self.default_members.insert(name.clone());
+                    }
+                } else if let Some((prefix, member)) = split_toolset_tool(name)
+                    && let Some(members) = self.skill_toolset_sources.get_mut(prefix)
+                {
+                    members.insert(member.to_owned());
+                } else {
+                    return Err(Error::invalid_argument(format!(
+                        "skill `{}` references unavailable tool `{name}`; mixed toolsets require explicit defaults",
+                        skill.name(),
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Whether an ordinary member also comes from a source used by skills.
     #[doc(hidden)]
     #[must_use]
     pub fn is_default_member(&self, name: &str) -> bool {
         self.default_members.contains(name)
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn skill_members(&self, set: &str) -> Option<&BTreeSet<String>> {
+        self.skill_toolset_sources.get(set)
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn default_members(&self) -> &HashSet<String> {
+        &self.default_members
     }
 
     /// Whether this implementation was registered solely as a candidate for named skill refs.
@@ -336,6 +415,12 @@ pub struct SkillToolset {
     toolsets: Vec<Arc<dyn Toolset>>,
 }
 
+impl From<Skill> for SkillToolset {
+    fn from(skill: Skill) -> Self {
+        Self::new(skill)
+    }
+}
+
 impl SkillToolset {
     /// Binds tools to this skill. Picking, preloading or successfully reading it activates them.
     #[must_use]
@@ -408,6 +493,7 @@ impl fmt::Debug for SkillToolset {
 /// Builds an [`Agent`]; [`build`](Self::build) checks it.
 #[derive(Clone)]
 pub struct AgentBuilder {
+    skill_only: BTreeSet<String>,
     agent: Agent,
 }
 
@@ -500,21 +586,12 @@ impl AgentBuilder {
         self.tools(group.into_tools())
     }
 
-    /// Registers a local tool that skills may select by name using [`crate::SkillBuilder::tool_refs`].
-    /// It is exposed only while at least one skill selecting it is active.
+    /// Restrict a registered tool, group or toolset to named Skill references.
+    /// Ordinary local tools referenced by a Skill remain defaults unless restricted.
     #[must_use]
-    pub fn skill_tool(mut self, tool: impl IntoTool) -> Self {
-        let tool = tool.into_tool();
-        self.agent.skill_tool_names.insert(tool.name().to_owned());
-        self.agent.tools.push(tool);
+    pub fn skill_only(mut self, name: impl Into<String>) -> Self {
+        self.skill_only.insert(name.into());
         self
-    }
-
-    /// Registers a source of skill-only tools. Skills select individual `source__member` names.
-    #[must_use]
-    pub fn skill_toolset_source(mut self, toolset: impl Toolset) -> Self {
-        self.reserve_skill_source(toolset.name());
-        self.toolset(toolset)
     }
 
     // A catalog validates references before it may select an account. Keep
@@ -551,39 +628,28 @@ impl AgentBuilder {
         self
     }
 
-    /// Adds a skill.
+    /// Adds a Skill, optionally with its own inline implementations.
     #[must_use]
-    pub fn skill(mut self, skill: Skill) -> Self {
-        if !skill.tool_refs().is_empty() {
-            return self.skill_toolset(SkillToolset::new(skill));
+    pub fn skill(mut self, skill: impl Into<SkillToolset>) -> Self {
+        let binding = skill.into();
+        if binding.tools.is_empty()
+            && binding.toolsets.is_empty()
+            && binding.skill.tool_refs().is_empty()
+        {
+            self.agent.skills.push(binding.skill);
+        } else {
+            self.agent.skills.push(binding.skill.clone());
+            self.agent.tools.extend(binding.tools.iter().cloned());
+            self.agent.toolsets.extend(binding.toolsets.iter().cloned());
+            self.agent.skill_toolsets.push(binding);
         }
-        self.agent.skills.push(skill);
         self
     }
 
-    /// Adds skills.
+    /// Adds Skills in declaration order.
     #[must_use]
-    pub fn skills<I>(self, skills: I) -> Self
-    where
-        I: IntoIterator<Item = Skill>,
-    {
+    pub fn skills<T: Into<SkillToolset>>(self, skills: impl IntoIterator<Item = T>) -> Self {
         skills.into_iter().fold(self, Self::skill)
-    }
-
-    /// Registers a skill and its scoped server tools and toolsets.
-    #[must_use]
-    pub fn skill_toolset(mut self, binding: SkillToolset) -> Self {
-        self.agent.skills.push(binding.skill.clone());
-        self.agent.tools.extend(binding.tools.iter().cloned());
-        self.agent.toolsets.extend(binding.toolsets.iter().cloned());
-        self.agent.skill_toolsets.push(binding);
-        self
-    }
-
-    /// Registers multiple skill-specific bindings.
-    #[must_use]
-    pub fn skill_toolsets(self, bindings: impl IntoIterator<Item = SkillToolset>) -> Self {
-        bindings.into_iter().fold(self, Self::skill_toolset)
     }
 
     /// Adds a toolset.
@@ -677,7 +743,7 @@ impl AgentBuilder {
     /// policy breaks its rules, or a sub-agent has a bad key, no description, one longer than
     /// 1,024 characters, a timeout outside 1 s to 24 h, or the key of another sub-agent.
     pub fn build(self) -> Result<Agent> {
-        let agent = self.agent;
+        let mut agent = self.agent;
         agent.key.validate()?;
         agent.check_model()?;
         agent.check_limits()?;
@@ -744,24 +810,7 @@ impl AgentBuilder {
                 )));
             }
         }
-        for skill in &agent.skills {
-            for name in skill.tool_refs() {
-                // A registered local name may itself contain "__"; it must still be a candidate.
-                let source = split_toolset_tool(name)
-                    .filter(|_| !tool_names.contains(name.as_str()))
-                    .map(|(source, _)| source);
-                let registered = match source {
-                    Some(set) => agent.skill_toolset_sources.contains_key(set),
-                    None => agent.skill_tool_names.contains(name),
-                };
-                if !registered {
-                    return Err(Error::invalid_argument(format!(
-                        "skill `{}` references `{name}`, which is not registered as a skill tool or skill toolset source",
-                        skill.name(),
-                    )));
-                }
-            }
-        }
+        agent.bind_skill_refs(&self.skill_only)?;
         if let Some(policy) = &agent.policy {
             policy.validate()?;
         }
@@ -927,177 +976,13 @@ impl Subagent {
     }
 }
 
-/// What an agent snapshot keeps of a sub-agent: what the run offers and how it parks a call.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SubagentSnapshot {
-    /// The agent key.
-    pub key: AgentKey,
-    /// The description the model reads.
-    pub description: String,
-    /// The timeout in force, in milliseconds: the sub-agent's or the engine's.
-    pub timeout_ms: u64,
-    /// What the child starts from.
-    #[serde(default)]
-    pub context: SubagentContext,
-    /// Effective refusal at preparation. Work prepared before 0.3 cannot start asking on takeover.
-    #[serde(default = "legacy_refusal")]
-    pub refuse_questions: bool,
-}
-
-fn legacy_refusal() -> bool {
-    true
-}
-
-impl SubagentSnapshot {
-    /// The timeout in force.
-    #[must_use]
-    pub fn timeout(&self) -> Duration {
-        Duration::from_millis(self.timeout_ms)
-    }
-}
-
 impl fmt::Debug for AgentBuilder {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AgentBuilder")
             .field("agent", &self.agent)
+            .field("skill_only", &self.skill_only)
             .finish()
     }
-}
-
-/// Limits at admission. Changes may narrow these limits during recovery.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ToolBudgetSnapshot {
-    pub total: Option<u32>,
-    pub by_name: BTreeMap<String, u32>,
-}
-
-impl From<&Agent> for ToolBudgetSnapshot {
-    fn from(agent: &Agent) -> Self {
-        Self {
-            total: agent.max_tool_calls(),
-            by_name: agent.tool_call_limits().clone(),
-        }
-    }
-}
-
-/// What a run's row keeps of the agent it started with (`st_runs.agent_snapshot`). A process
-/// that takes the run over uses this for everything but the tools' code.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct AgentSnapshot {
-    /// The original definition, even after a worker rebinds code.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub definition_revision: Option<String>,
-    /// Absent on older snapshots. An empty pair means no limits.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tool_budget: Option<Box<ToolBudgetSnapshot>>,
-    /// The key.
-    pub key: AgentKey,
-    /// The display name.
-    pub name: String,
-    /// The model, as the run resolved it.
-    pub model: String,
-    /// The model settings.
-    pub params: ModelParams,
-    /// The agent's layers, then what context sources added.
-    pub instructions: Vec<Instruction>,
-    /// The server tools: name, description, schema.
-    #[serde(with = "effects")]
-    pub tools: Vec<ToolSpec>,
-    /// Public group metadata by registered local tool name. Older runs used flat tools.
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub tool_members: std::collections::BTreeMap<String, ToolMember>,
-    /// Local execution destinations, keyed by registered tool name. Older snapshots
-    /// have no bindings and cannot authorize a newly targeted tool.
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub tool_targets: std::collections::BTreeMap<String, String>,
-    /// Local implementations can use a connection in addition to their destination.
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub tool_connections: std::collections::BTreeMap<String, crate::ToolConnection>,
-    /// The run's client tools as the engine resolved them at the start: the request's when it
-    /// gave some (an empty list: none), else those of the run it continues. A run that
-    /// continues this one and is given none reads them from here.
-    pub client_tools: Vec<ToolSpec>,
-    /// The skills, with their fingerprints.
-    pub skills: Vec<SkillSnapshot>,
-    /// The bodies of preloaded skills; the source is the skill's name.
-    pub preloaded_skill_bodies: Vec<Instruction>,
-    /// The bodies of the skills the person picked for this run.
-    pub picked_skill_bodies: Vec<Instruction>,
-    /// The toolsets, with their tools fixed for the run.
-    pub toolsets: Vec<ToolsetSnapshot>,
-    /// The policy in force: the agent's or the Runtime's.
-    pub context_policy: ContextPolicy,
-    /// The speed in force: the run's, the agent's, the model's or the Runtime's.
-    pub output_speed: OutputSpeed,
-    /// The most steps.
-    pub max_steps: u32,
-    /// Whether the run reads messages that arrive while it works.
-    pub read_messages_while_running: bool,
-    /// The agents it may hand a task to, as the run started with them.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub subagents: Vec<SubagentSnapshot>,
-    /// A foreground task launcher must not be redirected on worker takeover.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub background_agent: Option<AgentKey>,
-}
-
-impl AgentSnapshot {
-    /// Compare all fixed identity dimensions before accepting a stored call
-    /// or replaying its contents. Absence is an exact value, never a wildcard.
-    #[doc(hidden)]
-    #[must_use]
-    pub fn matches_destination(
-        &self,
-        name: &str,
-        runs_on: crate::RunsOn,
-        id: Option<&str>,
-        owner: Option<&crate::Author>,
-        target: Option<&crate::ToolTarget>,
-    ) -> bool {
-        match runs_on {
-            crate::RunsOn::Server => {
-                let connection = self.tool_connections.get(name);
-                self.tool_targets.get(name).map(String::as_str)
-                    == target.map(crate::ToolTarget::as_str)
-                    && connection.map(crate::ToolConnection::id) == id
-                    && connection.and_then(crate::ToolConnection::owner) == owner
-            }
-            crate::RunsOn::Toolset => crate::split_toolset_tool(name).is_some_and(|(set, _)| {
-                self.toolsets.iter().any(|s| {
-                    s.name == set
-                        && s.account.as_deref() == id
-                        && s.owner_id.as_deref() == owner.map(crate::Author::id)
-                        && s.target.as_ref() == target
-                })
-            }),
-            crate::RunsOn::Client => id.is_none() && owner.is_none() && target.is_none(),
-        }
-    }
-}
-
-/// What an agent snapshot keeps of a toolset.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ToolsetSnapshot {
-    /// The toolset's name.
-    pub name: String,
-    /// The label of its account.
-    pub account: Option<String>,
-    /// IDs are stable across display name changes.
-    pub owner_id: Option<String>,
-    /// Host-bound destination, when the server has one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub target: Option<crate::ToolTarget>,
-    /// Validated declaration, selection and retry rules, independent of list order.
-    pub policy_fingerprint: String,
-    /// A listing recovered from the last usable cache after server failure.
-    pub stale: bool,
-    /// The MCP revision agreed with the server.
-    pub revision: Option<String>,
-    /// The tools, with their names and schemas fixed for the run.
-    #[serde(with = "effects")]
-    pub tools: Vec<ToolsetTool>,
-    /// The list could not be read; the run started without the toolset.
-    pub unavailable: bool,
 }
 
 // A provider can retain a RunStart to recheck access on a later tool call.
@@ -1108,18 +993,12 @@ type AssemblyValue = Arc<dyn std::any::Any + Send + Sync>;
 struct AssemblySlot {
     frozen: bool,
     value: Option<AssemblyValue>,
+    policy: Option<Arc<AgentPolicyFn>>,
+    approved: Vec<crate::definition::AgentResources>,
 }
 
 #[doc(hidden)]
 pub struct AssemblyScope(Arc<Mutex<AssemblySlot>>);
-
-impl AssemblyScope {
-    pub fn freeze(&self) {
-        if let Ok(mut slot) = self.0.lock() {
-            slot.frozen = true;
-        }
-    }
-}
 
 impl Drop for AssemblyScope {
     fn drop(&mut self) {
@@ -1155,8 +1034,11 @@ pub struct RunStart {
 impl RunStart {
     #[doc(hidden)]
     #[must_use]
-    pub fn begin_assembly(&self) -> (Self, AssemblyScope) {
-        let scope = AssemblyScope(Arc::default());
+    pub fn begin_assembly(&self, policy: Option<Arc<AgentPolicyFn>>) -> (Self, AssemblyScope) {
+        let scope = AssemblyScope(Arc::new(Mutex::new(AssemblySlot {
+            policy,
+            ..AssemblySlot::default()
+        })));
         let mut start = self.clone();
         start.assembly = Arc::downgrade(&scope.0);
         (start, scope)
@@ -1522,6 +1404,7 @@ mod tests {
     use super::*;
     use crate::error::{ErrorCode, ToolError};
     use crate::policy::{Compaction, SummaryPolicy};
+    use crate::skill::SkillSnapshot;
     use crate::tool::ToolContext;
     use crate::toolset::{ToolsetCall, ToolsetCallError, ToolsetListing, ToolsetOutput};
 
@@ -1696,15 +1579,10 @@ mod tests {
             .tool(named("find"))
             .toolset(Named("kb"));
         for agent in [
-            assistant()
-                .skill_toolset(first.clone())
-                .skill(skill("notes")),
-            assistant().skill_toolset(first.clone()).tool(named("find")),
-            assistant()
-                .skill_toolset(first.clone())
-                .toolset(Named("kb")),
-            assistant()
-                .skill_toolsets([first, SkillToolset::new(skill("other")).tool(named("find"))]),
+            assistant().skill(first.clone()).skill(skill("notes")),
+            assistant().skill(first.clone()).tool(named("find")),
+            assistant().skill(first.clone()).toolset(Named("kb")),
+            assistant().skills([first, SkillToolset::new(skill("other")).tool(named("find"))]),
         ] {
             assert_eq!(refused(agent), ErrorCode::InvalidArgument);
         }
@@ -1727,8 +1605,10 @@ mod tests {
                     vec!["room_code", "calendar__next_slot", "calendar__book"],
                 ),
             ])
-            .skill_tool(named("room_code"))
-            .skill_toolset_source(Named("calendar"))
+            .tool(named("room_code"))
+            .skill_only("room_code")
+            .toolset(Named("calendar"))
+            .skill_only("calendar")
             .build()
             .unwrap();
         assert_eq!(agent.tools().len(), 1);
@@ -1744,7 +1624,7 @@ mod tests {
     }
 
     #[test]
-    fn skills_can_only_select_explicitly_registered_candidates() {
+    fn missing_and_unbounded_skill_sources_are_rejected() {
         let skill = |name: &str| {
             Skill::builder("room")
                 .description("Calendar")
@@ -1754,12 +1634,10 @@ mod tests {
         };
         for (agent, name) in [
             (assistant(), "typo"),
-            (assistant().tool(named("global")), "global"),
+            (assistant().tool(named("global")), "missing"),
             (assistant().toolset(Named("calendar")), "calendar__book"),
             (
-                assistant()
-                    .tool(named("calendar__book"))
-                    .skill_toolset_source(Named("calendar")),
+                assistant().toolset(Named("other")).skill_only("other"),
                 "calendar__book",
             ),
         ] {
@@ -1992,7 +1870,7 @@ mod tests {
         }
 
         let input = RunStart::new("t".into(), "r".into(), "desk".into(), None, 1);
-        let (start, scope) = input.begin_assembly();
+        let (start, scope) = input.begin_assembly(None);
         let reader = start.assembly.upgrade().expect("live slot");
         let retained = start.clone();
         start

@@ -7,15 +7,19 @@ use serde_json::{Value, json};
 use std::time::Duration;
 use stonetread::prelude::*;
 use stonetread::testing::{Pause, Reply, ScriptedProvider};
-use stonetread::{ClockOffset, Frame};
+use stonetread::{ClockOffset, agui::Frame};
+use stonetread::{ErrorCode, ExecutionScope, Subscribe, Subscription, TaskStatus};
 use stonetread_store::testing::TestDatabase;
 use tokio::time::timeout;
 
 async fn host(store: impl stonetread::IntoStore, provider: &ScriptedProvider) -> Runtime {
     Runtime::builder()
         .store(store)
-        .shutdown_timeout(Duration::from_millis(100))
-        .flush_interval(Duration::from_millis(3))
+        .worker(stonetread::WorkerSettings {
+            shutdown_timeout: Duration::from_millis(100),
+            flush_interval: Duration::from_millis(3),
+            ..stonetread::WorkerSettings::default()
+        })
         .model_provider(provider.clone())
         .agent(
             Agent::builder("lead")
@@ -92,7 +96,9 @@ async fn resume(writer: impl stonetread::IntoStore, reader: impl stonetread::Int
     let thread = ThreadId::generate();
     let owner = Author::user("sam");
     let task = rt
-        .start_task(&thread, "lead", &owner, "one", "Review.")
+        .start_task(stonetread::TaskRequest::new(
+            &thread, "lead", &owner, "one", "Review.",
+        ))
         .await
         .unwrap();
     hold.entered().await;
@@ -136,14 +142,7 @@ async fn resume(writer: impl stonetread::IntoStore, reader: impl stonetread::Int
     }
     assert_eq!(text(&seen), "DraftRevised");
     assert_eq!(task.wait().await.unwrap().status, TaskStatus::Completed);
-    assert_eq!(
-        rt.task_usage(&thread, task.id(), &owner)
-            .await
-            .unwrap()
-            .run_ids
-            .len(),
-        2
-    );
+    assert_eq!(task.usage(&owner).await.unwrap().run_ids.len(), 2);
     assert!(
         seen.windows(2)
             .all(|f| f[0].seq.unwrap() + 1 == f[1].seq.unwrap())
@@ -228,7 +227,9 @@ async fn reused(store: impl stonetread::IntoStore) {
     let thread = ThreadId::generate();
     let owner = Author::user("sam");
     let task = rt
-        .start_task(&thread, "lead", &owner, "one", "Review.")
+        .start_task(stonetread::TaskRequest::new(
+            &thread, "lead", &owner, "one", "Review.",
+        ))
         .await
         .unwrap();
     paused.entered().await;
@@ -317,8 +318,14 @@ async fn stopped(store: impl stonetread::IntoStore, clock: ClockOffset) {
     let rt = Runtime::builder()
         .store(store)
         .clock(clock.clone())
-        .subagent_timeout(Duration::from_secs(5))
-        .flush_interval(Duration::from_millis(3))
+        .worker(stonetread::WorkerSettings {
+            flush_interval: Duration::from_millis(3),
+            ..stonetread::WorkerSettings::default()
+        })
+        .limits(stonetread::ExecutionLimits {
+            subagent_timeout: Duration::from_secs(5),
+            ..stonetread::ExecutionLimits::default()
+        })
         .model_provider(model.clone())
         .agent(
             Agent::builder("lead")
@@ -350,7 +357,9 @@ async fn stopped(store: impl stonetread::IntoStore, clock: ClockOffset) {
             );
         }
         let task = rt
-            .start_task(&thread, "lead", &owner, key, "Review")
+            .start_task(stonetread::TaskRequest::new(
+                &thread, "lead", &owner, key, "Review",
+            ))
             .await
             .unwrap();
         let mut live = rt
@@ -419,7 +428,9 @@ async fn deletion_or_shutdown_closes_a_waiting_reader() {
         let thread = ThreadId::generate();
         let by = Author::user("sam");
         let task = rt
-            .start_task(&thread, "lead", &by, "request", "Review")
+            .start_task(stonetread::TaskRequest::new(
+                &thread, "lead", &by, "request", "Review",
+            ))
             .await
             .unwrap();
         hold.entered().await;
@@ -464,7 +475,9 @@ async fn a_pruned_cursor_fails_instead_of_jumping_over_missing_events() {
     let thread = ThreadId::generate();
     let by = Author::user("sam");
     let task = rt
-        .start_task(&thread, "lead", &by, "one", "Check")
+        .start_task(stonetread::TaskRequest::new(
+            &thread, "lead", &by, "one", "Check",
+        ))
         .await
         .unwrap();
     let done = task.wait().await.unwrap();
@@ -537,7 +550,7 @@ async fn observation_does_not_share_context_or_authorize_an_action() {
         .then_text("Second private result.");
     let rt = Runtime::builder()
         .store(store.clone())
-        .flush_interval(Duration::from_millis(2))
+        .worker(crate::support::test_worker())
         .agent(
             Agent::builder("reviewer")
                 .model("scripted")
@@ -553,17 +566,35 @@ async fn observation_does_not_share_context_or_authorize_an_action() {
     let thread = ThreadId::generate();
     let by = Author::user("sam");
     let first = rt
-        .start_task(&thread, "reviewer", &by, "a", "First private draft.")
+        .start_task(stonetread::TaskRequest::new(
+            &thread,
+            "reviewer",
+            &by,
+            "a",
+            "First private draft.",
+        ))
         .await
         .unwrap();
     let old = first.wait().await.unwrap();
     let again = rt
-        .start_task(&thread, "reviewer", &by, "a", "First private draft.")
+        .start_task(stonetread::TaskRequest::new(
+            &thread,
+            "reviewer",
+            &by,
+            "a",
+            "First private draft.",
+        ))
         .await
         .unwrap();
     assert_eq!(first.id(), again.id());
     let second = rt
-        .start_task(&thread, "reviewer", &by, "b", "Second draft.")
+        .start_task(stonetread::TaskRequest::new(
+            &thread,
+            "reviewer",
+            &by,
+            "b",
+            "Second draft.",
+        ))
         .await
         .unwrap();
     let current = second.wait().await.unwrap();

@@ -1,8 +1,10 @@
 //! Two readers use the same desk definition and separate calendars.
 use anyhow::{Result, ensure};
 use serde_json::json;
+use stonetread::definition::AgentStore;
 use stonetread::prelude::*;
 use stonetread::testing::{ScriptedProvider, ScriptedToolset};
+use stonetread::{TaskStatus, ToolsetPolicy, definition::MemoryAgents};
 
 const DESK: &str = r"
 key: desk
@@ -77,13 +79,15 @@ async fn main() -> Result<()> {
 
     // Free rooms are visible without a skill. Booking still needs the booking skill.
     let query = rt
-        .start_task_with(
-            &ThreadId::from("east-desk"),
-            "desk",
-            &sam,
-            "q1",
-            "Which rooms are free?",
-            TaskOptions::new(),
+        .start_task(
+            TaskRequest::new(
+                &ThreadId::from("east-desk"),
+                "desk",
+                &sam,
+                "q1",
+                "Which rooms are free?",
+            )
+            .options(TaskOptions::new()),
         )
         .await?;
     ensure!(query.wait().await?.status == TaskStatus::Completed);
@@ -92,12 +96,9 @@ async fn main() -> Result<()> {
 
     let room = ThreadId::from("west-desk");
     let task = rt
-        .start_task_for_message(
-            &room,
-            "desk",
-            &lee,
-            Message::user("Book Maple").id("q2"),
-            TaskOptions::new().skills(["lookup", "booking"]),
+        .start_task(
+            TaskRequest::for_message(&room, "desk", &lee, Message::user("Book Maple").id("q2"))
+                .options(TaskOptions::new().skills(["lookup", "booking"])),
         )
         .await?;
     let questions = task

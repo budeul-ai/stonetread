@@ -1,6 +1,7 @@
 use serde_json::json;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use stonetread::Outcome;
 use stonetread::prelude::*;
 use stonetread::testing::ScriptedProvider;
 

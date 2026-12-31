@@ -12,20 +12,15 @@ from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
-from stonetread import (
-    SSE_HEADERS,
+from stonetread import PermissionDecision, Received, RunRef, Runtime, StoneTreadError, qwen_cloud
+from stonetread.agui import SSE_HEADERS, last_event_id
+from stonetread.errors import (
     AnswerNotAllowedError,
-    PermissionDecision,
     InvalidArgumentError,
     InvalidIdError,
-    MysqlStore,
-    Received,
     RememberNotOfferedError,
-    Runtime,
-    StoneTreadError,
-    last_event_id,
-    qwen_cloud,
 )
+from stonetread.store import MysqlStore
 
 
 @asynccontextmanager
@@ -158,5 +153,5 @@ async def run_status(thread: str, run_id: str, me: User = Depends(current_user))
     """run 하나의 지금 상태. run id만 가진 쪽(다시 연 페이지, 다른 pod의 일)이 읽는다."""
     await app.state.db.require_member(thread, me)
     # 이 프로세스가 시작하지 않은 run도 store에서 읽는다. 없는 run의 RunNotFoundError는 위의 처리기가 404로 바꾼다
-    run = await app.state.runtime.run_handle(thread, run_id)
+    run = await app.state.runtime.run_handle(RunRef(thread, run_id))
     return run.status  # "running" 같은 문자열. 끝나기를 기다리려면 await run.wait()

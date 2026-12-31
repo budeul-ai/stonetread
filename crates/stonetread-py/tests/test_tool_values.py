@@ -11,7 +11,21 @@ from uuid import UUID
 import pytest
 from pydantic import BaseModel
 
-from stonetread import Agent, Answer, Author, ContextPolicy, PermissionDecision, InvalidArgumentError, MemoryStore, Message, MysqlStore, Runtime, ToolContext, ToolOutcomeUnknown, tool
+from stonetread import (
+    Agent,
+    Answer,
+    Author,
+    ContextPolicy,
+    PermissionDecision,
+    MemoryStore,
+    Message,
+    Runtime,
+    ToolContext,
+    tool,
+    WorkerSettings,
+)
+from stonetread.errors import InvalidArgumentError, ToolOutcomeUnknown
+from stonetread.store import MysqlStore
 from stonetread.testing import Call, Pause, Reply, ScriptedProvider, Text, tool_context
 
 
@@ -81,7 +95,7 @@ async def test_script_pause_and_public_configuration() -> None:
         ContextPolicy(tool_result_limit=500)
     assert "secret" not in repr(MysqlStore("mysql://user:secret@localhost/db?password=secret"))
     async with Runtime(store=MemoryStore(), agents=[Agent("a", model="scripted")],
-                       model_providers=[provider], observer_retry_for=60) as rt:
+                       model_providers=[provider], worker=WorkerSettings(observer_retry_for=60)) as rt:
         run = await rt.run("t", "a", messages=[Message.user("go")])
         await asyncio.wait_for(pause.entered(), 5)
         pause.release()

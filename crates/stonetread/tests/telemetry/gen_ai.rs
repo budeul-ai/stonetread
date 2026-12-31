@@ -2,6 +2,7 @@
 use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
+use stonetread::Subscribe;
 
 use opentelemetry::Value;
 use serde_json::json;
@@ -256,7 +257,7 @@ async fn cancelling_partial_output_distinguishes_estimates_and_reported_usage() 
                 .await?;
             let handle = runtime.run(request(&ThreadId::generate())).await?;
             pause.entered().await;
-            runtime.cancel(&handle.run_ref()).await?;
+            handle.cancel().await?;
             assert_eq!(handle.wait().await?.outcome, Outcome::Cancelled);
             pause.release();
             runtime.shutdown().await;

@@ -4,10 +4,10 @@ from typing import Any
 from unittest import TestCase
 
 from stonetread import (
+    WorkerSettings,
     Agent,
     Answer,
     Approval,
-    AnswerNotAllowedError,
     PermissionDecision,
     MemoryStore,
     Message,
@@ -15,6 +15,7 @@ from stonetread import (
     ToolContext,
     tool,
 )
+from stonetread.errors import AnswerNotAllowedError
 from stonetread.testing import Call, ScriptedProvider, Text
 
 
@@ -24,7 +25,7 @@ def runtime_with(provider, tool, data):
         model_providers=[provider],
         agents=[Agent("assistant", model="scripted", tools=[tool])],
         data=data,
-        flush_interval=0.001,
+        worker=WorkerSettings(flush_interval=0.001),
     )
 
 

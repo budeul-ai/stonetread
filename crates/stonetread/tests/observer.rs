@@ -15,6 +15,9 @@ use std::time::Duration;
 use stonetread::prelude::*;
 use stonetread::testing::{ScriptedProvider, observers_delivered};
 use stonetread::{ClockOffset, Store};
+use stonetread::{
+    ErrorCode, FinishedRun, ObserverError, Outcome, RunObserver, callbacks::BoxFuture,
+};
 use support::{builder, scripted_agent, wait_until, within};
 
 /// Starts a run of `second` when a run of `first` finished.
@@ -387,7 +390,10 @@ async fn observers_delivered_returns_at_once_after_shutdown() -> stonetread::Res
     let runtime = builder(&store, &provider)
         .agent(scripted_agent("assistant", vec![]))
         .observer("stuck", Stuck)
-        .shutdown_timeout(Duration::from_millis(50))
+        .worker(stonetread::WorkerSettings {
+            shutdown_timeout: Duration::from_millis(50),
+            ..crate::support::test_worker()
+        })
         .build()
         .await?;
     runtime
@@ -470,8 +476,8 @@ async fn cancelled_before_start_retries_after_restart() -> stonetread::Result<()
             &|_| vec![],
         )
         .await?;
-    runtime.cancel(&run).await?;
-    runtime.cancel(&run).await?;
+    runtime.run_handle(&run).await?.cancel().await?;
+    runtime.run_handle(&run).await?.cancel().await?;
     assert_eq!(store.undelivered_observers().await?, 1);
     runtime.shutdown().await;
     let runtime = make().await?;

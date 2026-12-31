@@ -8,10 +8,9 @@ from datetime import datetime
 from typing import Any, Protocol
 
 from ._errors import InvalidArgumentError
-from ._native import AgentSpec, AgentStore, ModelParams, Skill, StoredAgent, Tool
+from ._native import AgentSpec, ModelParams, Skill, StoredAgent, Tool
 from ._records import Author, Instruction, RunStart
 
-MemoryAgents = AgentStore
 
 
 @dataclass(frozen=True, slots=True)

@@ -12,10 +12,17 @@ use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
 };
+use stonetread::definition::AgentStore;
 use stonetread::{
-    ToolCallStatus, ToolObservation,
+    PendingQuestion, QuestionKind, RunStart, TaskStatus, ToolEffect, ToolOutcomeReason,
+    ToolsetPolicy,
+    definition::{MemoryAgents, ToolsetRequest},
+};
+use stonetread::{
+    ToolCallStatus,
     mcp::{McpBinding, McpServer},
     prelude::*,
+    store::ToolObservation,
     testing::{Reply, ScriptedProvider},
 };
 
@@ -118,7 +125,13 @@ async fn exercise(
         model.queue_for("desk", Reply::text("Checked the outcome."));
         let thread = ThreadId::generate();
         let root = runtime
-            .start_task(&thread, "lead", account, action, "Book a hall")
+            .start_task(TaskRequest::new(
+                &thread,
+                "lead",
+                account,
+                action,
+                "Book a hall",
+            ))
             .await?;
         let question = root
             .wait_for_questions(account)
@@ -233,7 +246,7 @@ async fn example() -> anyhow::Result<()> {
     );
     ensure!(
         catalog
-            .assemble(&desk, &guest)
+            .assemble_for_resolver(&desk, &guest)
             .await
             .map_err(|_| anyhow::anyhow!("guest resolution failed"))?
             .build()?

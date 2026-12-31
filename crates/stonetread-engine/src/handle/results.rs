@@ -2,6 +2,7 @@
 //! provenance from neighboring messages, agent text, or a shared dispatch.
 use super::RunHandle;
 mod dispatch;
+use crate::body::StoreReads;
 use crate::{TaskToolOutcome, ToolOutcomeReason, team::reason_for};
 pub use dispatch::ToolDispatch;
 pub(crate) use dispatch::task_dispatch;
@@ -11,8 +12,8 @@ use std::{collections::BTreeSet, fmt};
 use stonetread_core::{
     AgentKey, AllowedBy, Author, Error, ExecutionScope, Message, MessageQuery, QuestionId,
     QuestionKind, QuestionQuery, QuestionStatus, Result, Role, RunId, RunRecord, RunRef, RunStatus,
-    RunsOn, Store, StoredMessage, TeamLink, ToolCallId, ToolCallQuery, ToolCallRecord,
-    ToolCallStatus, ToolEffect, ToolInvocation,
+    RunsOn, StoredMessage, TeamLink, ToolCallId, ToolCallQuery, ToolCallRecord, ToolCallStatus,
+    ToolEffect, ToolInvocation,
 };
 
 /// A single call as recorded on the originating run. No arguments, account
@@ -78,7 +79,7 @@ impl RunHandle {
     /// result was produced by a later continuation. The host authorizes the
     /// scope before handing out this trusted server handle.
     pub async fn tool_call(&self, id: &ToolCallId) -> Result<Option<RunToolOutcome>> {
-        let store = self.inner.store.as_ref();
+        let store = &self.inner.reads();
         let run = self.run_ref();
         if crate::invocation::private_scope(&run.scope) {
             return Ok(None);
@@ -90,7 +91,7 @@ impl RunHandle {
             Some(call) => Some(metadata(store, &row, &call).await?),
             None => None,
         };
-        crate::visibility::ensure_run(store, &row).await?;
+        store.ensure_visible(&row).await?;
         Ok(meta)
     }
 
@@ -104,15 +105,7 @@ impl RunHandle {
         id: &ToolCallId,
         by: Option<&Author>,
     ) -> Result<Option<VerifiedToolResult>> {
-        resolve(
-            self.inner.store.as_ref(),
-            &self.run_ref(),
-            id,
-            by,
-            None,
-            None,
-        )
-        .await
+        resolve(&self.inner.reads(), &self.run_ref(), id, by, None, None).await
     }
 }
 
@@ -128,7 +121,7 @@ impl ToolResultRef {
             return Ok(None);
         }
         resolve(
-            handle.inner.store.as_ref(),
+            &handle.inner.reads(),
             &self.run,
             &self.tool_call_id,
             by,
@@ -140,7 +133,7 @@ impl ToolResultRef {
 }
 
 pub(crate) async fn task_result(
-    store: &dyn Store,
+    store: &StoreReads,
     link: &TeamLink,
     by: &Author,
     outcome: &TaskToolOutcome,
@@ -158,7 +151,7 @@ pub(crate) async fn task_result(
 }
 
 async fn task_journal(
-    store: &dyn Store,
+    store: &StoreReads,
     link: &TeamLink,
     run: &RunRef,
     owner: &Author,
@@ -175,7 +168,7 @@ async fn task_journal(
 }
 
 async fn lookup(
-    store: &dyn Store,
+    store: &StoreReads,
     run: &RunRef,
     id: &ToolCallId,
 ) -> Result<Option<ToolCallRecord>> {
@@ -191,7 +184,7 @@ async fn lookup(
 }
 
 async fn metadata(
-    store: &dyn Store,
+    store: &StoreReads,
     run: &RunRecord,
     call: &ToolCallRecord,
 ) -> Result<RunToolOutcome> {
@@ -218,7 +211,7 @@ async fn metadata(
 
 // Exact single-position reads, never an unbounded scan through other calls.
 async fn message(
-    store: &dyn Store,
+    store: &StoreReads,
     scope: &ExecutionScope,
     seq: u64,
     role: Role,
@@ -269,7 +262,7 @@ fn matches_outcome(meta: &RunToolOutcome, outcome: &TaskToolOutcome) -> bool {
 
 // The client submits a tool message outside a run. A subsequent carrier
 // consumes it, but did not author it. Match the actual answered question.
-async fn client_answer(store: &dyn Store, run: &RunRecord, call: &ToolCallRecord) -> Result<bool> {
+async fn client_answer(store: &StoreReads, run: &RunRecord, call: &ToolCallRecord) -> Result<bool> {
     let query = QuestionQuery::new(&call.scope)
         .ids([QuestionId::for_call(&call.tool_call_id)])
         .run(&call.run_id)
@@ -317,7 +310,7 @@ fn matches_reply(source: &RunRecord, call: &ToolCallRecord, reply: &StoredMessag
 // Dispatch steps can use the same agent. Only a genuine chain of continuations
 // within the original request can have written this server result.
 async fn result_status(
-    store: &dyn Store,
+    store: &StoreReads,
     source: &RunRecord,
     result: &RunId,
     journal: Option<&[RunId]>,
@@ -404,7 +397,7 @@ fn reference(
 }
 
 async fn resolve(
-    store: &dyn Store,
+    store: &StoreReads,
     run: &RunRef,
     id: &ToolCallId,
     by: Option<&Author>,
@@ -441,14 +434,14 @@ async fn resolve(
         expected,
     )
     .await;
-    crate::visibility::ensure_run(store, &origin).await?;
+    store.ensure_visible(&origin).await?;
     result
 }
 
 /// Share the same source, reply, continuation and approval verification as
 /// ordinary handles, after the host view has authenticated its viewer.
 pub(crate) async fn invocation_result(
-    store: &dyn Store,
+    store: &StoreReads,
     origin: &RunRecord,
     request: &ToolInvocation,
     viewer: &Author,
@@ -473,7 +466,7 @@ pub(crate) async fn invocation_result(
 }
 
 async fn read_result(
-    store: &dyn Store,
+    store: &StoreReads,
     origin: &RunRecord,
     id: &ToolCallId,
     by: Option<&Author>,

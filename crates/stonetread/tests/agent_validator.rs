@@ -4,6 +4,11 @@ use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
 };
+use stonetread::definition::AgentStore;
+use stonetread::{
+    Compaction, ContextPolicy,
+    definition::{AgentRead, AgentSource, CandidateRef, MemoryAgents, StoredAgent},
+};
 use stonetread::{prelude::*, testing::ScriptedProvider};
 
 fn draft(key: &str) -> AgentSpec {
@@ -60,7 +65,7 @@ async fn publication_uses_only_the_authorized_batch() -> anyhow::Result<()> {
     candidates.reverse();
     let checked = check(candidates.clone()).await?;
     assert_eq!(checked.spec(), &spec); // Inherited descriptions are temporary.
-    assert_eq!(checked.uses().subagents.len(), 32);
+    assert_eq!(checked.resources().subagents.len(), 32);
     assert!(checked.tool_requirements().is_some());
     for invalid in [
         "empty",
@@ -91,7 +96,7 @@ async fn publication_uses_only_the_authorized_batch() -> anyhow::Result<()> {
     assert_eq!(source.0.load(Ordering::Relaxed), 1);
     let ordinary = validator.check(spec.clone()).await?;
     assert_eq!(source.0.load(Ordering::Relaxed), 32);
-    assert_eq!(ordinary.uses(), checked.uses());
+    assert_eq!(ordinary.resources(), checked.resources());
     let saved = MemoryAgents::new()
         .create(checked, &Author::user("editor"))
         .await?;
@@ -142,16 +147,16 @@ async fn publication_reuses_the_runtime_checks() -> anyhow::Result<()> {
         .await?;
     let draft = validator.check(spec.clone()).await?;
     assert_eq!(
-        draft.uses(),
-        runtime.check_agent(spec.clone()).await?.uses()
+        draft.resources(),
+        runtime.check_agent(spec.clone()).await?.resources()
     );
     assert_eq!(
-        draft.uses(),
+        draft.resources(),
         runtime
             .validator()?
             .check_with_candidates(spec, vec![])
             .await?
-            .uses()
+            .resources()
     );
     let bad = AgentSpec::from_yaml(
         "key: desk\nmodel: {provider: typo, name: local}\ninstructions: Help\ntools: [missing]",

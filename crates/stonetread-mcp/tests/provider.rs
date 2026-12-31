@@ -104,7 +104,7 @@ toolsets:
     for user in ["alice", "bob", "visitor"] {
         let run = run_start(user);
         let agent = catalog
-            .assemble(&specs, &run)
+            .assemble_for_resolver(&specs, &run)
             .await
             .unwrap()
             .build()

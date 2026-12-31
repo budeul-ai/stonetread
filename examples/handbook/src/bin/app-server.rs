@@ -9,6 +9,7 @@ use serde_json::json;
 use stonetread::agui;
 use stonetread::prelude::*;
 use stonetread::testing::{Reply, ScriptedProvider};
+use stonetread::{ErrorCode, RunStatus, Subscribe, shutdown_signal};
 
 type HttpError = (StatusCode, String);
 

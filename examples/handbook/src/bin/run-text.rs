@@ -3,6 +3,7 @@ use anyhow::{Context, Result};
 use std::time::Duration;
 use stonetread::prelude::*;
 use stonetread::testing::{Pause, Reply, ScriptedProvider};
+use stonetread::{RunStatus, RunTextEvent};
 
 #[tokio::main]
 async fn main() -> Result<()> {

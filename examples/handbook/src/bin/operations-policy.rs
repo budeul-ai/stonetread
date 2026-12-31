@@ -1,6 +1,7 @@
 use stonetread::RunSummaryQuery;
 use stonetread::prelude::*;
 use stonetread::testing::ScriptedProvider;
+use stonetread::{Compaction, ContextPolicy, ModelSpec, Outcome, SummaryPolicy};
 
 #[tokio::main]
 async fn main() -> stonetread::Result<()> {

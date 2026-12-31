@@ -12,6 +12,7 @@ import pytest
 
 from app import server_client_tools
 from stonetread import (
+    WorkerSettings,
     Agent,
     ClientToolResult,
     MemoryStore,
@@ -19,8 +20,8 @@ from stonetread import (
     RunHandle,
     Runtime,
     Tool,
-    ToolCallNotFoundError,
 )
+from stonetread.errors import ToolCallNotFoundError
 from stonetread.testing import Call, Reply, ScriptedProvider, Text
 from support.wait import wait_idle
 from test_example_server import body, frames, server, user_message
@@ -104,7 +105,7 @@ async def setup(*script: Text | Call | Reply) -> AsyncIterator[Setup]:
         store=MemoryStore(),
         model_providers=[model],
         agents=[Agent("instance:budeul", model="scripted", tools=[approval_tool("send")])],
-        flush_interval=0.001,
+        worker=WorkerSettings(flush_interval=0.001),
     ) as runtime:
         yield Setup(model, runtime)
     assert model.remaining == 0
@@ -208,7 +209,7 @@ async def test_an_approval_and_a_client_tool_in_one_step_carry_on_in_one_run() -
 async def test_cancel_closes_a_waiting_client_tool_call() -> None:
     async with setup(opens()) as s:
         run, call = await s.opened("t-1")
-        await s.runtime.cancel(run)
+        await run.cancel()
         assert (await s.runtime.snapshot("t-1"))["pendingQuestions"] == []
         # A result after the stop queues nothing (review-store A.3).
         handles = await s.runtime.submit_tool_results("t-1", [ClientToolResult(call, "늦었다")])

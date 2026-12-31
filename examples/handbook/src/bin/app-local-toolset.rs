@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use serde_json::json;
 use stonetread::prelude::*;
 use stonetread::testing::ScriptedProvider;
+use stonetread::{Outcome, ToolTarget};
 
 struct Issue {
     target: ToolTarget,

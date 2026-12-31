@@ -294,12 +294,9 @@ async fn a_standalone_retry_restores_the_private_approver_before_rechecking(back
         .await
         .unwrap();
     let asks = interrupts(&root.wait().await.unwrap());
-    let continuation = h
-        .a()
-        .engine
-        .answer_run(
-            &root.run_ref(),
-            vec![Answer::approve(asks[0].id.clone()).remember(Remember::Thread)],
+    let continuation = root
+        .answer(
+            [Answer::approve(asks[0].id.clone()).remember(Remember::Thread)],
             &minsu(),
         )
         .await
@@ -782,7 +779,7 @@ async fn e37_stopping_the_run_that_asks_to_run_again_cancels_the_earlier_runs_ca
         .then_call("t", json!({}))
         .then_text("이제 묻지 않습니다");
     let h = Setup::new(2)
-        .settings(|settings| settings.max_attempts = 1)
+        .settings(|settings| settings.worker.max_attempts = 1)
         .agents(Parts::new(&model).agent(agent("a").tool(tool.approval()).build().unwrap()))
         .memory()
         .await;
@@ -846,7 +843,7 @@ async fn e35_a_later_run_that_finds_an_unknown_call_applies_the_same_rules() {
         .then_call("t", json!({}))
         .then_text("모릅니다");
     let h = Setup::new(2)
-        .settings(|settings| settings.max_attempts = 1)
+        .settings(|settings| settings.worker.max_attempts = 1)
         .agents(Parts::new(&model).agent(agent("a").tool(tool).build().unwrap()))
         .memory()
         .await;

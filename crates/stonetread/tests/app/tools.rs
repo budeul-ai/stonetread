@@ -9,6 +9,7 @@ use super::{Bank, Docs, Git, Hold, Mailer};
 // ---- examples/tools.md lines 23–74 ----
 
 use std::time::Duration;
+use stonetread::Question;
 use stonetread::prelude::*;
 
 /// 프로젝트 문서에서 찾는다.

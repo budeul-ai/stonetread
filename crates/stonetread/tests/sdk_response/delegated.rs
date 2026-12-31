@@ -2,6 +2,7 @@
 use super::*;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use stonetread::TaskStatus;
 
 fn mail(counter: Arc<AtomicUsize>) -> Tool {
     Tool::builder("send_mail")
@@ -211,7 +212,9 @@ async fn task_question_stays_out_of_the_conversation_resume() {
     let thread = ThreadId::from("task");
     let by = Author::user("sam");
     let task = rt
-        .start_task(&thread, "mailer", &by, "task-1", "Send")
+        .start_task(stonetread::TaskRequest::new(
+            &thread, "mailer", &by, "task-1", "Send",
+        ))
         .await
         .unwrap();
     let open = within("task question", task.wait_for_questions(&by))

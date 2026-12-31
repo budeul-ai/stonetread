@@ -22,12 +22,20 @@ pub fn scripted_agent(key: &str, tools: Vec<stonetread::Tool>) -> Agent {
         .expect("a test agent builds")
 }
 
+/// Keep the short write cycle when a test overrides other worker fields.
+pub fn test_worker() -> stonetread::WorkerSettings {
+    stonetread::WorkerSettings {
+        flush_interval: Duration::from_millis(2),
+        ..stonetread::WorkerSettings::default()
+    }
+}
+
 /// A builder on `store` and `provider`, with a 2 ms write cycle.
 pub fn builder(store: &MemoryStore, provider: &ScriptedProvider) -> RuntimeBuilder {
     Runtime::builder()
         .store(store.clone())
         .model_provider(provider.clone())
-        .flush_interval(Duration::from_millis(2))
+        .worker(test_worker())
 }
 
 /// A tool that asks for approval on every call and returns "done".

@@ -20,6 +20,7 @@ use stonetread::model::{
 };
 use stonetread::prelude::*;
 use stonetread::{ChatContent, ChatOptions, OpenAiCompatible};
+use stonetread::{Outcome, callbacks::BoxFuture};
 use tokio::sync::Notify;
 
 const ROUTE: &str = "gallery-east-wing";
@@ -215,7 +216,10 @@ async fn visit(model: &str) -> Result<()> {
         .data(gallery.clone())
         .model_provider(GuideModel(api))
         .agent(guide)
-        .operation_timeout(Duration::from_secs(12))
+        .limits(stonetread::ExecutionLimits {
+            operation_timeout: Some(Duration::from_secs(12)),
+            ..stonetread::ExecutionLimits::default()
+        })
         .build()
         .await?;
     let thread = ThreadId::generate();
@@ -223,7 +227,7 @@ async fn visit(model: &str) -> Result<()> {
     let run = rt.run(request).await?;
     if model == "paused" {
         gallery.waiting.notified().await;
-        rt.cancel(&run.run_ref()).await?;
+        run.cancel().await?;
     }
     let result = run.wait().await?;
     gallery.resume.notify_one();

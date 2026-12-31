@@ -26,7 +26,7 @@ pub struct TestControl {
 impl std::fmt::Debug for TestControl {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TestControl")
-            .field("worker_name", &self.inner.settings.worker_name)
+            .field("worker_name", &self.inner.settings.worker.name)
             .finish_non_exhaustive()
     }
 }

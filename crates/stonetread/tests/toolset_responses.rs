@@ -11,6 +11,7 @@ use axum::{Json, Router, extract::State, http::header, routing::post};
 use serde_json::{Value, json};
 use stonetread::prelude::*;
 use stonetread::{OpenAiCompatible, Store, ToolCapabilities, ToolLoading, ToolPolicy};
+use stonetread::{Outcome, SkillToolset, ToolTarget};
 use stonetread_store::testing::TestDatabase;
 use tokio::sync::mpsc;
 
@@ -124,7 +125,7 @@ async fn host(
     let agent = Agent::builder("helper")
         .model("fixture:demo")
         .tools(members)
-        .skill_toolset(
+        .skill(
             SkillToolset::new(
                 Skill::builder("private-issues")
                     .description("Restricted issue operations")

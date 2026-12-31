@@ -31,7 +31,7 @@ In Rust, a local tool can declare a verified `ToolConnection` with `with_connect
 
 Use the actual question ID and run reference. Derive the answering identity from the authenticated session. By default an execution approval belongs to the account owner when present, otherwise the requester. A custom `may_answer` **replaces** that check. Preserve the intended restrictions.
 
-Show the choices offered by this question. Omit `remember` for one-time consent. Do not offer persistence for a missing `remember` field. Answer with `runtime.answer_run(...)` in Rust or `await runtime.answer(run, ..., by=actor)` in Python. Resume through the returned handle. Never invoke the tool directly to simulate resumption.
+Show the choices offered by this question. Omit `remember` for one-time consent. Do not offer persistence for a missing `remember` field. Answer with `run.answer(answers, &actor).await?` in Rust or `await run.answer(answers, by=actor)` in Python. Resume through the returned handle. Never invoke the tool directly to simulate resumption.
 
 Test refusal, same-scope reuse, another requester or thread, revocation, and a changed live policy as applicable. Count side effects. A rejected call may still end in a successful model reply.
 

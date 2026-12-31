@@ -7,6 +7,7 @@ mod support;
 use ag_ui::client::{RunEnd, Thread, transport::HttpTransport};
 use axum::{Router, extract::State, http::StatusCode, routing::post};
 use serde_json::json;
+use stonetread::{ErrorCode, ExecutionScope};
 use stonetread::{
     agui,
     prelude::*,
@@ -572,7 +573,10 @@ async fn card_boundary(
         .store(store)
         .clock(clock.clone())
         .model_provider(model.clone())
-        .question_timeout(Duration::from_mins(15))
+        .limits(stonetread::ExecutionLimits {
+            question_timeout: Some(Duration::from_mins(15)),
+            ..stonetread::ExecutionLimits::default()
+        })
         .agent(scripted_agent("assistant", vec![approval_tool("send")]))
         .build()
         .await
@@ -634,7 +638,10 @@ async fn one_of_two_expired(
         .clock(clock.clone())
         .manual_ticks()
         .model_provider(model.clone())
-        .question_timeout(Duration::from_mins(15))
+        .limits(stonetread::ExecutionLimits {
+            question_timeout: Some(Duration::from_mins(15)),
+            ..stonetread::ExecutionLimits::default()
+        })
         .agent(scripted_agent(
             "assistant",
             vec![approval_tool("send"), approval_tool("post")],
@@ -815,7 +822,10 @@ async fn partial_response(
         .store(store.clone())
         .clock(clock.clone())
         .manual_ticks()
-        .question_timeout(std::time::Duration::from_mins(15))
+        .limits(stonetread::ExecutionLimits {
+            question_timeout: Some(std::time::Duration::from_mins(15)),
+            ..stonetread::ExecutionLimits::default()
+        })
         .model_provider(model.clone())
         .agent(scripted_agent(
             "assistant",

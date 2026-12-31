@@ -2,6 +2,10 @@
 
 StoneTread는 일반 CPython 3.14 이상과 free-threaded CPython 3.14t 이상을 지원한다. Python 앱은 도구와 정책을 정의하고, 실행·승인·재접속은 Rust `Runtime`에서 처리한다. 바인딩은 입력과 결과 변환, asyncio와 Tokio 사이의 취소, Python 콜백과 객체의 수명을 관리한다. [Python 공개 API와 예제](python-api.html) · [공통 API](api.md)
 
+## 가져오기
+
+`from stonetread import Agent, AgentCatalog, AgentSpec, Runtime`으로 시작한다. 발행한 정의와 판본은 `stonetread.definition`, MySQL은 `stonetread.store`, 실행 계획은 `stonetread.dispatch`, 작업 그래프는 `stonetread.task`에서 가져온다. `StoneTreadError`와 `ToolError`는 최상위에서 제공하고 구체적인 예외는 `stonetread.errors`에 있다. [Rust와 Python import 비교](api.md#imports)
+
 ## 입력과 결과
 
 - `@tool`은 검증한 인자와 기본값을 gate와 함수에 동일하게 전달한다. `Annotated[T, "설명"]`의 설명은 입력 schema에 들어간다. 도구가 정상 반환한 뒤 결과 직렬화에 실패하면 호출을 실행했다는 사실을 보존한다.
@@ -10,13 +14,26 @@ StoneTread는 일반 CPython 3.14 이상과 free-threaded CPython 3.14t 이상�
 - 실행한 서버 도구의 결과 본문은 도구가 반환한 값이다. `Message`와 `StoredMessage`에는 승인 출처 `allowed_by`, `approved_by`가 따로 있다. `ScriptedProvider`의 요청을 읽으면 프레임워크가 넣은 메시지의 종류를 `testing.ChatMessage.framework`에서 확인할 수 있다.
 - 시각은 UTC 시간대가 있는 `datetime`이다. 선택값이 없으면 `None`을 받으며, 대화 스냅숏의 AG-UI 키는 camelCase다. [UTC 시각과 정밀도](timestamps.md)
 
+## 정의 검사와 저장소
+
+앱이 발행할 때는 `agents = store.agents()`로 얻은 쓰기 핸들을 보관한다. `Runtime(agent_source=agents, ...)`에는 조회용으로 전달하고, 실행 중에는 조회 권한을 확인한 뒤 `await runtime.lookup_agent(key)`로 정의와 판본을 받는다. Runtime은 원래 소스 객체를 공개하지 않는다. 기동 전 `await runtime.check_agent(spec)`도 정의를 검사할 수 있다.
+
+## 실행 자원 검사
+
+`Runtime(agent_policy=authorize)`의 `authorize(start, resources)`는 고정 Agent, `agent_source`에서 읽은 역할, 앱의 `agent_resolver`가 반환한 Agent의 허용 여부를 결정한다. 일반 함수와 비동기 함수 모두 `True`를 반환해야 실행할 수 있다. `source_layer(start, stored)`는 소스에서 읽은 정의에만 앱 설정을 덧붙인다.
+
+- SDK가 정의를 조립할 때는 먼저 권한을 확인한 후 Toolset 공급자에 연결한다. 모델을 복구하거나 레이어가 자원을 추가하거나 공급자가 연결을 선택하면 변경된 자원을 다시 확인한다.
+- `AgentResources`에서 `selectors`는 정의에서 지정한 선택값이다. `connections`는 Toolset 이름별로, `local_connections`는 로컬 도구 이름별로 확인한 연결 ID를 담는다. 계정 소유권과 실제 인자, 승인·철회는 도구 호출 시에 별도로 검사한다.
+- 사용자 정의 resolver가 직접 수행하는 I/O는 앱이 먼저 인가한다. `await catalog.assemble_for_resolver(spec, start)`에서도 이 책임은 호출자에게 있다. [Agent 정의와 조립](agent-definitions.md#python)에 연결 예제가 있다.
+
 ## 외부 입력 접수와 공개 답변
 
 메신저가 같은 이벤트를 재전송해도 같은 출처와 키를 사용하면 최초 접수 순번을 돌려준다. 재시도 시 본문, 작성자 ID, Agent도 유지한다. 실행이 다른 Run으로 합쳐졌다면 `accepted.run`은 현재 처리하는 Run을 가리킨다.
 
 ```python
 from dataclasses import asdict
-from stonetread import ExternalMessage, OutputCursor
+from stonetread import ExternalMessage
+from stonetread.output import OutputCursor
 
 event = ExternalMessage("inbox", "event-108", "오늘 할 일을 알려 줘")
 accepted = await runtime.accept_message("room", "assistant", event, by="user:sam")
@@ -33,7 +50,7 @@ while True:
 
 `saved_cursor`와 `save_page`는 앱에서 제공한다. 빈 페이지도 조회 위치가 전진할 수 있으므로 커서를 저장한다. 공개 출력은 대화 전체에 대한 결과이며 도구 호출의 진행 문구도 담을 수 있다. `has_more()`는 현재 구간에 남은 순번이 있는지 알려준다. 새 메시지는 구간을 끝낸 커서로 다시 조회한다.
 
-화면에 이미 구독이 열려 있다면 단일 Agent에는 `await runtime.accept_agui(thread, agent, request, by=author)`로 입력만 접수할 수 있다. 멀티 Agent는 메시지별 실행 계획을 `dispatch_agui`에 전달한다. 완료 알림을 처리할 때 `await runtime.dispatch_for_run(RunRef(thread_id, run_id))`로 해당 계획을 확인하면 앱이 같은 후속 Agent를 다시 예약하는 일을 피할 수 있다.
+화면에 이미 구독이 열려 있다면 단일 Agent에는 `await runtime.accept_agui(thread, agent, request, by=author)`로 입력만 접수할 수 있다. 멀티 Agent는 메시지별 실행 계획을 `dispatch_agui`에 전달한다. 완료 알림을 처리할 때 `await (await runtime.run_handle(RunRef(thread_id, run_id))).dispatch()`로 해당 계획을 확인하면 앱이 같은 후속 Agent를 다시 예약하는 일을 피할 수 있다.
 
 ### 명시적으로 취소된 실행도 받기
 
@@ -61,7 +78,7 @@ Agent를 해석하거나 문맥을 추가할 때 `start.team`으로 이 실행�
 
 ## 독립 Task와 하위 Agent의 도구 승인
 
-`Runtime(..., delegated_approvals=True)`로 위임 승인을 켠다. `start_task`와 `start_task_for_message`의 `refuse_questions=True`는 무인 작업을 위한 선택이다. `reuse_thread_grants=True`로 특정 Task가 원래 대화에서 받은 허용을 재사용하게 할 수 있다. 하위 Agent의 질문을 막을 때는 `Subagent(..., refuse_questions=True)`를 쓴다.
+`Runtime(..., delegated_approvals=True)`로 위임 승인을 켠다. `start_task`의 `refuse_questions=True`는 무인 작업을 위한 선택이다. `reuse_thread_grants=True`로 특정 Task가 원래 대화에서 받은 허용을 재사용하게 할 수 있다. 하위 Agent의 질문을 막을 때는 `Subagent(..., refuse_questions=True)`를 쓴다.
 
 `await runtime.questions_for(thread, by=me)`로 승인 화면에 표시할 질문을 가져온다. `may_view_question(question, by)`는 열람을, `may_answer(question, answer, by)`는 실제 답변을 검사한다. 두 정책 모두 `def`와 `async def`를 지원한다. `question.origin`과 `ctx.origin`에는 원래 대화와 작업, 하위 Agent의 첫 Run ID와 위임 경로가 있다.
 
@@ -75,7 +92,7 @@ Agent를 해석하거나 문맥을 추가할 때 `start.team`으로 이 실행�
 
 ```python
 ref = pointer.run
-run = await runtime.run_handle(ref.thread_id, ref.run_id, root_run_id=ref.root_run_id)
+run = await runtime.run_handle(ref)
 same = await pointer.resolve(run, by=owner)
 links = await run.relations()
 predecessors = links.ancestors(run.run_id)
@@ -106,7 +123,7 @@ async def events(thread: str, request: Request, after: int | None = None) -> Str
 Skill, 출력 속도, 선행 Run을 지정하면서 구독을 열려면 `respond_with()`에 `AguiRunOptions`를 전달한다. 이미 구독이 열려 있으면 같은 옵션으로 `accept_agui_with()`를 호출해 실행 ID 목록만 받을 수 있다.
 
 ```python
-from stonetread import AguiRunOptions
+from stonetread.agui import AguiRunOptions
 
 options = AguiRunOptions(skills=["notice"])
 stream = await runtime.respond_with(thread, "guide", request, by=author, after=cursor, options=options)

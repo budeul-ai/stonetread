@@ -9,7 +9,8 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.responses import StreamingResponse
 
-from stonetread import SSE_HEADERS, Agent, MemoryStore, Runtime
+from stonetread import Agent, MemoryStore, Runtime
+from stonetread.agui import SSE_HEADERS
 from stonetread.testing import ScriptedProvider
 
 

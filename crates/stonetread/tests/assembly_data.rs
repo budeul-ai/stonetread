@@ -8,6 +8,10 @@ use std::{
     time::Duration,
 };
 use stonetread::{
+    Outcome, ResolveError, RunStart,
+    definition::{AgentLayer, AgentRead, AgentSource, RunDefinitionRead, StoredAgent},
+};
+use stonetread::{
     Toolset,
     prelude::*,
     testing::{ScriptedProvider, run_start},
@@ -118,7 +122,7 @@ async fn only_one_assembly_can_read_the_original_and_policy_still_runs() -> anyh
             }
             Ok(())
         })
-        .agent_layer(|start, _| async move {
+        .source_layer(|start, _| async move {
             original(&start)?;
             let mut layer = AgentLayer::new();
             if start.agent() == "changed" {
@@ -130,7 +134,10 @@ async fn only_one_assembly_can_read_the_original_and_policy_still_runs() -> anyh
             }
             Ok(layer)
         })
-        .hook_timeout(Duration::from_secs(3))
+        .limits(stonetread::ExecutionLimits {
+            hook_timeout: Some(Duration::from_secs(3)),
+            ..stonetread::ExecutionLimits::default()
+        })
         .build()
         .await?;
     let run = async |name: &'static str| -> anyhow::Result<RunResult> {
@@ -155,7 +162,7 @@ async fn only_one_assembly_can_read_the_original_and_policy_still_runs() -> anyh
         }
     })
     .await?;
-    rt.cancel(&handle.run_ref()).await?;
+    handle.cancel().await?;
     assert!(matches!(handle.wait().await?.outcome, Outcome::Cancelled));
     model.assert_done();
     rt.shutdown().await;

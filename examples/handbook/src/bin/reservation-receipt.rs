@@ -7,8 +7,12 @@ use serde_json::json;
 use stonetread::prelude::*;
 use stonetread::testing::ScriptedProvider;
 use stonetread::{
-    RetryAccess, RetryTarget, Store, ToolCallStatus, ToolObservation, Toolset, ToolsetCall,
-    ToolsetCallError, ToolsetListing, ToolsetOutput, ToolsetTool,
+    CallOrigin, QuestionKind, RunStart, TaskStatus, ToolCallId, ToolEffect, ToolTarget,
+    callbacks::BoxFuture, store::MysqlStore,
+};
+use stonetread::{
+    RetryAccess, Store, ToolCallStatus, Toolset, ToolsetCall, ToolsetCallError, ToolsetListing,
+    ToolsetOutput, ToolsetTool, store::RetryTarget, store::ToolObservation,
 };
 
 const CALENDAR: &str = "gallery-calendar";
@@ -131,7 +135,13 @@ async fn main() -> Result<()> {
         .build()
         .await?;
     let task = rt
-        .start_task(&thread, "desk", &calendar.visitor, "visit", "Reserve Maple")
+        .start_task(TaskRequest::new(
+            &thread,
+            "desk",
+            &calendar.visitor,
+            "visit",
+            "Reserve Maple",
+        ))
         .await?;
     let q = task
         .wait_for_questions(&calendar.owner)

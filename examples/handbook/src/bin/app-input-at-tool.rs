@@ -1,5 +1,6 @@
 use serde_json::json;
 use std::time::Duration;
+use stonetread::Outcome;
 use stonetread::prelude::*;
 use stonetread::testing::ScriptedProvider;
 use stonetread::tools;
@@ -65,7 +66,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .build()?,
         )
         .data(building.clone())
-        .flush_interval(Duration::from_millis(1))
+        .worker(stonetread::WorkerSettings {
+            flush_interval: Duration::from_millis(1),
+            ..stonetread::WorkerSettings::default()
+        })
         .build()
         .await?;
     let thread = ThreadId::generate();

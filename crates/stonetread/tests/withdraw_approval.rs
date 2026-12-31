@@ -7,6 +7,11 @@ use std::time::Duration;
 use stonetread::prelude::*;
 use stonetread::testing::{Reply, ScriptedProvider, ScriptedToolset};
 use stonetread::{ErrorCode, QuestionStatus, Store, ToolCallStatus};
+use stonetread::{
+    GrantQuery, NewGrant, PendingQuestion, RunStatus, TaskStatus, ToolEffect, ToolInvocation,
+    ToolOutcomeReason,
+    dispatch::{DispatchPlan, DispatchStatus},
+};
 use stonetread_store::testing::TestDatabase;
 
 const PRIVATE: &str = "folio-unavailable-1729";
@@ -46,7 +51,10 @@ async fn host(
     Runtime::builder()
         .store(store)
         .model_provider(model.clone())
-        .flush_interval(Duration::from_millis(3))
+        .worker(stonetread::WorkerSettings {
+            flush_interval: Duration::from_millis(3),
+            ..stonetread::WorkerSettings::default()
+        })
         .delegated_approvals(true)
         .agent(
             Agent::builder("desk")
@@ -86,28 +94,31 @@ async fn original(
 }
 
 async fn stale_cards(rt: &Runtime, run: &RunRef, q: &PendingQuestion) -> anyhow::Result<()> {
+    let handle = rt.run_handle(run).await?;
     let mut stale = q.clone();
     stale.account_owner = Some(reader());
-    assert!(!rt.withdraw_approval(run, &stale).await?);
+    assert!(!handle.withdraw_approval(&stale).await?);
     let mut stale = q.clone();
     stale.account = Some("new-collection".into());
-    assert!(!rt.withdraw_approval(run, &stale).await?);
+    assert!(!handle.withdraw_approval(&stale).await?);
     let mut stale = q.clone();
     stale.arguments = Some("{}".into());
-    assert!(!rt.withdraw_approval(run, &stale).await?);
+    assert!(!handle.withdraw_approval(&stale).await?);
     let mut stale = q.clone();
     stale.requested_by = Some(owner());
-    assert!(!rt.withdraw_approval(run, &stale).await?);
+    assert!(!handle.withdraw_approval(&stale).await?);
     let mut stale = q.clone();
     stale.origin.thread = Some(ThreadId::generate());
-    assert!(!rt.withdraw_approval(run, &stale).await?);
+    assert!(!handle.withdraw_approval(&stale).await?);
     assert!(
-        !rt.withdraw_approval(&RunRef::new(&run.scope, "other"), q)
-            .await?
+        rt.run_handle(&RunRef::new(&run.scope, "other"))
+            .await
+            .is_err()
     );
     assert!(
-        !rt.withdraw_approval(&RunRef::new(ThreadId::generate(), &run.run_id), q)
-            .await?
+        rt.run_handle(&RunRef::new(ThreadId::generate(), &run.run_id))
+            .await
+            .is_err()
     );
     Ok(())
 }
@@ -121,7 +132,7 @@ async fn restart(store: Arc<dyn Store>, peer: Arc<dyn Store>) -> anyhow::Result<
     let run = handle.run_ref();
     stale_cards(&rt, &run, first).await?;
     assert_eq!(rt.questions_for(&thread, &owner()).await?.len(), 2);
-    assert!(rt.withdraw_approval(&run, first).await?);
+    assert!(handle.withdraw_approval(first).await?);
     assert_eq!(
         rt.questions_for(&thread, &owner()).await?,
         std::slice::from_ref(second)
@@ -134,14 +145,16 @@ async fn restart(store: Arc<dyn Store>, peer: Arc<dyn Store>) -> anyhow::Result<
     assert_eq!(pending.status, ToolCallStatus::Denied);
     assert_eq!(pending.reason, Some(ToolOutcomeReason::PolicyDenied));
     assert_eq!(
-        rt.answer_run(&run, [Answer::approve(&first.id)], &owner())
+        handle
+            .answer([Answer::approve(&first.id)], &owner())
             .await
             .unwrap_err()
             .code(),
         ErrorCode::QuestionNotPending
     );
     assert!(
-        rt.answer_run(&run, [Answer::approve(&second.id)], &reader())
+        handle
+            .answer([Answer::approve(&second.id)], &reader())
             .await
             .is_err()
     );
@@ -154,37 +167,37 @@ async fn restart(store: Arc<dyn Store>, peer: Arc<dyn Store>) -> anyhow::Result<
         .first_continuation(&run.scope, &first.agent, &run.run_id)
         .await?
         .unwrap();
+    drop(handle);
     rt.shutdown().await;
     let rt = host(peer.clone(), &model, &set).await?;
-    assert!(rt.withdraw_approval(&run, first).await?);
+    let reopened = rt.run_handle(&run).await?;
+    assert!(reopened.withdraw_approval(first).await?);
     assert_eq!(
         rt.questions_for(&thread, &owner()).await?,
         std::slice::from_ref(second)
     );
     // The first answer reserved a run, but the second is still open.
-    assert_eq!(
-        rt.run_progress(&run, &reader()).await?.current.run_ref(),
-        run
-    );
+    assert_eq!(reopened.progress(&reader()).await?.current.run_ref(), run);
     let reserved = rt
-        .run_progress(&RunRef::new(&thread, &candidate), &reader())
+        .run_handle(&RunRef::new(&thread, &candidate))
+        .await?
+        .progress(&reader())
         .await?;
     assert_eq!(reserved.origin, run);
     assert_eq!(reserved.current.run_ref(), run);
-    let resumed = rt
-        .answer_run(&run, [Answer::approve(&second.id)], &owner())
+    let resumed = reopened
+        .answer([Answer::approve(&second.id)], &owner())
         .await?;
     assert_eq!(resumed.run_id, candidate);
     assert_eq!(resumed.wait().await?.text(), "One item released");
     assert_eq!(
-        rt.run_progress(&run, &reader()).await?.current.run_id,
+        reopened.progress(&reader()).await?.current.run_id,
         candidate
     );
     assert_eq!(set.calls().len(), 1);
     assert_eq!(set.calls()[0].arguments, json!({"id":OPEN}));
-    assert!(rt.withdraw_approval(&run, first).await?);
-    assert!(!rt.withdraw_approval(&run, second).await?);
-    let reopened = rt.run_handle(&run).await?;
+    assert!(reopened.withdraw_approval(first).await?);
+    assert!(!reopened.withdraw_approval(second).await?);
     let blocked = reopened.tool_call(id).await?.unwrap();
     assert_eq!(blocked.reason, Some(ToolOutcomeReason::PolicyDenied));
     assert!(reopened.tool_result(id, Some(&reader())).await?.is_none());
@@ -244,14 +257,20 @@ async fn delegated(store: Arc<dyn Store>, peer: Arc<dyn Store>) -> anyhow::Resul
     let thread = ThreadId::generate();
     let rt = host(store, &model, &set).await?;
     let task = rt
-        .start_task(&thread, "desk", &reader(), "release", "Issue copies")
+        .start_task(stonetread::TaskRequest::new(
+            &thread,
+            "desk",
+            &reader(),
+            "release",
+            "Issue copies",
+        ))
         .await?;
     let offered = tokio::time::timeout(Duration::from_secs(15), task.wait_for_questions(&owner()))
         .await??
         .unwrap();
     let (first, second) = cards(&offered);
     let run = RunRef::standalone_child(task.snapshot().await?.instance_id, &first.run_id);
-    assert!(rt.withdraw_approval(&run, first).await?);
+    assert!(rt.run_handle(&run).await?.withdraw_approval(first).await?);
     assert_eq!(
         rt.questions_for(&thread, &owner()).await?,
         std::slice::from_ref(second)
@@ -262,7 +281,7 @@ async fn delegated(store: Arc<dyn Store>, peer: Arc<dyn Store>) -> anyhow::Resul
     rt.shutdown().await;
     let rt = host(peer, &model, &set).await?;
     let task = rt.task_handle(&thread, &id).await?;
-    assert!(rt.withdraw_approval(&run, first).await?);
+    assert!(rt.run_handle(&run).await?.withdraw_approval(first).await?);
     rt.answer(&thread, [Answer::approve(&second.id)], &owner())
         .await?;
     let done = tokio::time::timeout(Duration::from_secs(15), task.wait()).await??;
@@ -322,22 +341,28 @@ async fn race(store: Arc<dyn Store>, peer: Arc<dyn Store>) -> anyhow::Result<()>
     let run = handle.run_ref();
     let curator = owner();
     blocked.store(true, Ordering::SeqCst);
+    let peer = remote.run_handle(&run).await?;
     let (approval, withdrawal) = tokio::join!(
-        remote.answer_run(&run, [Answer::approve(&first.id)], &curator),
-        rt.withdraw_approval(&run, first)
+        peer.answer([Answer::approve(&first.id)], &curator),
+        handle.withdraw_approval(first)
     );
     let withdrawn = withdrawal?;
     assert_ne!(withdrawn, approval.is_ok());
     if let Err(error) = approval {
         assert_eq!(error.code(), ErrorCode::QuestionNotPending);
     }
-    assert_eq!(rt.withdraw_approval(&run, first).await?, withdrawn);
+    assert_eq!(
+        rt.run_handle(&run).await?.withdraw_approval(first).await?,
+        withdrawn
+    );
     assert_eq!(
         rt.questions_for(&thread, &curator).await?,
         std::slice::from_ref(second)
     );
     let next = remote
-        .answer_run(&run, [Answer::approve(&second.id)], &curator)
+        .run_handle(&run)
+        .await?
+        .answer([Answer::approve(&second.id)], &curator)
         .await?;
     tokio::time::timeout(Duration::from_secs(15), next.wait()).await??;
     assert_eq!(set.calls().len(), 1);
@@ -386,13 +411,14 @@ async fn an_approval_only_dispatch_can_resume_after_both_policies_change() -> an
     let offered = rt.questions_for(&thread, &owner()).await?;
     let (first, second) = cards(&offered);
     let run = RunRef::new(&thread, &first.run_id);
+    let handle = rt.run_handle(&run).await?;
     let (a, b) = tokio::join!(
-        rt.withdraw_approval(&run, first),
-        rt.withdraw_approval(&run, first)
+        handle.withdraw_approval(first),
+        handle.withdraw_approval(first)
     );
     assert!(a? && b?);
     assert_eq!(job.snapshot().await?.status, DispatchStatus::WaitingInput);
-    assert!(rt.withdraw_approval(&run, second).await?);
+    assert!(rt.run_handle(&run).await?.withdraw_approval(second).await?);
     let done = tokio::time::timeout(Duration::from_secs(15), job.wait()).await??;
     assert_eq!(done.status, DispatchStatus::Succeeded);
     assert_eq!(set.calls().len(), 0);
@@ -434,7 +460,12 @@ async fn a_fixed_approval_can_close_without_a_model_or_personal_decision() -> an
     handle.wait().await?;
     let pending = rt.tool_invocation(request.root_id(), &owner()).await?;
     let expected = pending.question.unwrap();
-    assert!(rt.withdraw_approval(&pending.run, &expected).await?);
+    assert!(
+        rt.run_handle(&pending.run)
+            .await?
+            .withdraw_approval(&expected)
+            .await?
+    );
     let next = store
         .first_continuation(&pending.run.scope, &expected.agent, &pending.run.run_id)
         .await?
@@ -454,7 +485,12 @@ async fn a_fixed_approval_can_close_without_a_model_or_personal_decision() -> an
             .await
             .is_err()
     );
-    assert!(rt.withdraw_approval(&pending.run, &expected).await?);
+    assert!(
+        rt.run_handle(&pending.run)
+            .await?
+            .withdraw_approval(&expected)
+            .await?
+    );
     rt.invoke_tool(request).await?.wait().await?;
     assert_eq!(set.calls().len(), 0);
     rt.shutdown().await;
@@ -543,15 +579,28 @@ async fn the_last_withdrawal_survives_a_lost_reply_and_worker_handoff() -> anyho
     let (first, second) = cards(&offered);
     let run = handle.run_ref();
     let next = rt
-        .answer_run(&run, [Answer::approve(&second.id)], &owner())
+        .run_handle(&run)
+        .await?
+        .answer([Answer::approve(&second.id)], &owner())
         .await?;
     assert_eq!(next.current_status().await?, RunStatus::Queued);
-    let error = rt.withdraw_approval(&run, first).await.unwrap_err();
+    let error = rt
+        .run_handle(&run)
+        .await?
+        .withdraw_approval(first)
+        .await
+        .unwrap_err();
     assert_eq!(error.code(), ErrorCode::StoreFailed);
     assert!(!error.to_string().contains(PRIVATE));
     rt.test_control().kill().await;
     let recovered = host(store.clone(), &model, &set).await?;
-    assert!(recovered.withdraw_approval(&run, first).await?);
+    assert!(
+        recovered
+            .run_handle(&run)
+            .await?
+            .withdraw_approval(first)
+            .await?
+    );
     recovered.test_control().tick_sweep().await;
     let continuation = recovered.run_handle(&next.run_ref()).await?;
     tokio::time::timeout(Duration::from_secs(15), continuation.wait()).await??;
@@ -593,10 +642,16 @@ fn timed_host(
     Runtime::builder()
         .store(backend)
         .clock(clock.clone())
-        .operation_timeout(Duration::from_secs(60))
-        .question_timeout(Duration::from_mins(5))
-        .lease_duration(Duration::from_mins(10))
-        .flush_interval(Duration::from_millis(3))
+        .worker(stonetread::WorkerSettings {
+            lease_duration: Duration::from_mins(10),
+            flush_interval: Duration::from_millis(3),
+            ..stonetread::WorkerSettings::default()
+        })
+        .limits(stonetread::ExecutionLimits {
+            operation_timeout: Some(Duration::from_secs(60)),
+            question_timeout: Some(Duration::from_mins(5)),
+            ..stonetread::ExecutionLimits::default()
+        })
         .delegated_approvals(true)
         .model_provider(model.clone())
         .agent(
@@ -639,7 +694,10 @@ async fn unobserved_pause(
         TaskOptions::new()
     };
     let task = first
-        .start_task_with(&thread, "desk", &reader(), "late", "Issue folios", options)
+        .start_task(
+            stonetread::TaskRequest::new(&thread, "desk", &reader(), "late", "Issue folios")
+                .options(options),
+        )
         .await?;
     pause.entered().await;
     let id = task.id();
@@ -666,9 +724,10 @@ async fn unobserved_pause(
     let now = peer.now().await?;
     assert!(i128::from(job["deadline"].as_i64().unwrap()) * 1_000_000 < now.unix_timestamp_nanos());
     let second = build(peer.clone()).manual_ticks().build().await?;
+    let paused = second.run_handle(&run).await?;
     if capped {
         assert!(held.expires_at.is_some_and(|at| at <= now));
-        assert!(!second.withdraw_approval(&run, held).await?);
+        assert!(!paused.withdraw_approval(held).await?);
         assert!(
             peer.first_continuation(&run.scope, &held.agent, &run.run_id)
                 .await?
@@ -681,15 +740,16 @@ async fn unobserved_pause(
     assert!(held.expires_at.is_some_and(|at| at > now));
     let mut stale = held.clone();
     stale.arguments = Some("{}".into());
-    assert!(!second.withdraw_approval(&run, &stale).await?);
+    assert!(!paused.withdraw_approval(&stale).await?);
     assert_eq!(teams.team(id).await?.unwrap().version, before.version);
-    assert!(second.withdraw_approval(&run, held).await?);
+    assert!(paused.withdraw_approval(held).await?);
     let settled = teams.team(id).await?.unwrap();
     assert!(settled.state["jobs"][id]["pauses"]["since"].is_number());
-    assert!(second.withdraw_approval(&run, held).await?);
+    assert!(paused.withdraw_approval(held).await?);
     assert_eq!(teams.team(id).await?.unwrap().version, settled.version);
     second.shutdown().await;
     let rt = build(peer).build().await?;
+    let reopened = rt.run_handle(&run).await?;
     assert_eq!(
         rt.questions_for(&thread, &owner()).await?,
         std::slice::from_ref(open)
@@ -698,8 +758,8 @@ async fn unobserved_pause(
         .await?;
     let finished = rt.task_handle(&thread, id).await?.wait().await?;
     assert_eq!(finished.status, TaskStatus::Completed);
-    assert!(rt.withdraw_approval(&run, held).await?);
-    assert!(!rt.withdraw_approval(&run, open).await?);
+    assert!(reopened.withdraw_approval(held).await?);
+    assert!(!reopened.withdraw_approval(open).await?);
     assert_eq!(set.calls().len(), 1);
     assert_eq!(set.calls()[0].arguments, json!({"id": OPEN}));
     rt.shutdown().await;

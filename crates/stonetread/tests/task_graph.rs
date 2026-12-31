@@ -5,7 +5,11 @@ use std::time::Duration;
 
 use stonetread::prelude::*;
 use stonetread::testing::{Pause, Reply, ScriptedProvider};
-use stonetread::{TaskAction as A, TaskObservation as O, TaskStatus as S};
+use stonetread::{
+    QuestionKind, TaskSnapshot,
+    task::{TaskGraph, TaskNode, TaskPlan},
+};
+use stonetread::{TaskStatus as S, task::TaskAction as A, task::TaskObservation as O};
 
 fn fork() -> TaskGraph {
     TaskGraph::new([
@@ -373,7 +377,10 @@ async fn host(store: MemoryStore, model: &ScriptedProvider) -> Runtime {
     Runtime::builder()
         .store(store)
         .model_provider(model.clone())
-        .flush_interval(Duration::from_millis(2))
+        .worker(stonetread::WorkerSettings {
+            flush_interval: Duration::from_millis(2),
+            ..stonetread::WorkerSettings::default()
+        })
         .agent(
             Agent::builder("worker")
                 .model("scripted:worker")
@@ -435,9 +442,12 @@ async fn recover() {
         let options = options.clone();
         let (thread, by, rt) = (thread.clone(), by.clone(), rt.clone());
         async move {
-            rt.start_task_with(&thread, "worker", &by, "stable-1", "First", options)
-                .await
-                .unwrap()
+            rt.start_task(
+                stonetread::TaskRequest::new(&thread, "worker", &by, "stable-1", "First")
+                    .options(options),
+            )
+            .await
+            .unwrap()
         }
     };
     let first = submit(&origin).await;
@@ -465,7 +475,10 @@ async fn recover() {
         .unwrap();
     assert_eq!(actions(&plan), [A::Settled, A::Start]);
     let second = resumed
-        .start_task_with(&thread, "worker", &by, "stable-2", "Second", options)
+        .start_task(
+            stonetread::TaskRequest::new(&thread, "worker", &by, "stable-2", "Second")
+                .options(options),
+        )
         .await
         .unwrap();
     paused.entered().await;
@@ -536,7 +549,13 @@ async fn restores_exclusive_key_while_approval_is_pending() {
         let by = Author::user("owner");
         let initial = open().await.unwrap();
         let task = initial
-            .start_task(&thread, "operator", &by, "batch-1", "Scan cover")
+            .start_task(stonetread::TaskRequest::new(
+                &thread,
+                "operator",
+                &by,
+                "batch-1",
+                "Scan cover",
+            ))
             .await
             .unwrap();
         let questions = task.wait_for_questions(&by).await.unwrap().unwrap();

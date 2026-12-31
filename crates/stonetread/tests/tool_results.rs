@@ -10,6 +10,10 @@ use std::{
 };
 use stonetread::prelude::*;
 use stonetread::testing::{Pause, Reply, ScriptedProvider, ScriptedToolset};
+use stonetread::{
+    ClientToolResult, RunRelations, StoredMessage, TaskStatus, ToolEffect, ToolOutcomeReason,
+    ToolResultRef, dispatch::DispatchPlan, task::TaskToolOutcome,
+};
 use stonetread::{IntoStore, Role, RunsOn, ToolCallStatus};
 use stonetread_store::testing::TestDatabase;
 
@@ -37,7 +41,10 @@ fn host(
     Runtime::builder()
         .store(store.clone())
         .model_provider(model.clone())
-        .flush_interval(Duration::from_millis(2))
+        .worker(stonetread::WorkerSettings {
+            flush_interval: Duration::from_millis(2),
+            ..stonetread::WorkerSettings::default()
+        })
         .delegated_approvals(true)
         .agent(
             Agent::builder("desk")
@@ -86,7 +93,9 @@ async fn restart(
     let thread = ThreadId::generate();
     let owner = Author::user("desk-user");
     let task = rt
-        .start_task(&thread, "desk", &owner, "batch", "Reserve")
+        .start_task(TaskRequest::new(
+            &thread, "desk", &owner, "batch", "Reserve",
+        ))
         .await?;
     let pending = tokio::time::timeout(Duration::from_secs(15), task.wait_for_questions(&owner))
         .await??
@@ -257,7 +266,13 @@ async fn unknown_is_not_a_successful_response() -> anyhow::Result<()> {
         .await?;
     let owner = Author::user("desk-user");
     let task = rt
-        .start_task(&ThreadId::generate(), "desk", &owner, "lost", "Notify")
+        .start_task(TaskRequest::new(
+            &ThreadId::generate(),
+            "desk",
+            &owner,
+            "lost",
+            "Notify",
+        ))
         .await?;
     task.wait().await?;
     let entry = task.tool_outcomes(&owner).await?.remove(0);
@@ -405,7 +420,7 @@ async fn toolset_membership_is_pinned_and_a_second_task_cannot_claim_the_call() 
     let owner = Author::user("staff");
     let thread = ThreadId::generate();
     let first = rt
-        .start_task(&thread, "desk", &owner, "one", "Find")
+        .start_task(TaskRequest::new(&thread, "desk", &owner, "one", "Find"))
         .await?;
     first.wait().await?;
     let entry = first.tool_outcomes(&owner).await?.remove(0);
@@ -419,7 +434,7 @@ async fn toolset_membership_is_pinned_and_a_second_task_cannot_claim_the_call() 
     assert!(!format!("{sent:?}").contains("private-account"));
     assert_eq!(sent.connection.unwrap().id(), "private-account");
     let second = rt
-        .start_task(&thread, "desk", &owner, "two", "Other")
+        .start_task(TaskRequest::new(&thread, "desk", &owner, "two", "Other"))
         .await?;
     second.wait().await?;
     assert!(second.tool_dispatch(&owner, &entry).await.is_err());
@@ -491,9 +506,8 @@ async fn a_reused_journal_does_not_give_the_followup_access_to_the_earlier_call(
         .await?;
     let thread = ThreadId::generate();
     let owner = Author::user("staff");
-    let root = rt
-        .start_task(&thread, "lead", &owner, "batch", "Find the copy twice")
-        .await?;
+    let request = TaskRequest::new(&thread, "lead", &owner, "batch", "Find the copy twice");
+    let root = rt.start_task(request).await?;
     tokio::time::timeout(Duration::from_secs(15), hold.entered()).await?;
     let first = rt
         .tasks(&thread)

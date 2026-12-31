@@ -66,7 +66,7 @@ fn expiring(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_sweep_starts_a_run_that_could_not_start_when_it_was_asked_for() {
     let h = Setup::new(2)
-        .engine_settings(0, |settings| settings.max_concurrent_runs = 1)
+        .engine_settings(0, |settings| settings.worker.max_concurrent_runs = 1)
         .memory()
         .await;
     let (_busy, hold) = held(&h, 0, &thread("t0"), "y").await;
@@ -82,7 +82,7 @@ async fn the_sweep_starts_a_run_that_could_not_start_when_it_was_asked_for() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn startable_runs_put_a_carrying_run_first() {
     let h = Setup::new(2)
-        .engine_settings(0, |settings| settings.max_concurrent_runs = 1)
+        .engine_settings(0, |settings| settings.worker.max_concurrent_runs = 1)
         .memory()
         .await;
     let t = thread("t");
@@ -308,7 +308,7 @@ async fn only_a_succeeded_finish_queues_a_reader() {
 #[tokio::test]
 async fn a_stalled_start_scan_does_not_block_expiry_or_the_observer_round() {
     let h = Setup::new(1)
-        .settings(|s| s.store_write_timeout = Duration::from_millis(50))
+        .settings(|s| s.worker.store_write_timeout = Duration::from_millis(50))
         .memory()
         .await;
     let t = thread("t");
@@ -340,7 +340,7 @@ async fn a_stalled_start_scan_does_not_block_expiry_or_the_observer_round() {
 #[tokio::test]
 async fn stalled_scans_leave_the_next_sweep_free_to_retry() {
     let h = Setup::new(1)
-        .settings(|s| s.store_write_timeout = Duration::from_millis(30))
+        .settings(|s| s.worker.store_write_timeout = Duration::from_millis(30))
         .memory()
         .await;
     let store = &h.a().store;
@@ -537,7 +537,7 @@ async fn the_sweep_prunes_events_older_than_a_day() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_sweep_on_two_engines_starts_takes_over_and_expires_once_each() {
     let Some(h) = Setup::new(3)
-        .engine_settings(0, |settings| settings.max_concurrent_runs = 1)
+        .engine_settings(0, |settings| settings.worker.max_concurrent_runs = 1)
         .on(Backend::Mysql)
         .await
     else {

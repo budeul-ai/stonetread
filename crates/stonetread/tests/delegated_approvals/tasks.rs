@@ -1,6 +1,10 @@
 //! Human decisions can race each other, a cancellation or a change of worker.
 use super::*;
 use stonetread::Usage;
+use stonetread::{
+    ErrorCode, QuestionKind, ToolOutcomeReason,
+    task::{TaskEvent, TaskInputKey, TaskInputStatus},
+};
 
 async fn mixed_decisions(app: App) {
     app.script(
@@ -64,10 +68,7 @@ async fn mixed_decisions(app: App) {
     assert_eq!(a.run_ref(), b.run_ref());
     let done = completed(&task).await;
     assert_eq!((done.input_tokens, done.output_tokens), (34, 6));
-    let usage = rt
-        .task_usage(&app.thread, task.id(), &app.user)
-        .await
-        .unwrap();
+    let usage = task.usage(&app.user).await.unwrap();
     assert_eq!(usage.run_ids, [approved.run_id.clone(), a.run_id]);
     assert_eq!(
         (usage.usage.input_tokens, usage.usage.output_tokens),
@@ -160,7 +161,13 @@ async fn concurrent_answers_on_two_workers(app: App) {
     assert_eq!(loser.unwrap_err().code(), ErrorCode::QuestionNotPending);
     completed(&task).await;
     assert_eq!(app.sent().len(), 1);
-    let usage = b.task_usage(thread, task.id(), by).await.unwrap();
+    let usage = b
+        .task_handle(thread, task.id())
+        .await
+        .unwrap()
+        .usage(by)
+        .await
+        .unwrap();
     assert_eq!(usage.run_ids, [q.run_id, continuation.run_id]);
     b.shutdown().await;
     app.finish(a).await;
@@ -210,7 +217,10 @@ async fn another_worker_resumes_stored_input(app: App) {
     app.script("mail", [send("input"), Reply::text("Sent")]);
     let old = app
         .builder(&app.store)
-        .operation_timeout(Duration::from_secs(120))
+        .limits(stonetread::ExecutionLimits {
+            operation_timeout: Some(Duration::from_secs(120)),
+            ..stonetread::ExecutionLimits::default()
+        })
         .build()
         .await
         .unwrap();
@@ -226,7 +236,10 @@ async fn another_worker_resumes_stored_input(app: App) {
     app.clock.advance(Duration::from_secs(7200));
     let rt = app
         .builder(&app.peer)
-        .operation_timeout(Duration::from_secs(120))
+        .limits(stonetread::ExecutionLimits {
+            operation_timeout: Some(Duration::from_secs(120)),
+            ..stonetread::ExecutionLimits::default()
+        })
         .build()
         .await
         .unwrap();
@@ -298,10 +311,7 @@ async fn steer_does_not_edit_the_approved_call(app: App) {
     assert_eq!(done.result.as_deref(), Some("Read the new request"));
     // The continuation performs the approved call, then yields to the mailbox
     // before asking the model. The next turn sees both the result and the note.
-    let usage = rt
-        .task_usage(&app.thread, task.id(), &app.user)
-        .await
-        .unwrap();
+    let usage = task.usage(&app.user).await.unwrap();
     assert_eq!(usage.run_ids.len(), 3);
     assert_eq!(usage.run_ids[0], q.run_id);
     assert_eq!(usage.run_ids[1], resumed.run_id);
@@ -331,7 +341,10 @@ async fn expiry_does_not_wait_for_the_sweeper(app: App) {
     let rt = app
         .builder(&app.store)
         .manual_ticks()
-        .question_timeout(Duration::from_secs(60))
+        .limits(stonetread::ExecutionLimits {
+            question_timeout: Some(Duration::from_secs(60)),
+            ..stonetread::ExecutionLimits::default()
+        })
         .build()
         .await
         .unwrap();
@@ -395,12 +408,21 @@ async fn waiting_parent_and_running_sibling_have_distinct_deadlines(app: App) {
                 .unwrap(),
         )
         .agent(agent("research").build().unwrap())
-        .operation_timeout(Duration::from_secs(120))
+        .limits(stonetread::ExecutionLimits {
+            operation_timeout: Some(Duration::from_secs(120)),
+            ..stonetread::ExecutionLimits::default()
+        })
         .build()
         .await
         .unwrap();
     let task = rt
-        .start_task(&app.thread, "lead", &app.user, "root", "Work")
+        .start_task(stonetread::TaskRequest::new(
+            &app.thread,
+            "lead",
+            &app.user,
+            "root",
+            "Work",
+        ))
         .await
         .unwrap();
     let q = app.question(&task).await;
@@ -471,7 +493,13 @@ async fn lost_worker(app: App, cancel: bool) {
         .await
         .unwrap();
     let original = old
-        .start_task(&app.thread, "news", &app.user, "publish", "Publish")
+        .start_task(stonetread::TaskRequest::new(
+            &app.thread,
+            "news",
+            &app.user,
+            "publish",
+            "Publish",
+        ))
         .await
         .unwrap();
     let first = app.question(&original).await;
@@ -516,8 +544,11 @@ async fn delayed_sweep_cannot_extend_an_expired_question(app: App) {
     let rt = app
         .builder(&app.store)
         .manual_ticks()
-        .operation_timeout(Duration::from_secs(60))
-        .question_timeout(Duration::from_secs(10))
+        .limits(stonetread::ExecutionLimits {
+            operation_timeout: Some(Duration::from_secs(60)),
+            question_timeout: Some(Duration::from_secs(10)),
+            ..stonetread::ExecutionLimits::default()
+        })
         .build()
         .await
         .unwrap();

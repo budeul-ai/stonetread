@@ -8,9 +8,9 @@ from typing import Any
 
 import pytest
 
-from stonetread import (
-    Agent, AguiRunOptions, InvalidArgumentError, InvalidIdError, MemoryStore, Runtime, ThreadSnapshot, tool,
-)
+from stonetread import ExecutionLimits, WorkerSettings, Agent, MemoryStore, Runtime, tool
+from stonetread.agui import AguiRunOptions, ThreadSnapshot
+from stonetread.errors import InvalidArgumentError, InvalidIdError
 from stonetread.testing import Call, Pause, Reply, ScriptedProvider, Text
 from support.sse import events as sse_events
 
@@ -209,8 +209,8 @@ async def test_foreign_loop_cannot_take_or_close_an_open_response() -> None:
 async def test_versioned_post_keeps_the_sdk_run_identity_and_readiness() -> None:
     runtime = Runtime(
         store=MemoryStore(), model_providers=[ScriptedProvider([Text("hello")])],
-        agents=[Agent("a", model="scripted")], store_write_timeout=5, store_retry_for=2,
-        max_parallel_tools=2, retired_observers=["old-feed"],
+        agents=[Agent("a", model="scripted")], worker=WorkerSettings(store_write_timeout=5, store_retry_for=2),
+        limits=ExecutionLimits(max_parallel_tools=2), retired_observers=["old-feed"],
     )
     assert not runtime.is_ready()
     async with runtime:

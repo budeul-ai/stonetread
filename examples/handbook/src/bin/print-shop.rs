@@ -3,6 +3,11 @@
 use std::time::Duration;
 use stonetread::prelude::*;
 use stonetread::testing::{Pause, Reply, ScriptedProvider};
+use stonetread::{
+    FinishedTask, ObserverError, TaskObserver, TaskStatus,
+    callbacks::BoxFuture,
+    task::{TaskAction, TaskGraph, TaskNode, TaskObservation, TaskPlan},
+};
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -57,7 +62,10 @@ async fn process_order() -> anyhow::Result<()> {
         .task_observer("receipts", receipts.clone())
         .store(MemoryStore::new())
         .model_provider(model.clone())
-        .max_concurrent_runs(2)
+        .worker(stonetread::WorkerSettings {
+            max_concurrent_runs: 2,
+            ..stonetread::WorkerSettings::default()
+        })
         .agent(
             Agent::builder("shop")
                 .model("scripted")
@@ -73,17 +81,23 @@ async fn process_order() -> anyhow::Result<()> {
     state[0].1 = TaskObservation::reserved();
     state[2].1 = TaskObservation::reserved();
     let map = runtime
-        .start_task(&thread, "shop", &owner, "order-7-map", "Scan the map.")
+        .start_task(TaskRequest::new(
+            &thread,
+            "shop",
+            &owner,
+            "order-7-map",
+            "Scan the map.",
+        ))
         .await?;
     pause.entered().await;
     let labels = runtime
-        .start_task(
+        .start_task(TaskRequest::new(
             &thread,
             "shop",
             &owner,
             "order-7-labels",
             "Print the labels.",
-        )
+        ))
         .await?;
     let printed = labels.wait().await?;
     assert_eq!(printed.status, TaskStatus::Completed);
@@ -108,7 +122,13 @@ async fn process_order() -> anyhow::Result<()> {
     assert_eq!(actions(&next), [Settled, Start, Settled, Settled]);
     state[1].1 = TaskObservation::reserved();
     let photo = runtime
-        .start_task(&thread, "shop", &owner, "order-7-photo", "Scan the photo.")
+        .start_task(TaskRequest::new(
+            &thread,
+            "shop",
+            &owner,
+            "order-7-photo",
+            "Scan the photo.",
+        ))
         .await?;
     let scanned = photo.wait().await?;
     assert_eq!(scanned.status, TaskStatus::Completed);

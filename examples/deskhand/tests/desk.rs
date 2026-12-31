@@ -9,6 +9,9 @@ use deskhand::shop::Shop;
 use serde_json::json;
 use stonetread::prelude::*;
 use stonetread::testing::{Reply, ScriptedProvider, observers_delivered};
+use stonetread::{
+    ClientToolResult, ErrorCode, ModelSpec, Outcome, QuestionId, Remember, Subscribe,
+};
 
 fn config() -> DeskConfig {
     DeskConfig {
@@ -23,7 +26,10 @@ async fn desk(model: &ScriptedProvider, shop: &Shop) -> anyhow::Result<Runtime> 
     Ok(deskhand::desk_builder(shop.clone(), config(), "test")
         .store(MemoryStore::new())
         .model_provider(model.clone())
-        .flush_interval(Duration::from_millis(1))
+        .worker(stonetread::WorkerSettings {
+            flush_interval: Duration::from_millis(1),
+            ..stonetread::WorkerSettings::default()
+        })
         .build()
         .await?)
 }
@@ -647,7 +653,10 @@ async fn support_calling_ops_hands_the_work_over() -> anyhow::Result<()> {
     )
     .store(MemoryStore::new())
     .model_provider(model.clone())
-    .flush_interval(Duration::from_millis(1))
+    .worker(stonetread::WorkerSettings {
+        flush_interval: Duration::from_millis(1),
+        ..stonetread::WorkerSettings::default()
+    })
     .build()
     .await?;
     let t = thread(&shop, &["user:alice"]).await;
@@ -736,7 +745,10 @@ async fn the_directive_model_follows_a_script() -> anyhow::Result<()> {
     )
     .store(MemoryStore::new())
     .model_provider(DirectiveModel::new("qwen", ModelSpec::new()))
-    .flush_interval(Duration::from_millis(1))
+    .worker(stonetread::WorkerSettings {
+        flush_interval: Duration::from_millis(1),
+        ..stonetread::WorkerSettings::default()
+    })
     .build()
     .await?;
     let t = thread(&shop, &["user:alice"]).await;

@@ -2,15 +2,18 @@
 //! resubmits the request or takes ownership of a different input.
 mod support;
 
-use RunTextEvent::{Delta, End, Finished, Start};
 use futures::TryStreamExt;
 use serde_json::json;
 use std::time::Duration;
+use stonetread::RunTextEvent::{Delta, End, Finished, Start};
 use stonetread::{
     ClockOffset, Store,
     model::ModelError,
     prelude::*,
     testing::{Pause, Reply, ScriptedProvider},
+};
+use stonetread::{
+    ErrorCode, ExecutionScope, Outcome, RunStatus, RunTextCursor, RunTextEvent, RunTextStream,
 };
 use stonetread_store::testing::TestDatabase;
 use tokio::time::timeout;
@@ -26,7 +29,10 @@ async fn host(
             "desk",
             vec![support::approval_tool("order")],
         ))
-        .flush_interval(Duration::from_millis(3))
+        .worker(stonetread::WorkerSettings {
+            flush_interval: Duration::from_millis(3),
+            ..stonetread::WorkerSettings::default()
+        })
         .build()
         .await
 }
@@ -248,7 +254,7 @@ async fn cancelled_and_failed() -> anyhow::Result<()> {
     let run = rt.run(request(&t, &by)).await?;
     timeout(Duration::from_secs(10), pause.entered()).await?;
     let stream = rt.subscribe_run_text(&t, &run.run_id, &by, None).await?;
-    rt.cancel(&run.run_ref()).await?;
+    run.cancel().await?;
     pause.release();
     let rows = collect(stream).await?;
     assert!(
@@ -533,7 +539,7 @@ async fn queued_cancellation() -> anyhow::Result<()> {
     timeout(Duration::from_secs(10), pause.entered()).await?;
     let second = rt.run(request(&t, &by)).await?;
     let stream = rt.subscribe_run_text(&t, &second.run_id, &by, None).await?;
-    rt.cancel(&second.run_ref()).await?;
+    second.cancel().await?;
     assert_eq!(
         collect(stream).await?,
         [Finished {

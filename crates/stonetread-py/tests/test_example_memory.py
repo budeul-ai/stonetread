@@ -10,8 +10,8 @@ from typing import Any
 import pytest
 
 from stonetread import (
+    WorkerSettings,
     Agent,
-    AgentNotFoundError,
     Compaction,
     ContextPolicy,
     MemoryStore,
@@ -20,6 +20,7 @@ from stonetread import (
     Runtime,
     SummaryPolicy,
 )
+from stonetread.errors import AgentNotFoundError
 from stonetread.testing import ScriptedProvider, Text, Call, observers_delivered
 
 from app.db import Db
@@ -46,7 +47,7 @@ async def runtime(db: Db, model: ScriptedProvider, **settings: Any) -> AsyncIter
         model_providers=[model],
         agent_resolver=Instances(db),
         data={"db": db},
-        flush_interval=0.001,
+        worker=WorkerSettings(flush_interval=0.001),
         **settings,
     ) as rt:
         yield rt
@@ -215,7 +216,7 @@ async def test_notices_are_given_once_per_agent() -> None:
         store=MemoryStore(),
         model_providers=[model],
         agents=[agent("x", "scripted:x"), agent("y", "scripted:y")],
-        flush_interval=0.001,
+        worker=WorkerSettings(flush_interval=0.001),
     ) as rt:
         for key in ["x", "y", "x", "y"]:
             run = await rt.run("t-1", key, messages=[Message.user("안녕", author="user:1")])

@@ -2,6 +2,7 @@
 use anyhow::{Result, ensure};
 use axum::{Json, Router, http::header, routing::post};
 use serde_json::{Value, json};
+use stonetread::Outcome;
 use stonetread::prelude::*;
 use stonetread::{OpenAiCompatible, ToolCapabilities, ToolLoading, ToolPolicy};
 

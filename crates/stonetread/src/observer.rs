@@ -18,7 +18,7 @@ use crate::runtime::{Inner, Runtime};
 /// An observer must not call [`Runtime::shutdown`]: the shutdown waits for the deliveries in
 /// flight, its own among them, until `shutdown_timeout`. A panic in the observer counts as a
 /// failed delivery. Retries use the same backoff and
-/// [retry period](crate::RuntimeBuilder::observer_retry_for) as a returned error.
+/// [retry period](crate::WorkerSettings::observer_retry_for) as a returned error.
 ///
 /// The future may borrow `self`, the Runtime and the run (`BoxFuture<'a, ..>`), so nothing has
 /// to be cloned. Three ways to write it:
@@ -26,7 +26,8 @@ use crate::runtime::{Inner, Runtime};
 /// ```no_run
 /// use std::sync::atomic::{AtomicUsize, Ordering};
 /// use stonetread::prelude::*;
-///
+/// use stonetread::{FinishedRun, ObserverError, RunObserver, callbacks::BoxFuture};
+/// ///
 /// // 1. Decides at once: a ready future.
 /// struct Count(AtomicUsize);
 /// impl RunObserver for Count {
@@ -36,7 +37,7 @@ use crate::runtime::{Inner, Runtime};
 ///         Box::pin(std::future::ready(Ok(())))
 ///     }
 /// }
-///
+/// ///
 /// // 2. An `async move` block that borrows what it is given.
 /// struct Next;
 /// impl RunObserver for Next {
@@ -48,7 +49,7 @@ use crate::runtime::{Inner, Runtime};
 ///         })
 ///     }
 /// }
-///
+/// ///
 /// // 3. An `async fn` method, boxed (examples/memory.md's `Feed`).
 /// struct Feed;
 /// impl Feed {

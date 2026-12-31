@@ -4,6 +4,9 @@ use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use stonetread::testing::ScriptedToolset;
 use stonetread::{Ask, RememberOffer};
+use stonetread::{
+    ErrorCode, Grant, GrantQuery, NewGrant, QuestionKind, ToolOutcomeReason, ToolTarget,
+};
 
 both!("stg_qa_resource"; lifecycle, scope, recheck, recovery, account_owner);
 
@@ -107,9 +110,12 @@ async fn task(app: &App, rt: &Runtime, id: &str, options: TaskOptions) -> TaskHa
         "records",
         [Reply::call("inspect", json!({})), Reply::text("done")],
     );
-    rt.start_task_with(&app.thread, "records", &app.user, id, "Inspect", options)
-        .await
-        .unwrap()
+    rt.start_task(
+        stonetread::TaskRequest::new(&app.thread, "records", &app.user, id, "Inspect")
+            .options(options),
+    )
+    .await
+    .unwrap()
 }
 
 async fn remember(app: &App, rt: &Runtime, id: &str) -> Grant {
@@ -275,7 +281,10 @@ async fn scope(app: App) {
     ] {
         app.script(agent, [Reply::call(tool, json!({})), Reply::text("done")]);
         let t = rt
-            .start_task_with(&thread, agent, &by, id, "Inspect", unattended())
+            .start_task(
+                stonetread::TaskRequest::new(&thread, agent, &by, id, "Inspect")
+                    .options(unattended()),
+            )
             .await
             .unwrap();
         completed(&t).await;
@@ -413,7 +422,10 @@ async fn account_owner(app: App) {
             [Reply::call("docs__get", json!({})), Reply::text("done")],
         );
         let task = rt
-            .start_task_with(&app.thread, "reader", &app.user, id, "Read", options())
+            .start_task(
+                stonetread::TaskRequest::new(&app.thread, "reader", &app.user, id, "Read")
+                    .options(options()),
+            )
             .await
             .unwrap();
         if id != "repeat" {

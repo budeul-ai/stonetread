@@ -12,6 +12,11 @@ use stonetread::model::ChatMessage;
 use stonetread::prelude::*;
 use stonetread::testing::{Pause, Reply, ScriptedProvider};
 use stonetread::{ClockOffset, Store, TaskHandle, TaskStatus};
+use stonetread::{
+    ContextAddition, ExecutionScope, Question, RunStart, RunStatus, SubagentContext,
+    callbacks::context_source_fn,
+    task::{TaskEvent, TaskInputKey, TaskInputStatus},
+};
 use stonetread_store::testing::TestDatabase;
 
 type Shared = Arc<dyn Store>;
@@ -30,7 +35,7 @@ async fn host(
     Runtime::builder()
         .store(store)
         .clock(clock.clone())
-        .flush_interval(Duration::from_millis(2))
+        .worker(crate::support::test_worker())
         .model_provider(model.clone())
         .agent(
             agent("lead")
@@ -54,9 +59,15 @@ async fn host(
 }
 
 async fn start(rt: &Runtime, thread: &ThreadId) -> TaskHandle {
-    rt.start_task(thread, "lead", &author(), "request-1", "Weekly digest")
-        .await
-        .unwrap()
+    rt.start_task(stonetread::TaskRequest::new(
+        thread,
+        "lead",
+        &author(),
+        "request-1",
+        "Weekly digest",
+    ))
+    .await
+    .unwrap()
 }
 
 fn spawn(agent: &str) -> Reply {
@@ -142,7 +153,13 @@ async fn progress_and_targeted_steering(store: Shared, clock: ClockOffset) {
 
     // The same user's other request runs now, independently of the waiting digest.
     let other = rt
-        .start_task(&thread, "quick", &author(), "calendar", "Tomorrow's agenda")
+        .start_task(stonetread::TaskRequest::new(
+            &thread,
+            "quick",
+            &author(),
+            "calendar",
+            "Tomorrow's agenda",
+        ))
         .await
         .unwrap();
     assert_eq!(
@@ -152,9 +169,15 @@ async fn progress_and_targeted_steering(store: Shared, clock: ClockOffset) {
     assert!(!model_input(&model, "quick", 0).contains("Weekly digest"));
     assert_eq!(start(&rt, &thread).await.id(), task.id());
     assert!(
-        rt.start_task(&thread, "lead", &author(), "request-1", "Different")
-            .await
-            .is_err()
+        rt.start_task(stonetread::TaskRequest::new(
+            &thread,
+            "lead",
+            &author(),
+            "request-1",
+            "Different"
+        ))
+        .await
+        .is_err()
     );
     assert!(
         rt.task_handle(&ThreadId::generate(), task.id())
@@ -257,7 +280,13 @@ async fn cancellation_is_scoped_to_the_tree(store: Shared, clock: ClockOffset) {
     pending.entered().await;
     waiting(&task).await;
     let other = rt
-        .start_task(&thread, "quick", &author(), "other", "Calendar")
+        .start_task(stonetread::TaskRequest::new(
+            &thread,
+            "quick",
+            &author(),
+            "other",
+            "Calendar",
+        ))
         .await
         .unwrap();
     other_pending.entered().await;
@@ -407,7 +436,13 @@ async fn peer_messages_stay_in_their_team(store: Shared, clock: ClockOffset) {
         let thread = ThreadId::generate();
         let task = start(&rt, &thread).await;
         let other = rt
-            .start_task(&thread, "quick", &author(), "other", "Another task.")
+            .start_task(stonetread::TaskRequest::new(
+                &thread,
+                "quick",
+                &author(),
+                "other",
+                "Another task.",
+            ))
             .await
             .unwrap();
         sender.entered().await;
@@ -688,7 +723,13 @@ async fn cancel_from_a_runtime_without_a_team_lead(store: Shared, clock: ClockOf
         TaskStatus::Cancelled
     );
     let next = owner
-        .start_task(&thread, "quick", &author(), "new", "Independent.")
+        .start_task(stonetread::TaskRequest::new(
+            &thread,
+            "quick",
+            &author(),
+            "new",
+            "Independent.",
+        ))
         .await
         .unwrap();
     assert_eq!(
@@ -878,7 +919,7 @@ async fn worker_cannot_prompt_a_human(store: Shared, clock: ClockOffset) {
         .store(store.clone())
         .clock(clock)
         .model_provider(model.clone())
-        .flush_interval(Duration::from_millis(2))
+        .worker(crate::support::test_worker())
         .agent(
             Agent::builder("lead")
                 .model("scripted:lead")
@@ -1023,7 +1064,7 @@ async fn conversation_and_retirement(store: Shared, clock: ClockOffset) {
     let rt = Runtime::builder()
         .store(store)
         .clock(clock)
-        .flush_interval(Duration::from_millis(2))
+        .worker(crate::support::test_worker())
         .model_provider(model.clone())
         .agent(
             Agent::builder("lead")
@@ -1091,7 +1132,7 @@ async fn chat_host(store: Shared, clock: ClockOffset, model: &ScriptedProvider) 
         .store(store)
         .clock(clock)
         .model_provider(model.clone())
-        .flush_interval(Duration::from_millis(2))
+        .worker(crate::support::test_worker())
         .agent(
             Agent::builder("chat")
                 .model("scripted:chat")
@@ -1224,7 +1265,10 @@ async fn late_control_preserves_expiry(store: Shared, clock: ClockOffset) {
         .store(store)
         .clock(clock.clone())
         .manual_ticks()
-        .subagent_timeout(Duration::from_secs(5))
+        .limits(stonetread::ExecutionLimits {
+            subagent_timeout: Duration::from_secs(5),
+            ..stonetread::ExecutionLimits::default()
+        })
         .agent(
             Agent::builder("lead")
                 .model("scripted:lead")
@@ -1267,7 +1311,10 @@ async fn late_team_commands_preserve_expiry(store: Shared, clock: ClockOffset) {
             .store(store.clone())
             .clock(clock.clone())
             .manual_ticks()
-            .lease_duration(Duration::from_secs(120))
+            .worker(stonetread::WorkerSettings {
+                lease_duration: Duration::from_secs(120),
+                ..stonetread::WorkerSettings::default()
+            })
             .model_provider(model.clone())
             .agent(
                 Agent::builder("lead")
@@ -1391,7 +1438,13 @@ async fn stalled_task_resumes_or_stops(store: Shared, clock: ClockOffset) {
                 .build()
                 .await
                 .unwrap();
-            other.cancel(&run).await.unwrap();
+            other
+                .run_handle(&run)
+                .await
+                .unwrap()
+                .cancel()
+                .await
+                .unwrap();
             other.shutdown().await;
         } else {
             clock.advance(Duration::from_secs(61));

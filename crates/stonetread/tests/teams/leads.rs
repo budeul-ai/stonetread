@@ -1,6 +1,7 @@
 //! Application-authorized task leads discovered after the worker started.
 use super::{Arc, ClockOffset, Duration, Shared, TestDatabase, author};
 use std::sync::atomic::{AtomicBool, Ordering};
+use stonetread::{ErrorCode, ResolveError, RunStart, TaskStatus, callbacks::agent_resolver_fn};
 use stonetread::{RuntimeBuilder, prelude::*, testing::ScriptedProvider};
 
 fn builder(store: Shared, model: &ScriptedProvider) -> RuntimeBuilder {
@@ -36,12 +37,14 @@ async fn admission_is_per_request(store: Shared, clock: ClockOffset) {
     let room = ThreadId::from("room");
     let by = author();
     let submit = || {
-        rt.start_task_for_message(
-            &room,
-            "reader",
-            &by,
-            Message::user("Read").id("question"),
-            TaskOptions::new(),
+        rt.start_task(
+            stonetread::TaskRequest::for_message(
+                &room,
+                "reader",
+                &by,
+                Message::user("Read").id("question"),
+            )
+            .options(TaskOptions::new()),
         )
     };
     assert!(submit().await.is_err());
@@ -58,9 +61,11 @@ async fn admission_is_per_request(store: Shared, clock: ClockOffset) {
     assert_eq!(rt.stored_messages(&room).await.unwrap().len(), 1);
     assert_eq!(rt.tasks(&room).await.unwrap().len(), 1);
     assert!(
-        rt.start_task(&room, "reader", &by, "question", "Other")
-            .await
-            .is_err()
+        rt.start_task(stonetread::TaskRequest::new(
+            &room, "reader", &by, "question", "Other"
+        ))
+        .await
+        .is_err()
     );
     for (thread, key, who) in [
         (room.clone(), "reader", Author::user("lee")),
@@ -68,9 +73,11 @@ async fn admission_is_per_request(store: Shared, clock: ClockOffset) {
         (room.clone(), "writer", by.clone()),
     ] {
         assert!(
-            rt.start_task(&thread, key, &who, "next", "Read")
-                .await
-                .is_err()
+            rt.start_task(stonetread::TaskRequest::new(
+                &thread, key, &who, "next", "Read"
+            ))
+            .await
+            .is_err()
         );
     }
     allow.store(false, Ordering::SeqCst);
@@ -92,7 +99,13 @@ async fn recover_only_dynamic_leads(store: Shared, clock: ClockOffset) {
         .unwrap();
     let thread = ThreadId::generate();
     let task = rt
-        .start_task(&thread, "reader", &author(), "one", "Read")
+        .start_task(stonetread::TaskRequest::new(
+            &thread,
+            "reader",
+            &author(),
+            "one",
+            "Read",
+        ))
         .await
         .unwrap();
     rt.test_control().kill().await;
@@ -112,9 +125,15 @@ async fn recover_only_dynamic_leads(store: Shared, clock: ClockOffset) {
         Some("Recovered")
     );
     assert!(
-        rt.start_task(&thread, "reader", &author(), "two", "Read")
-            .await
-            .is_err()
+        rt.start_task(stonetread::TaskRequest::new(
+            &thread,
+            "reader",
+            &author(),
+            "two",
+            "Read"
+        ))
+        .await
+        .is_err()
     );
     rt.shutdown().await;
     model.assert_done();
@@ -128,9 +147,15 @@ async fn a_resolver_alone_cannot_enable_tasks() -> stonetread::Result<()> {
     let with_resolver = || builder(Arc::new(MemoryStore::new()), &model);
     let rt = with_resolver().build().await?;
     assert!(
-        rt.start_task(&ThreadId::generate(), "reader", &author(), "one", "Read")
-            .await
-            .is_err()
+        rt.start_task(stonetread::TaskRequest::new(
+            &ThreadId::generate(),
+            "reader",
+            &author(),
+            "one",
+            "Read"
+        ))
+        .await
+        .is_err()
     );
     rt.shutdown().await;
     let policy = |_, _, _| async { Ok(Some(Collaboration::new())) };
@@ -176,12 +201,26 @@ async fn fixed_keys_and_explicit_leads_never_use_the_fallback() -> stonetread::R
         .await?;
     let t = ThreadId::generate();
     assert!(
-        rt.start_task(&t, "chat", &author(), "id", "Read")
-            .await
-            .is_err()
+        rt.start_task(stonetread::TaskRequest::new(
+            &t,
+            "chat",
+            &author(),
+            "id",
+            "Read"
+        ))
+        .await
+        .is_err()
     );
     for key in ["fixed", "known"] {
-        let task = rt.start_task(&t, key, &author(), key, "Read").await?;
+        let task = rt
+            .start_task(stonetread::TaskRequest::new(
+                &t,
+                key,
+                &author(),
+                key,
+                "Read",
+            ))
+            .await?;
         assert_eq!(task.wait().await?.status, TaskStatus::Completed);
     }
     rt.shutdown().await;
@@ -192,7 +231,10 @@ async fn fixed_keys_and_explicit_leads_never_use_the_fallback() -> stonetread::R
 #[tokio::test]
 async fn policy_errors_admit_neither_message_nor_task() -> stonetread::Result<()> {
     let rt = builder(Arc::new(MemoryStore::new()), &ScriptedProvider::new())
-        .hook_timeout(Duration::from_millis(50))
+        .limits(stonetread::ExecutionLimits {
+            hook_timeout: Some(Duration::from_millis(50)),
+            ..stonetread::ExecutionLimits::default()
+        })
         .task_lead_policy(|_, key, _| async move {
             match key.as_str() {
                 "invalid" => Ok(Some(Collaboration::new().max_tasks(0))),
@@ -211,12 +253,14 @@ async fn policy_errors_admit_neither_message_nor_task() -> stonetread::Result<()
         ("error", ErrorCode::AgentSetupFailed),
     ] {
         let result = rt
-            .start_task_for_message(
-                &t,
-                key,
-                &author(),
-                Message::user("Read").id(key),
-                TaskOptions::new(),
+            .start_task(
+                stonetread::TaskRequest::for_message(
+                    &t,
+                    key,
+                    &author(),
+                    Message::user("Read").id(key),
+                )
+                .options(TaskOptions::new()),
             )
             .await;
         assert!(matches!(result, Err(e) if e.code() == code));

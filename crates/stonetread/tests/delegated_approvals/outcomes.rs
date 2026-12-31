@@ -1,6 +1,7 @@
 //! The result belongs to the task and original turn even if another task reuses its journal.
 use super::*;
 use stonetread::testing::Pause;
+use stonetread::{ErrorCode, ToolOutcomeReason, task::TaskToolOutcome};
 
 fn wait() -> Reply {
     Reply::call(
@@ -55,7 +56,13 @@ async fn per_call_and_per_assignment(app: App) {
         .await
         .unwrap();
     let root = rt
-        .start_task(&app.thread, "lead", &app.user, "first", "Record")
+        .start_task(stonetread::TaskRequest::new(
+            &app.thread,
+            "lead",
+            &app.user,
+            "first",
+            "Record",
+        ))
         .await
         .unwrap();
     paused.entered().await;
@@ -185,7 +192,10 @@ async fn reused_after_failure(app: App, idempotent: bool) {
         app.builder(store)
             .agent(lead.clone())
             .agent(writer.clone())
-            .max_attempts(1)
+            .worker(stonetread::WorkerSettings {
+                max_attempts: 1,
+                ..crate::support::test_worker()
+            })
     };
     app.script(
         "lead",
@@ -199,10 +209,8 @@ async fn reused_after_failure(app: App, idempotent: bool) {
         [Reply::call("publish", json!({})), Reply::text("Drafted")],
     );
     let old = builder(&app.store).build().await.unwrap();
-    let root = old
-        .start_task(&app.thread, "lead", &app.user, "notices", "Start")
-        .await
-        .unwrap();
+    let request = TaskRequest::new(&app.thread, "lead", &app.user, "notices", "Start");
+    let root = old.start_task(request).await.unwrap();
     let first = app.question(&root).await;
     let original = first.origin.task.as_ref().unwrap();
     let initial = old.task_handle(&app.thread, original).await.unwrap();

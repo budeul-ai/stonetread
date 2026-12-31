@@ -1,6 +1,7 @@
 //! A public program desk limits a research team and also requests a weather report.
 use anyhow::{Result, ensure};
 use serde_json::json;
+use stonetread::TaskStatus;
 use stonetread::prelude::*;
 use stonetread::testing::{Reply, ScriptedProvider};
 
@@ -77,13 +78,15 @@ async fn main() -> Result<()> {
     );
     let thread = ThreadId::from("viewing");
     let root = rt
-        .start_task_with(
-            &thread,
-            "desk",
-            &Author::user("visitor"),
-            "tonight",
-            "What can we see tonight?",
-            options,
+        .start_task(
+            TaskRequest::new(
+                &thread,
+                "desk",
+                &Author::user("visitor"),
+                "tonight",
+                "What can we see tonight?",
+            )
+            .options(options),
         )
         .await?;
     ensure!(root.wait().await?.status == TaskStatus::Completed);

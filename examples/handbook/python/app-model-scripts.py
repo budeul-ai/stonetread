@@ -1,6 +1,6 @@
 import asyncio
 
-from stonetread import Agent, MemoryStore, Message, Runtime
+from stonetread import Agent, MemoryStore, Message, Runtime, WorkerSettings
 from stonetread.testing import ScriptedProvider, Text
 
 
@@ -18,7 +18,7 @@ async def main():
             Agent("writer", model="scripted:writer"),
             Agent("reviewer", model="scripted:reviewer"),
         ],
-        flush_interval=0.001,
+        worker=WorkerSettings(flush_interval=0.001),
     ) as runtime:
         # 한 메시지로 둘을 부른다. reviewer는 writer의 일이 끝난 뒤에 시작한다.
         draft = await runtime.run(

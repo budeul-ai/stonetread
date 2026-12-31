@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
+use stonetread::Outcome;
 use stonetread::prelude::*;
 use stonetread::testing::{ScriptedProvider, tool_context};
 

@@ -1,3 +1,4 @@
+use stonetread::Outcome;
 use stonetread::prelude::*;
 use stonetread::testing::ScriptedProvider;
 

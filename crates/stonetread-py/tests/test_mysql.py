@@ -8,7 +8,10 @@ from typing import Any
 
 import pytest
 
-from stonetread import Agent, Frame, MysqlStore, Message, Runtime, StoreFailedError
+from stonetread import Agent, Message, Runtime, WorkerSettings
+from stonetread.agui import Frame
+from stonetread.errors import StoreFailedError
+from stonetread.store import MysqlStore
 from stonetread.testing import Call, ScriptedProvider, Text
 
 from app.db import Db
@@ -25,7 +28,7 @@ async def test_quickstart_runs_on_mysql(mysql_url: str) -> None:
     store = MysqlStore(mysql_url)
     await store.migrate()
     agent = Agent("assistant", model="qwen3.7-plus", instructions="너는 짧고 정확하게 답하는 조수다.", tools=[weather])
-    async with Runtime(store=store, model_providers=[model], agents=[agent], flush_interval=0.001) as runtime:
+    async with Runtime(store=store, model_providers=[model], agents=[agent], worker=WorkerSettings(flush_interval=0.001)) as runtime:
         run = await runtime.run("thread-1", "assistant", messages=[Message.user("서울 날씨 어때?")])
         result = await run.wait()
     assert result.text == ANSWER
@@ -52,7 +55,7 @@ async def test_a_subscriber_on_another_runtime_gets_the_same_events(mysql_url: s
             model_providers=[provider],
             agents=[Agent("assistant", model="scripted", tools=[held_tool()])],
             data={"hold": hold},
-            flush_interval=0.001,
+            worker=WorkerSettings(flush_interval=0.001),
             # Two Runtimes of one process: the second's handler would replace the first's, and the
             # first would warn at its next stream (usability note in the phase report).
             handle_signals=False,
@@ -124,7 +127,7 @@ def migrations(url: str) -> int:
 def one_agent(store: MysqlStore, model: ScriptedProvider) -> Runtime:
     return Runtime(
         store=store, model_providers=[model], agents=[Agent("assistant", model="scripted")],
-        flush_interval=0.001, handle_signals=False,
+        worker=WorkerSettings(flush_interval=0.001), handle_signals=False,
     )
 
 

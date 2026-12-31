@@ -3,6 +3,7 @@
 use stonetread::prelude::*;
 use stonetread::store::MessageQuery;
 use stonetread::testing::ScriptedProvider;
+use stonetread::{Compaction, ContextPolicy, ErrorCode, Outcome, RunStatus};
 use stonetread::{Store, TokenCounter};
 #[cfg(any(feature = "tiktoken", feature = "huggingface"))]
 use stonetread::{Usage, testing::Reply};

@@ -8,6 +8,13 @@ use std::{
     time::Duration,
 };
 use stonetread::{
+    Outcome, ResolveError, RunStart, RunStatus, SubagentContext,
+    definition::{
+        AgentRead, AgentSource, AgentStore, CandidateRef, MemoryAgents, RunDefinition,
+        RunDefinitionRead, StoredAgent,
+    },
+};
+use stonetread::{
     Store,
     prelude::*,
     testing::{Pause, Reply, ScriptedProvider, run_start},
@@ -198,7 +205,10 @@ async fn only_an_absent_batch_falls_back_to_get() -> anyhow::Result<()> {
         )
         .agent(Agent::builder("fixed").model("scripted:desk").build()?)
         .agent_source(source.clone())
-        .hook_timeout(Duration::from_millis(200))
+        .limits(stonetread::ExecutionLimits {
+            hook_timeout: Some(Duration::from_millis(200)),
+            ..stonetread::ExecutionLimits::default()
+        })
         .build()
         .await?;
     let run = async |key: &'static str| -> anyhow::Result<RunResult> {
@@ -272,7 +282,7 @@ async fn cancelled_lookup_does_not_retry_individual_candidates() -> anyhow::Resu
         .run(RunRequest::new("t", "timeout").message(Message::user("start")))
         .await?;
     tokio::time::timeout(Duration::from_secs(10), source.1.notified()).await?;
-    rt.cancel(&handle.run_ref()).await?;
+    handle.cancel().await?;
     let result = tokio::time::timeout(Duration::from_secs(10), handle.wait()).await??;
     assert!(matches!(result.outcome, Outcome::Cancelled));
     assert_eq!(source.0.load(Ordering::SeqCst), 0);

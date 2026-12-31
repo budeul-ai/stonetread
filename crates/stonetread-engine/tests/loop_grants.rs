@@ -866,7 +866,7 @@ async fn a_result_event_says_who_let_the_call_through() {
         .then(send_as("ask"))
         .then_text("끝");
     let h = Setup::new(1)
-        .settings(|settings| settings.question_timeout = Some(Duration::from_secs(600)))
+        .settings(|settings| settings.limits.question_timeout = Some(Duration::from_secs(600)))
         .agents(Parts::new(&model).agent(agent("a").tool(send(false)).build().unwrap()))
         .memory()
         .await;

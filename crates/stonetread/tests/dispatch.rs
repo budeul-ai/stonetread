@@ -3,6 +3,10 @@
 mod support;
 use std::{sync::Arc, time::Duration};
 use stonetread::{
+    ClientToolResult, Compaction, ContextError, ContextPolicy, ErrorCode, Outcome,
+    dispatch::{DispatchPlan, DispatchSnapshot, DispatchStatus, StepStatus},
+};
+use stonetread::{
     Store,
     prelude::*,
     store::RunQuery,
@@ -20,7 +24,7 @@ async fn host(store: Arc<dyn Store>, model: &ScriptedProvider) -> Runtime {
     Runtime::builder()
         .store(store)
         .model_provider(model.clone())
-        .flush_interval(Duration::from_millis(2))
+        .worker(crate::support::test_worker())
         .agent(support::scripted_agent(
             "search",
             vec![support::approval_tool("publish")],
@@ -139,7 +143,10 @@ async fn check_resume(
     // The second step is in the same dispatch. Only the first step's
     // approval continuation belongs to the reconnected request.
     let progress = rt
-        .run_progress(&RunRef::new(&thread, &first), &Author::user("sam"))
+        .run_handle(&RunRef::new(&thread, &first))
+        .await
+        .unwrap()
+        .progress(&Author::user("sam"))
         .await
         .unwrap();
     assert_eq!(progress.current.run_id, continued.run_id);
@@ -302,7 +309,10 @@ async fn multiple_inputs(store: Arc<dyn Store>) {
     assert_eq!(waiting.status, DispatchStatus::WaitingInput);
     let run = RunRef::new(&thread, waiting.steps[0].run_id.clone().unwrap());
     assert_eq!(
-        rt.dispatch_for_run(&run)
+        rt.run_handle(&run)
+            .await
+            .unwrap()
+            .dispatch()
             .await
             .unwrap()
             .unwrap()

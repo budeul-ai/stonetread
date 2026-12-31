@@ -3,6 +3,10 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use stonetread::prelude::*;
 use stonetread::testing::ScriptedProvider;
+use stonetread::{
+    AgentResolver, ContextAddition, ContextError, ContextSource, ErrorCode, Instruction, Outcome,
+    RecentRuns, ResolveError, RunStart, callbacks::BoxFuture,
+};
 
 const PROJECT_THREADS: [&str; 2] = ["t-a", "t-b"];
 

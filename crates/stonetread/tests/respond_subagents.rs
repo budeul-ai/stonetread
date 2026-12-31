@@ -19,7 +19,8 @@ use stonetread::agui::{Event, RunAgentInput, StreamCheck};
 use stonetread::prelude::*;
 use stonetread::store::{QuestionQuery, RunQuery, ToolCallQuery};
 use stonetread::testing::{Pause, Reply, ScriptedProvider};
-use stonetread::{Frame, Store, ToolCallStatus};
+use stonetread::{ExecutionScope, RunStatus, Subscription};
+use stonetread::{Store, ToolCallStatus, agui::Frame};
 
 fn agent(key: &str) -> stonetread::AgentBuilder {
     Agent::builder(key).model(format!("scripted:{key}"))
@@ -29,7 +30,7 @@ async fn host(store: Arc<dyn Store>, model: &ScriptedProvider) -> Runtime {
     Runtime::builder()
         .store(store)
         .model_provider(model.clone())
-        .flush_interval(Duration::from_millis(2))
+        .worker(crate::support::test_worker())
         .agent(
             agent("lead")
                 .tool(support::approval_tool("publish"))
@@ -462,7 +463,12 @@ async fn a_stop_while_the_child_works(store: Arc<dyn Store>) {
     );
     pause.entered().await;
     let parent = parked(&store, &thread).await;
-    rt.cancel(&parent).await.unwrap();
+    rt.run_handle(&parent)
+        .await
+        .unwrap()
+        .cancel()
+        .await
+        .unwrap();
     let frames = reader.await.unwrap();
     verified(&[], &frames);
     assert_eq!(outcome(&frames), "cancelled");
@@ -524,7 +530,7 @@ async fn cancel_before_parent_finishes(store: Arc<dyn Store>) {
     let rt = Runtime::builder()
         .store(store.clone())
         .model_provider(model.clone())
-        .flush_interval(Duration::from_millis(2))
+        .worker(crate::support::test_worker())
         .agent(lead_that_looks(entered.clone(), release.clone()))
         .agent(agent("researcher").build().unwrap())
         .build()
@@ -712,7 +718,13 @@ async fn an_approval_beside_the_delegate(store: Arc<dyn Store>) {
     );
 
     let parent = runs(&store, &thread).await[0].run_ref();
-    let waiting = rt.run_progress(&parent, &sam()).await.unwrap();
+    let waiting = rt
+        .run_handle(&parent)
+        .await
+        .unwrap()
+        .progress(&sam())
+        .await
+        .unwrap();
     assert_eq!(waiting.current.status, RunStatus::Interrupted);
     let history = held(&rt, &thread).await;
     let second = post(
@@ -733,7 +745,13 @@ async fn an_approval_beside_the_delegate(store: Arc<dyn Store>) {
     .await;
     let queued = runs(&store, &thread).await[1].run_ref();
     for handle in [&parent, &queued] {
-        let progress = rt.run_progress(handle, &sam()).await.unwrap();
+        let progress = rt
+            .run_handle(handle)
+            .await
+            .unwrap()
+            .progress(&sam())
+            .await
+            .unwrap();
         assert_eq!(progress.current.run_ref(), parent);
         assert_eq!(progress.current.status, RunStatus::Running);
         assert_eq!(progress.usage, waiting.usage);
@@ -751,7 +769,13 @@ async fn an_approval_beside_the_delegate(store: Arc<dyn Store>) {
     let call = delegate_calls(&store, &thread).await.remove(0);
     assert_eq!(results(&rest)[&call], (1, "found".to_owned()));
     assert_eq!(text(&rest), "Published and found.");
-    let done = rt.run_progress(&parent, &sam()).await.unwrap();
+    let done = rt
+        .run_handle(&parent)
+        .await
+        .unwrap()
+        .progress(&sam())
+        .await
+        .unwrap();
     assert_eq!(done.current.run_ref(), queued);
     assert_eq!(done.current.status, RunStatus::Succeeded);
     model.assert_done();

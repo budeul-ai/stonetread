@@ -5,7 +5,6 @@
 //! to its screens as AG-UI.
 //!
 //! ```no_run
-//! use std::time::Duration;
 //! use stonetread::prelude::*;
 //!
 //! /// 도시의 지금 날씨를 알려 준다.
@@ -24,7 +23,6 @@
 //!     .store(MemoryStore::new())
 //!     .model_provider(qwen_cloud()?)
 //!     .agent(agent)
-//!     .flush_interval(Duration::from_millis(100))
 //!     .build()
 //!     .await?;
 //! let thread = ThreadId::generate();
@@ -46,19 +44,10 @@ extern crate self as stonetread;
 
 mod builder;
 pub mod definition;
-/// Transitional 0.4.x import. Use [`AgentResources`] before the next breaking release.
-pub use definition::AgentResources as AgentUses;
-#[cfg(feature = "mysql")]
-pub use definition::MysqlAgents;
-pub use definition::{
-    AgentCatalog, AgentCatalogBuilder, AgentDir, AgentLayer, AgentRead, AgentResources,
-    AgentRevision, AgentSource, AgentSpec, AgentSpecError, AgentStore, AgentValidator,
-    CandidateRef, CheckedAgent, MemoryAgents, RunDefinition, RunDefinitionRead, StoredAgent,
-    ToolRequirements, ToolSelection, ToolsetRequest,
-};
+pub use definition::{AgentCatalog, AgentResources, AgentSpec, ToolsetSelection};
 mod hooks;
 mod observer;
-mod output;
+pub mod output;
 mod runtime;
 mod signal;
 mod subagent;
@@ -71,15 +60,9 @@ pub use stonetread_agui::a2ui;
 pub mod artifact;
 pub mod callbacks;
 pub mod jobs;
-pub mod memory;
-#[cfg(feature = "mysql")]
-pub use jobs::MysqlJobs;
-pub use jobs::{
-    JobBackend, JobContext, JobError, JobId, JobQueue, JobResult, JobState, JobStatus, Jobs,
-    MemoryJobs,
-};
 #[cfg(feature = "mcp")]
 pub mod mcp;
+pub mod memory;
 pub mod prelude;
 #[cfg(feature = "telemetry")]
 pub mod telemetry;
@@ -140,6 +123,8 @@ pub use stonetread_core::model;
 pub mod store {
     pub use stonetread_core::store::*;
     pub use stonetread_core::{TeamMessage, TeamRecord, TeamSteer, TeamStore};
+    #[cfg(feature = "mysql")]
+    pub use stonetread_store::MysqlStore;
 }
 
 /// The events a store keeps and the output part translates: what [`Store`]'s methods take
@@ -163,44 +148,44 @@ pub mod sentences {
 }
 
 pub use builder::RuntimeBuilder;
-pub use callbacks::{agent_resolver_fn, context_source_fn, run_observer_fn};
 pub use hooks::{GateOutput, MayAnswerOutput};
 pub use observer::{RunObserver, TaskObserver};
-pub use output::{
-    MAX_OUTPUT_PAGE_SCAN, MessageCursor, MessagePage, OutputCursor, OutputMessage, OutputPage,
-};
 pub use runtime::Runtime;
 pub use signal::shutdown_signal;
-pub use stonetread_core::{CallOrigin, Collaboration, TaskSource, TeamLink};
-pub use stonetread_core::{
-    DispatchAdmission, DispatchPlan, DispatchSnapshot, DispatchStatus, DispatchStep, StepStatus,
-};
-pub use stonetread_core::{RunKind, RunUsage, TaskUsage, ThreadUsage};
+pub use stonetread_agui::{RunTextCursor, RunTextEvent, RunTextStream, Subscription};
+pub use stonetread_core::{CallOrigin, Collaboration, RunKind, RunUsage, TaskUsage, ThreadUsage};
 pub use stonetread_engine::{
-    DispatchHandle, RetryAccess, TaskHandle, TaskOptions, TaskSnapshot, TaskStatus,
-};
-pub use stonetread_engine::{FinishedTask, WaitingTask};
-pub use stonetread_engine::{
-    RunRelations, RunToolOutcome, ToolDispatch, ToolResultRef, VerifiedToolResult,
-};
-pub use stonetread_engine::{
-    TaskEvent, TaskInputKey, TaskInputObservation, TaskInputReceipt, TaskInputStatus,
-};
-pub use stonetread_engine::{
-    TaskToolOutcome, TokenCounter, ToolInvocationSnapshot, ToolOutcomeReason, WorkerStatus,
+    ExecutionLimits, FinishedTask, RetryAccess, RunRelations, RunToolOutcome, TaskHandle,
+    TaskOptions, TaskRequest, TaskSnapshot, TaskStatus, TokenCounter, ToolDispatch,
+    ToolInvocationSnapshot, ToolOutcomeReason, ToolResultRef, VerifiedToolResult, WaitingTask,
+    WorkerSettings, WorkerStatus,
 };
 pub use subagent::SubagentRun;
-pub use task_graph::{TaskAction, TaskDecision, TaskGraph, TaskNode, TaskObservation, TaskPlan};
-pub use task_watch::TaskWatch;
 
-pub use stonetread_agui::{
-    Frame, RunSnapshot, RunTextCursor, RunTextEvent, RunTextStream, RunToolCall, Subscription,
-    ThreadSnapshot, ThreadUpdated, ThreadWatch,
-};
+/// Task planning, progress, durable inputs and team provenance.
+pub mod task {
+    pub use crate::task_graph::{
+        TaskAction, TaskDecision, TaskGraph, TaskNode, TaskObservation, TaskPlan,
+    };
+    pub use crate::task_watch::TaskWatch;
+    pub use stonetread_core::{TaskSource, TeamLink};
+    pub use stonetread_engine::{
+        TaskEvent, TaskInputKey, TaskInputObservation, TaskInputReceipt, TaskInputStatus,
+        TaskToolOutcome,
+    };
+}
+
+/// Multi-step execution plans, status and handles.
+pub mod dispatch {
+    pub use stonetread_core::{
+        DispatchAdmission, DispatchPlan, DispatchSnapshot, DispatchStatus, DispatchStep, StepStatus,
+    };
+    pub use stonetread_engine::DispatchHandle;
+}
+
 // The types the extension traits (`Store`, `Toolset`, `CustomSummary`,..) and a tool's test
 // name.
 pub use stonetread_core::forward_store_methods;
-pub use stonetread_core::store::{RetryTarget, ToolObservation, VerifiedToolObservation};
 pub use stonetread_core::{
     Activity, AgentSnapshot, AllowedBy, AnswerKind, Ask, BuiltinContextSource, CompactionInput,
     CompactionOutput, CustomCompactionPolicy, CustomSummaryPolicy, DataMap, GrantLookup,
@@ -209,27 +194,26 @@ pub use stonetread_core::{
     ToolsetCallError, ToolsetListing, ToolsetOutput, ToolsetSnapshot,
 };
 pub use stonetread_core::{
-    Agent, AgentBuilder, AgentKey, AgentResolver, AguiRunOptions, Answer, Approval, Author,
-    CacheWrites, ClientToolResult, ClockOffset, Compaction, ContextAddition, ContextError,
-    ContextPolicy, ContextSource, CustomCompaction, CustomSummary, DEFAULT_TOOL_RESULT_LIMIT, Data,
-    Error, ErrorCode, ExecutionScope, FinishedRun, GateDecision, GateError, Grant, GrantId,
-    GrantQuery, Input, Instruction, Interrupt, IntoStore, IntoTool, Message, MessageId,
-    ModelParams, ModelProvider, ModelSpec, NewGrant, ObserverError, Outcome, OutputSpeed,
-    PendingQuestion, PermissionDecision, PermissionInfo, PermissionMode, PermissionSource,
-    PostedQuestion, Question, QuestionId, QuestionKind, QuestionStatus, RecentRuns, Remember,
-    RememberInfo, RememberOffer, ResolveError, Result, Role, RunId, RunRef, RunRequest, RunResult,
-    RunStart, RunStatus, RunSummary, RunSummaryQuery, Skill, SkillBuilder, SkillToolset, Store,
-    StoredMessage, Subagent, SubagentContext, SubagentParent, SubagentSnapshot, SubagentTask,
-    Subscribe, SubscribeStart, SummaryPolicy, Thinking, ThreadActivity, ThreadId, Tool,
-    ToolAdmission, ToolAttempt, ToolBuilder, ToolCall, ToolCallId, ToolConnection, ToolContext,
-    ToolContextParts, ToolEffect, ToolError, ToolEvent, ToolGroup, ToolInvocation, ToolMember,
-    ToolResult, ToolTarget, Toolset, ToolsetPolicy, ToolsetTool, ToolsetToolBuilder, Usage,
-    UsageSource, load_skills_from_dir,
+    Agent, AgentBuilder, AgentKey, AgentResolver, Answer, Approval, Author, CacheWrites,
+    ClientToolResult, ClockOffset, Compaction, ContextAddition, ContextError, ContextPolicy,
+    ContextSource, CustomCompaction, CustomSummary, DEFAULT_TOOL_RESULT_LIMIT, Data, Error,
+    ErrorCode, ExecutionScope, FinishedRun, GateDecision, GateError, Grant, GrantId, GrantQuery,
+    Input, Instruction, Interrupt, IntoStore, IntoTool, Message, MessageId, ModelParams,
+    ModelProvider, ModelSpec, NewGrant, ObserverError, Outcome, OutputSpeed, PendingQuestion,
+    PermissionDecision, PermissionInfo, PermissionMode, PermissionSource, PostedQuestion, Question,
+    QuestionId, QuestionKind, QuestionStatus, RecentRuns, Remember, RememberInfo, RememberOffer,
+    ResolveError, Result, Role, RunId, RunRef, RunRequest, RunResult, RunStart, RunStatus,
+    RunSummary, RunSummaryQuery, Skill, SkillBuilder, SkillToolset, Store, StoredMessage, Subagent,
+    SubagentContext, SubagentParent, SubagentSnapshot, SubagentTask, Subscribe, SubscribeStart,
+    SummaryPolicy, Thinking, ThreadActivity, ThreadId, Tool, ToolAdmission, ToolAttempt,
+    ToolBuilder, ToolCall, ToolCallId, ToolConnection, ToolContext, ToolContextParts, ToolEffect,
+    ToolError, ToolEvent, ToolGroup, ToolInvocation, ToolMember, ToolResult, ToolTarget, Toolset,
+    ToolsetPolicy, ToolsetTool, ToolsetToolBuilder, Usage, UsageSource, load_skills_from_dir,
 };
 pub use stonetread_engine::{
     AcceptedMessage, ExternalMessage, Received, RunHandle, RunProgress, current_run_data,
 };
-pub use stonetread_macros::{job, tool, toolset};
+pub use stonetread_macros::{tool, toolset};
 #[cfg(feature = "openai-responses")]
 pub use stonetread_model_provider::openai_responses;
 pub use stonetread_model_provider::{
@@ -237,8 +221,6 @@ pub use stonetread_model_provider::{
     ToolEncoding, ToolLoading, ToolPolicy, gemini, openai, qwen_cloud,
 };
 pub use stonetread_store::MemoryStore;
-#[cfg(feature = "mysql")]
-pub use stonetread_store::MysqlStore;
 
 /// What `#[tool]`'s expansion names. Not part of the API.
 #[doc(hidden)]

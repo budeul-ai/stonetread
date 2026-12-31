@@ -1,5 +1,6 @@
 //! A child can pause without delivering a final result to its parent.
 use super::*;
+use stonetread::{ErrorCode, Outcome};
 
 fn delegate(name: &str) -> Reply {
     Reply::call("delegate_task", json!({"agent":name, "task":"Send mail"}))
@@ -73,7 +74,10 @@ async fn successive_approvals(app: App) {
     // Even within the same child journal the question belongs to the exact asking run.
     let old = RunRef::threadless(&first.run_id);
     assert_eq!(
-        rt.answer_run(&old, [Answer::approve(&second.id)], &app.user)
+        rt.run_handle(&old)
+            .await
+            .unwrap()
+            .answer([Answer::approve(&second.id)], &app.user)
             .await
             .unwrap_err()
             .code(),
@@ -81,7 +85,10 @@ async fn successive_approvals(app: App) {
     );
     let active = RunRef::standalone_child(first.run_id, second.run_id);
     let final_parent = rt
-        .answer_run(&active, [Answer::approve(second.id)], &app.user)
+        .run_handle(&active)
+        .await
+        .unwrap()
+        .answer([Answer::approve(second.id)], &app.user)
         .await
         .unwrap();
     assert_eq!(final_parent.run_ref(), parent.run_ref());
@@ -155,11 +162,14 @@ async fn cancelling_the_parent_closes_the_continuation(app: App) {
     let second = interrupt(&parent).await;
     let asking = RunRef::standalone_child(first.run_id, second.run_id);
     for _ in 0..2 {
-        rt.cancel(&parent.run_ref()).await.unwrap();
+        parent.cancel().await.unwrap();
     }
     assert_eq!(parent.wait().await.unwrap().outcome, Outcome::Cancelled);
     assert_eq!(
-        rt.answer_run(&asking, [Answer::approve(&second.id)], &app.user)
+        rt.run_handle(&asking)
+            .await
+            .unwrap()
+            .answer([Answer::approve(&second.id)], &app.user)
             .await
             .unwrap_err()
             .code(),
@@ -176,9 +186,9 @@ async fn cancelling_a_paused_child_delivers_once(app: App) {
     let rt = host(&app, worker()).await;
     let parent = start(&app, &rt).await;
     let q = interrupt(&parent).await;
-    let child = RunRef::threadless(&q.run_id);
-    rt.cancel(&child).await.unwrap();
-    rt.cancel(&child).await.unwrap();
+    let child = rt.run_handle(&RunRef::threadless(&q.run_id)).await.unwrap();
+    child.cancel().await.unwrap();
+    child.cancel().await.unwrap();
     assert_eq!(parent.wait().await.unwrap().text(), "Child was stopped");
     rt.test_control().tick_sweep().await;
     assert_eq!(app.model.requests_for("lead").len(), 2);
@@ -238,7 +248,10 @@ async fn threadless_parent_can_answer_by_child_run(app: App) {
     assert!(q.origin.thread.is_none());
     let child = RunRef::standalone_child(q.origin.subagent.unwrap(), q.run_id);
     let resumed = rt
-        .answer_run(&child, [Answer::approve(&q.id)], &app.user)
+        .run_handle(&child)
+        .await
+        .unwrap()
+        .answer([Answer::approve(&q.id)], &app.user)
         .await
         .unwrap();
     assert_eq!(resumed.run_ref(), parent.run_ref());
@@ -339,7 +352,10 @@ async fn mixed_step(app: &App, seconds: u64) -> (Runtime, RunHandle) {
         .timeout(Duration::from_secs(seconds));
     let rt = app
         .builder(&app.store)
-        .lease_duration(Duration::from_secs(300))
+        .worker(stonetread::WorkerSettings {
+            lease_duration: Duration::from_secs(300),
+            ..crate::support::test_worker()
+        })
         .agent(agent("lead").subagent(target).build().unwrap())
         .agent(
             agent("reports")
@@ -421,17 +437,18 @@ async fn keyed_subagent_answer_keeps_the_parent_waiting_for_the_next_question(ap
     .unwrap();
     let second = interrupt(&parent).await;
     let initial = RunRef::threadless(first.run_id.clone());
-    rt.answer_run_once(&initial, "first", [Answer::approve(&first.id)], &app.user)
+    rt.run_handle(&initial)
+        .await
+        .unwrap()
+        .answer_once("first", [Answer::approve(&first.id)], &app.user)
         .await
         .unwrap();
     let continuation = RunRef::standalone_child(first.run_id, second.run_id.clone());
     let blocked = rt
-        .answer_run_once(
-            &continuation,
-            "first",
-            [Answer::approve(&second.id)],
-            &app.user,
-        )
+        .run_handle(&continuation)
+        .await
+        .unwrap()
+        .answer_once("first", [Answer::approve(&second.id)], &app.user)
         .await
         .unwrap_err();
     assert_eq!(blocked.code(), ErrorCode::InvalidArgument);

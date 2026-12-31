@@ -11,9 +11,22 @@ from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 from stonetread import (
-    Agent, Answer, AnswerNotAllowedError, Author, MemoryStore, PendingQuestion,
-    QuestionNotPendingError, RunStart, Runtime, SSE_HEADERS, Skill, SkillToolset, ToolContext, ToolError, qwen_cloud, tool,
+    Agent,
+    Answer,
+    Author,
+    MemoryStore,
+    PendingQuestion,
+    RunStart,
+    Runtime,
+    Skill,
+    SkillToolset,
+    ToolContext,
+    ToolError,
+    qwen_cloud,
+    tool,
 )
+from stonetread.agui import SSE_HEADERS
+from stonetread.errors import AnswerNotAllowedError, QuestionNotPendingError
 from stonetread.testing import Call, ScriptedProvider, Text
 
 MEMBER = Author("user:mina", name="민아")
@@ -91,7 +104,7 @@ async def lifespan(app: FastAPI):
     async def resolve(start: RunStart) -> Agent:
         # 요청마다 대본을 분리해 서로 다른 대화가 동시에 진행될 수 있다.
         return Agent(
-            "booking", model=model or f"scripted:{start.thread_id}", toolsets=[booking],
+            "booking", model=model or f"scripted:{start.thread_id}", skills=[booking],
             instructions="회의실 예약 요청이 오면 booking 스킬을 읽고 안내에 따라 한국어로 답하세요.",
         )
 

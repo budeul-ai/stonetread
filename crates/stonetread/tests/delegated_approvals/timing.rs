@@ -2,6 +2,10 @@
 //! deadline still bounds every turn, question and replay after a restart.
 use super::*;
 use stonetread::testing::Pause;
+use stonetread::{
+    ErrorCode,
+    task::{TaskEvent, TaskInputStatus},
+};
 
 const ACTIVE: Duration = Duration::from_secs(60);
 const HOUR: Duration = Duration::from_hours(1);
@@ -28,13 +32,9 @@ async fn validate(app: &App, rt: &Runtime) {
         Duration::from_hours(367 * 24),
     ] {
         assert_eq!(
-            rt.start_task_with(
-                &app.thread,
-                "mail",
-                &app.user,
-                "invalid",
-                "Read",
-                TaskOptions::new().task_timeout(invalid)
+            rt.start_task(
+                stonetread::TaskRequest::new(&app.thread, "mail", &app.user, "invalid", "Read")
+                    .options(TaskOptions::new().task_timeout(invalid))
             )
             .await
             .err()
@@ -61,9 +61,15 @@ async fn elapsed(app: App) {
     );
     let build = |store| {
         app.builder(store)
-            .operation_timeout(ACTIVE)
-            .max_concurrent_runs(1)
-            .lease_duration(4 * HOUR)
+            .worker(stonetread::WorkerSettings {
+                max_concurrent_runs: 1,
+                lease_duration: 4 * HOUR,
+                ..crate::support::test_worker()
+            })
+            .limits(stonetread::ExecutionLimits {
+                operation_timeout: Some(ACTIVE),
+                ..stonetread::ExecutionLimits::default()
+            })
     };
     let one = build(&app.store).build().await.unwrap();
     validate(&app, &one).await;
@@ -85,13 +91,9 @@ async fn elapsed(app: App) {
     let same = app.task(&two, "queued", options()).await;
     assert_eq!(same.id(), queued.id());
     assert!(
-        two.start_task_with(
-            &app.thread,
-            "mail",
-            &app.user,
-            "queued",
-            "Send mail",
-            TaskOptions::new().task_timeout(3 * HOUR)
+        two.start_task(
+            stonetread::TaskRequest::new(&app.thread, "mail", &app.user, "queued", "Send mail")
+                .options(TaskOptions::new().task_timeout(3 * HOUR))
         )
         .await
         .is_err()
@@ -140,8 +142,14 @@ async fn active_time(app: App) {
     app.script("mail", [wait().pause_after(0, pause.clone())]);
     let rt = app
         .builder(&app.store)
-        .operation_timeout(ACTIVE)
-        .lease_duration(HOUR)
+        .worker(stonetread::WorkerSettings {
+            lease_duration: HOUR,
+            ..crate::support::test_worker()
+        })
+        .limits(stonetread::ExecutionLimits {
+            operation_timeout: Some(ACTIVE),
+            ..stonetread::ExecutionLimits::default()
+        })
         .build()
         .await
         .unwrap();

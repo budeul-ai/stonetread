@@ -164,7 +164,7 @@ pub(crate) fn snapshots(agent: &Agent, owned: &OwnedRun) -> Vec<SubagentSnapshot
     if owned.record.request.subagent_parent.is_some() {
         return Vec::new();
     }
-    let default = owned.settings.subagent_timeout;
+    let default = owned.settings.limits.subagent_timeout;
     let enabled = approvals_enabled(owned);
     agent
         .subagents()

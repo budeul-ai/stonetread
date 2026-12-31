@@ -3,9 +3,12 @@
 use serde_json::json;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use stonetread::Outcome;
 use stonetread::artifact::{ArtifactRef, ArtifactStore, ArtifactWrite};
 use stonetread::prelude::*;
 use stonetread::testing::ScriptedProvider;
+#[cfg(test)]
+use stonetread::{TaskStatus, task::TaskEvent};
 
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -270,13 +273,13 @@ async fn review_event_keeps_the_save_limit_after_restart() -> anyhow::Result<()>
 
     let first = app().await?;
     let task = first
-        .start_task(
+        .start_task(TaskRequest::new(
             &thread,
             "writer",
             &owner,
             "draft-1",
             "공지를 저장하고 검토 결과를 기다리세요.",
-        )
+        ))
         .await?;
     let id = task.id().to_owned();
     let mut watch = first.watch_tasks(&thread, &owner).await?;

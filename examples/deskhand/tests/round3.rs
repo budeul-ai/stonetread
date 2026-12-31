@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 use stonetread::prelude::*;
 use stonetread::testing::{Reply, ScriptedProvider};
+use stonetread::{ClientToolResult, Outcome, PendingQuestion, QuestionKind};
 
 /// How often each tool ran, shared by the runtimes of one test (cx.data).
 #[derive(Clone, Default)]
@@ -69,10 +70,16 @@ async fn process(
         .model_provider(model.clone())
         .agent(agent())
         .data(ran.clone())
-        .lease_duration(Duration::from_millis(600))
-        .flush_interval(Duration::from_millis(20))
-        .client_tool_timeout(Duration::from_millis(500))
-        .worker_name(name)
+        .worker(stonetread::WorkerSettings {
+            lease_duration: Duration::from_millis(600),
+            flush_interval: Duration::from_millis(20),
+            name: name.to_owned(),
+            ..stonetread::WorkerSettings::default()
+        })
+        .limits(stonetread::ExecutionLimits {
+            client_tool_timeout: Duration::from_millis(500),
+            ..stonetread::ExecutionLimits::default()
+        })
         .build()
         .await?)
 }

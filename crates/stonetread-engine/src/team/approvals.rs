@@ -23,7 +23,7 @@ impl Engine {
         kind: QuestionKind,
     ) -> Result<bool> {
         let store = &self.inner.store;
-        let timeout = self.inner.settings.store_write_timeout;
+        let timeout = self.inner.settings.worker.store_write_timeout;
         let query = QuestionQuery::new(&run.scope)
             .run(&run.run_id)
             .ids([&expected.id])
@@ -242,7 +242,7 @@ impl TaskHandle {
     // None is terminal. An empty batch means the task is still active but
     // has no questions this caller may see.
     async fn question_batch(&self, by: &Author) -> Result<Option<Vec<PendingQuestion>>> {
-        let timeout = self.inner.settings.store_write_timeout;
+        let timeout = self.inner.settings.worker.store_write_timeout;
         let (row, team) = within_store_deadline(
             timeout,
             Box::pin(question_team(&self.inner, root_of(&self.id))),
@@ -295,7 +295,8 @@ async fn visible_questions(
     questions.sort_unstable_by(|a, b| {
         (a.created_at, &a.question_id).cmp(&(b.created_at, &b.question_id))
     });
-    let now = within_store_deadline(inner.settings.store_write_timeout, inner.store.now()).await?;
+    let now =
+        within_store_deadline(inner.settings.worker.store_write_timeout, inner.store.now()).await?;
     let mut visible = Vec::new();
     for question in questions {
         if question.expires_at.is_some_and(|end| end <= now) {
@@ -309,7 +310,8 @@ async fn visible_questions(
     // An asynchronous policy check can run past the expiration time.
     if visible.iter().any(|q| q.expires_at.is_some()) {
         let now =
-            within_store_deadline(inner.settings.store_write_timeout, inner.store.now()).await?;
+            within_store_deadline(inner.settings.worker.store_write_timeout, inner.store.now())
+                .await?;
         visible.retain(|q| q.expires_at.is_none_or(|end| end > now));
     }
     Ok(visible)

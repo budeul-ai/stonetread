@@ -5,6 +5,7 @@ mod support;
 use stonetread::prelude::*;
 use stonetread::testing::{Reply, ScriptedProvider, observers_delivered};
 use stonetread::{ErrorCode, RunRef, Store};
+use stonetread::{ExecutionScope, FinishedRun, ObserverError, RunObserver, callbacks::BoxFuture};
 
 struct ObservePrivateSummary;
 
@@ -52,7 +53,9 @@ async fn standalone_journal_is_inaccessible_to_conversation_operations() -> ston
     assert_eq!(run.run_ref(), key);
     assert!(
         runtime
-            .run_messages(&key)
+            .run_handle(&key)
+            .await?
+            .messages()
             .await?
             .iter()
             .any(|message| message.content == "draft")
@@ -129,15 +132,19 @@ async fn cancelling_the_root_reaches_an_approval_several_continuations_later()
     let mut current = root.clone();
     for _ in 0..2 {
         let question = current.wait().await?.pending_questions.remove(0);
-        current = runtime
-            .answer_run(&current.run_ref(), [Answer::approve(question.id)], &editor)
+        current = current
+            .answer([Answer::approve(question.id)], &editor)
             .await?;
     }
     let third = current.wait().await?.pending_questions.remove(0);
-    runtime.cancel(&RunRef::threadless("revision")).await?;
+    runtime
+        .run_handle(&RunRef::threadless("revision"))
+        .await?
+        .cancel()
+        .await?;
     assert_eq!(
-        runtime
-            .answer_run(&current.run_ref(), [Answer::approve(third.id)], &editor)
+        current
+            .answer([Answer::approve(third.id)], &editor)
             .await
             .expect_err("root cancellation closed the question")
             .code(),

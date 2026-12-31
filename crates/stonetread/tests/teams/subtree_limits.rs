@@ -56,9 +56,12 @@ async fn runtime(store: Shared, clock: &ClockOffset, model: &ScriptedProvider) -
 }
 
 async fn begin(rt: &Runtime, thread: &ThreadId, options: TaskOptions) -> TaskHandle {
-    rt.start_task_with(thread, "lead", &author(), "one", "Prepare a guide", options)
-        .await
-        .unwrap()
+    rt.start_task(
+        stonetread::TaskRequest::new(thread, "lead", &author(), "one", "Prepare a guide")
+            .options(options),
+    )
+    .await
+    .unwrap()
 }
 
 fn first_branch() -> ScriptedProvider {
@@ -305,9 +308,15 @@ async fn limits_survive_approval_and_restart(store: Shared, clock: ClockOffset) 
     let replay = begin(&rt, &thread, options).await;
     assert_eq!(replay.id(), root.id());
     assert!(
-        rt.start_task(&thread, "lead", &author(), "one", "Prepare a guide")
-            .await
-            .is_err()
+        rt.start_task(stonetread::TaskRequest::new(
+            &thread,
+            "lead",
+            &author(),
+            "one",
+            "Prepare a guide"
+        ))
+        .await
+        .is_err()
     );
     rt.answer(&thread, [Answer::approve(question.id)], &author())
         .await
@@ -352,12 +361,14 @@ async fn subtree_options_are_scoped_and_validated_before_admission() {
     let thread = ThreadId::generate();
     let owner = author();
     let submit = |limits| {
-        rt.start_task_for_message(
-            &thread,
-            "lead",
-            &owner,
-            Message::user("Two readers").id("question"),
-            limits,
+        rt.start_task(
+            stonetread::TaskRequest::for_message(
+                &thread,
+                "lead",
+                &owner,
+                Message::user("Two readers").id("question"),
+            )
+            .options(limits),
         )
     };
     let limits = Collaboration::new().max_steps(1).max_tasks(1);

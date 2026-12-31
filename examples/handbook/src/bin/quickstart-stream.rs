@@ -1,4 +1,5 @@
 use serde_json::json;
+use stonetread::Subscribe;
 use stonetread::agui::Event;
 use stonetread::prelude::*;
 use stonetread::testing::ScriptedProvider;

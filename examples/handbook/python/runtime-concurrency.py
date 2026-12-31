@@ -3,6 +3,7 @@ import asyncio
 from collections import defaultdict
 
 from stonetread import (
+    WorkerSettings,
     Agent, MemoryStore, Message, ModelParams, Runtime, ToolContext, qwen_cloud, tool,
 )
 
@@ -71,7 +72,7 @@ async def main():
     async with Runtime(
         store=MemoryStore(), model_providers=[qwen_cloud()], agents=[office],
         data={"rooms": {"소나무": 8, "단풍": 12}, "probe": probe},
-        max_concurrent_runs=2,
+        worker=WorkerSettings(max_concurrent_runs=2),
     ) as runtime:
         await compare(runtime, probe, shared_thread=False)
         await compare(runtime, probe, shared_thread=True)

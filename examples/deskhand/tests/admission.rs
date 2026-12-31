@@ -8,6 +8,10 @@ use deskhand::{
 };
 use serde_json::{Value, json};
 use stonetread::{
+    Outcome, RunStatus,
+    dispatch::{DispatchSnapshot, DispatchStatus, StepStatus},
+};
+use stonetread::{
     Store,
     prelude::*,
     store::RunQuery,
@@ -46,7 +50,10 @@ impl Desk {
                     .build()?,
             )
             .agent(Agent::builder("ops").model("scripted:ops").build()?)
-            .flush_interval(Duration::from_millis(1))
+            .worker(stonetread::WorkerSettings {
+                flush_interval: Duration::from_millis(1),
+                ..stonetread::WorkerSettings::default()
+            })
             .build()
             .await?;
         let app = App {

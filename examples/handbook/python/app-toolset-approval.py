@@ -1,15 +1,8 @@
 import asyncio
 from unittest import TestCase
 
-from stonetread import (
-    Agent,
-    Answer,
-    AnswerNotAllowedError,
-    MemoryStore,
-    Message,
-    Runtime,
-    Skill,
-)
+from stonetread import WorkerSettings, Agent, Answer, MemoryStore, Message, Runtime, Skill
+from stonetread.errors import AnswerNotAllowedError
 from stonetread.testing import Call, ScriptedProvider, ScriptedToolset, Text
 
 
@@ -32,7 +25,7 @@ async def toolset_tool_waits_for_approval():
         store=MemoryStore(),
         model_providers=[provider],
         agents=[Agent("notes", model="scripted", toolsets=[notion])],
-        flush_interval=0.001,
+        worker=WorkerSettings(flush_interval=0.001),
     ) as runtime:
         # 1. 승인 질문을 남기고 끝난다. toolset은 아직 불리지 않았다.
         run = await runtime.run(
@@ -68,7 +61,7 @@ async def model_reads_a_skill():
         store=MemoryStore(),
         model_providers=[provider],
         agents=[Agent("notes", model="scripted", skills=[skill])],
-        flush_interval=0.001,
+        worker=WorkerSettings(flush_interval=0.001),
     ) as runtime:
         run = await runtime.run(
             "t-1", "notes", messages=[Message.user("방금 회의 정리해 줘", author="user:minsu")]

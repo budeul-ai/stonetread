@@ -14,7 +14,13 @@ use std::time::Duration;
 use serde_json::json;
 use stonetread::prelude::*;
 use stonetread::testing::{Pause, Reply, ScriptedProvider};
-use stonetread::{ClockOffset, Frame, GrantId, NewGrant, QuestionStatus, RunSummaryQuery, Store};
+use stonetread::{
+    ClientToolResult, ErrorCode, GrantQuery, Outcome, QuestionId, RunStatus, Subscribe,
+    Subscription, ToolCallId, shutdown_signal,
+};
+use stonetread::{
+    ClockOffset, GrantId, NewGrant, QuestionStatus, RunSummaryQuery, Store, agui::Frame,
+};
 use support::{approval_tool, builder, request, scripted_agent, wait_until, within};
 
 fn code_of<T: std::fmt::Debug>(result: stonetread::Result<T>) -> ErrorCode {
@@ -114,7 +120,10 @@ async fn a_dropped_runtime_takes_no_more_runs() -> stonetread::Result<()> {
     let old_model = ScriptedProvider::new().then_text("from the dropped runtime");
     let old = builder(&store, &old_model)
         .agent(scripted_agent("assistant", vec![]))
-        .worker_name("old")
+        .worker(stonetread::WorkerSettings {
+            name: "old".into(),
+            ..crate::support::test_worker()
+        })
         .build()
         .await?;
     drop(old);
@@ -125,8 +134,11 @@ async fn a_dropped_runtime_takes_no_more_runs() -> stonetread::Result<()> {
         .then_text("from the new runtime");
     let new = builder(&store, &new_model)
         .agent(scripted_agent("assistant", vec![]))
-        .worker_name("new")
-        .max_concurrent_runs(1)
+        .worker(stonetread::WorkerSettings {
+            name: "new".into(),
+            max_concurrent_runs: 1,
+            ..crate::support::test_worker()
+        })
         .build()
         .await?;
     let first = new
@@ -459,11 +471,7 @@ async fn after_shutdown_each_call_that_needs_the_engine_is_shut_down() -> stonet
         shut_down,
         "submit_tool_results"
     );
-    assert_eq!(
-        code_of(runtime.cancel(&handle.run_ref()).await),
-        shut_down,
-        "cancel"
-    );
+    assert_eq!(code_of(handle.cancel().await), shut_down, "cancel");
     assert_eq!(
         code_of(runtime.cancel_thread(&thread).await),
         shut_down,
@@ -539,7 +547,10 @@ async fn a_wait_in_flight_returns_shut_down() -> stonetread::Result<()> {
         ScriptedProvider::new().then(Reply::text("끝나지 않는다").pause_after(0, held.clone()));
     let runtime = builder(&MemoryStore::new(), &provider)
         .agent(scripted_agent("assistant", vec![]))
-        .shutdown_timeout(Duration::from_millis(50))
+        .worker(stonetread::WorkerSettings {
+            shutdown_timeout: Duration::from_millis(50),
+            ..crate::support::test_worker()
+        })
         .build()
         .await?;
     let run = runtime
@@ -567,7 +578,10 @@ async fn a_wait_after_shutdown_gives_a_finished_runs_result() -> stonetread::Res
         .then(Reply::text("못 끝낸다").pause_after(0, held.clone()));
     let runtime = builder(&store, &provider)
         .agent(scripted_agent("assistant", vec![]))
-        .shutdown_timeout(Duration::from_millis(50))
+        .worker(stonetread::WorkerSettings {
+            shutdown_timeout: Duration::from_millis(50),
+            ..crate::support::test_worker()
+        })
         .build()
         .await?;
     let finished = runtime
@@ -643,7 +657,10 @@ async fn open_streams_say_closing_on_shutdown() -> stonetread::Result<()> {
         );
         let runtime = builder(&MemoryStore::new(), &provider)
             .agent(scripted_agent("assistant", vec![]))
-            .shutdown_timeout(Duration::from_millis(50))
+            .worker(stonetread::WorkerSettings {
+                shutdown_timeout: Duration::from_millis(50),
+                ..crate::support::test_worker()
+            })
             .build()
             .await?;
         let idle = ThreadId::generate();

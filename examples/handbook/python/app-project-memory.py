@@ -2,7 +2,6 @@ import asyncio
 
 from stonetread import (
     Agent,
-    AgentNotFoundError,
     ContextAddition,
     Instruction,
     MemoryStore,
@@ -13,6 +12,7 @@ from stonetread import (
     ToolContext,
     tool,
 )
+from stonetread.errors import AgentNotFoundError
 from stonetread.testing import Call, ScriptedProvider, Text
 
 PROJECT_THREADS = {"t-a", "t-b"}

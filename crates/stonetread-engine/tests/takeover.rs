@@ -938,7 +938,7 @@ async fn a19_a_handle_on_the_old_owner_still_sees_the_run_finish(backend: Backen
 crate::both!(hand_overs_do_not_count_toward_max_attempts, threads);
 async fn hand_overs_do_not_count_toward_max_attempts(backend: Backend) {
     let Some(h) = Setup::new(4)
-        .settings(|settings| settings.max_attempts = 2)
+        .settings(|settings| settings.worker.max_attempts = 2)
         .on(backend)
         .await
     else {
@@ -974,7 +974,7 @@ async fn hand_overs_do_not_count_toward_max_attempts(backend: Backend) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn lapses_and_panics_count_toward_max_attempts() {
     let h = Setup::new(4)
-        .settings(|settings| settings.max_attempts = 2)
+        .settings(|settings| settings.worker.max_attempts = 2)
         .memory()
         .await;
     let t = thread("t");
@@ -1284,8 +1284,8 @@ async fn unreadable_recovery_history_at_the_attempt_limit_terminates_without_run
     for fault in [Fault::Before, Fault::Hold(Hold::new())] {
         let h = Setup::new(2)
             .settings(|s| {
-                s.max_attempts = 1;
-                s.store_write_timeout = Duration::from_millis(200);
+                s.worker.max_attempts = 1;
+                s.worker.store_write_timeout = Duration::from_millis(200);
             })
             .memory()
             .await;

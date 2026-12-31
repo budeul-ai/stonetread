@@ -7,10 +7,8 @@ use std::time::{Duration, Instant};
 use futures::future::BoxFuture;
 use serde_json::Value;
 use stonetread_core::{
-    AgentKey, Author, CompactionRecord, Error, ExecutionScope, Grant, GrantId, GrantLookup,
-    JsonObject, MessageId, MessageQuery, ModelCallRecord, QuestionQuery, QuestionRecord, RunFinish,
-    RunQuery, RunRecord, RunRef, RunSummary, RunSummaryQuery, Store, StoreFuture, StoredMessage,
-    ToolCallId, ToolCallQuery, ToolCallRecord,
+    AgentKey, Author, Error, ExecutionScope, GrantId, JsonObject, MessageId, RunFinish, RunRecord,
+    RunRef, Store, StoreFuture, ToolCallId,
 };
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -51,7 +49,7 @@ pub struct OwnedRun {
 ///
 /// A body cannot reach a fenced method through it:
 ///
-/// ```compile_fail
+/// ```compile_fail,E0599
 /// fn write(store: &stonetread_engine::StoreReads, run: &stonetread_core::RunRef) {
 ///     let _ = store.release_run(run, "pod", 1, stonetread_core::Release::HandOver);
 /// }
@@ -68,7 +66,8 @@ impl std::fmt::Debug for StoreReads {
 }
 
 impl StoreReads {
-    stonetread_core::forward_store_methods!((pub(crate) store); event_pages);
+    stonetread_core::forward_store_methods!((pub store); run_records, run_history, grant_lookup);
+    stonetread_core::forward_store_methods!((pub(crate) store); execution_context, journal_reads, event_pages);
 
     pub(crate) fn new(store: Arc<dyn Store>) -> Self {
         Self { store }
@@ -76,20 +75,6 @@ impl StoreReads {
 
     pub(crate) fn now(&self) -> StoreFuture<'_, time::UtcDateTime> {
         self.store.now()
-    }
-
-    pub(crate) fn tool_invocation<'a>(
-        &'a self,
-        root: &'a stonetread_core::RunId,
-    ) -> StoreFuture<'a, Option<stonetread_core::ToolInvocation>> {
-        self.store.tool_invocation(root)
-    }
-
-    pub(crate) fn scope_state<'a>(
-        &'a self,
-        scope: &'a ExecutionScope,
-    ) -> StoreFuture<'a, Option<Value>> {
-        self.store.scope_state(scope)
     }
 
     pub(crate) fn grant_approver<'a>(
@@ -110,64 +95,8 @@ impl StoreReads {
         self.store.thread(scope)
     }
 
-    /// A run, or `None`.
-    pub fn run<'a>(&'a self, run: &'a RunRef) -> StoreFuture<'a, Option<RunRecord>> {
-        self.store.run(run)
-    }
-
-    /// A thread's runs that match the query.
-    pub fn runs<'a>(&'a self, query: &'a RunQuery) -> StoreFuture<'a, Vec<RunRecord>> {
-        self.store.runs(query)
-    }
-
-    pub(crate) fn task_journal<'a>(
-        &'a self,
-        link: &'a stonetread_core::TeamLink,
-        by: &'a Author,
-    ) -> StoreFuture<'a, Option<stonetread_core::store::TaskJournal>> {
-        self.store.task_journal(&link.thread, &link.task, by)
-    }
-
     pub(crate) async fn ensure_visible(&self, run: &RunRecord) -> stonetread_core::Result<()> {
         crate::visibility::ensure_run(self.store.as_ref(), run).await
-    }
-
-    pub(crate) fn first_continuation<'a>(
-        &'a self,
-        scope: &'a ExecutionScope,
-        agent: &'a AgentKey,
-        asking: &'a stonetread_core::RunId,
-    ) -> StoreFuture<'a, Option<stonetread_core::RunId>> {
-        self.store.first_continuation(scope, agent, asking)
-    }
-
-    /// A thread's messages that match the query.
-    pub fn messages<'a>(&'a self, query: &'a MessageQuery) -> StoreFuture<'a, Vec<StoredMessage>> {
-        self.store.messages(query)
-    }
-
-    /// A thread's tool calls that match the query.
-    pub fn tool_calls<'a>(
-        &'a self,
-        query: &'a ToolCallQuery,
-    ) -> StoreFuture<'a, Vec<ToolCallRecord>> {
-        self.store.tool_calls(query)
-    }
-
-    /// A thread's questions that match the query.
-    pub fn questions<'a>(
-        &'a self,
-        query: &'a QuestionQuery,
-    ) -> StoreFuture<'a, Vec<QuestionRecord>> {
-        self.store.questions(query)
-    }
-
-    pub(crate) fn dispatch_links<'a>(
-        &'a self,
-        scope: &'a ExecutionScope,
-        inputs: &'a [MessageId],
-    ) -> StoreFuture<'a, Vec<(stonetread_core::RunId, MessageId)>> {
-        self.store.dispatch_links(scope, inputs)
     }
 
     pub(crate) fn dispatch_snapshot<'a>(
@@ -178,31 +107,17 @@ impl StoreReads {
         self.store.dispatch_snapshot(thread, id)
     }
 
-    /// The latest compaction summary of the agent in the thread.
-    pub fn latest_compaction<'a>(
-        &'a self,
-        scope: &'a ExecutionScope,
-        agent: &'a AgentKey,
-    ) -> StoreFuture<'a, Option<CompactionRecord>> {
-        self.store.latest_compaction(scope, agent)
+    pub(crate) async fn ensure_thread(
+        &self,
+        thread: &stonetread_core::ThreadId,
+    ) -> stonetread_core::Result<()> {
+        crate::visibility::ensure_thread(self.store.as_ref(), thread).await
     }
+}
 
-    /// Run summaries that match the query.
-    pub fn run_summaries<'a>(
-        &'a self,
-        query: &'a RunSummaryQuery,
-    ) -> StoreFuture<'a, Vec<RunSummary>> {
-        self.store.run_summaries(query)
-    }
-
-    /// A run's model calls, in order.
-    pub fn model_calls<'a>(&'a self, run: &'a RunRef) -> StoreFuture<'a, Vec<ModelCallRecord>> {
-        self.store.model_calls(run)
-    }
-
-    /// The live remembered approval that matches, if any.
-    pub fn find_grant<'a>(&'a self, lookup: &'a GrantLookup) -> StoreFuture<'a, Option<Grant>> {
-        self.store.find_grant(lookup)
+impl crate::engine::Inner {
+    pub(crate) fn reads(&self) -> StoreReads {
+        StoreReads::new(self.store.clone())
     }
 }
 
@@ -313,7 +228,7 @@ struct LeaseView {
 impl RunSignals {
     pub(crate) fn new(clock: LocalClock, settings: &EngineSettings, renewed_at: Instant) -> Self {
         Self {
-            hook_timeout: settings.hook_timeout,
+            hook_timeout: settings.limits.hook_timeout,
             cancel: CancellationToken::new(),
             release: CancellationToken::new(),
             lost: CancellationToken::new(),
@@ -321,7 +236,7 @@ impl RunSignals {
             hurry: None,
             view: Arc::new(LeaseView {
                 clock,
-                duration: settings.lease_duration,
+                duration: settings.worker.lease_duration,
                 margin: settings.lease_margin(),
                 renewed_at: Mutex::new(renewed_at),
             }),

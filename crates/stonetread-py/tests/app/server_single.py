@@ -10,7 +10,9 @@ from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, Request, Response
 from fastapi.responses import StreamingResponse
-from stonetread import Agent, MysqlStore, Runtime, SSE_HEADERS, StoneTreadError, qwen_cloud
+from stonetread import Agent, Runtime, StoneTreadError, qwen_cloud
+from stonetread.agui import SSE_HEADERS
+from stonetread.store import MysqlStore
 
 
 @asynccontextmanager

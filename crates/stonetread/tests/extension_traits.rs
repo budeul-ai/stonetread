@@ -19,6 +19,11 @@ use stonetread::event::{
 use stonetread::prelude::*;
 use stonetread::testing::ScriptedProvider;
 use stonetread::{
+    AgentResolver, Compaction, ContextAddition, ContextError, ContextPolicy, ContextSource,
+    ErrorCode, GateError, Instruction, Question, ResolveError, RunStart, SummaryPolicy, ToolEvent,
+    callbacks::BoxFuture,
+};
+use stonetread::{
     CompactionInput, CompactionOutput, CustomCompaction, CustomSummary, GateOutput, IntoTool,
     MayAnswerOutput, PostedQuestion, RunSummaryQuery, Store, SummaryInput, SummaryOutput,
     ToolContextParts, ToolHost, ToolOutput, Toolset, ToolsetCall, ToolsetCallError, ToolsetListing,
@@ -168,7 +173,9 @@ async fn exact_answer_requires_a_capable_store_for_a_delegated_run() -> stonetre
     let thread = ThreadId::generate();
     let by = Author::user("sam");
     let task = writer
-        .start_task(&thread, "mail", &by, "one", "Send")
+        .start_task(stonetread::TaskRequest::new(
+            &thread, "mail", &by, "one", "Send",
+        ))
         .await?;
     let questions = support::within("approval", task.wait_for_questions(&by))
         .await?
@@ -176,7 +183,10 @@ async fn exact_answer_requires_a_capable_store_for_a_delegated_run() -> stonetre
     let q = &questions[0];
     let request = RunRef::standalone_child(task.snapshot().await?.instance_id, &q.run_id);
     let error = reader
-        .answer_run(&request, [Answer::approve(&q.id)], &by)
+        .run_handle(&request)
+        .await
+        .unwrap()
+        .answer([Answer::approve(&q.id)], &by)
         .await
         .unwrap_err();
     assert_eq!(error.code(), ErrorCode::InvalidArgument);

@@ -1,14 +1,7 @@
 import asyncio
 
-from stonetread import (
-    Agent,
-    Answer,
-    MemoryStore,
-    Message,
-    Runtime,
-    ToolOutcomeUnknown,
-    tool,
-)
+from stonetread import Agent, Answer, MemoryStore, Message, Runtime, tool
+from stonetread.errors import ToolOutcomeUnknown
 from stonetread.testing import Call, ScriptedProvider, Text
 
 

@@ -226,7 +226,7 @@ crate::both!(
 );
 async fn c5_a_message_just_before_a_start_goes_in_a_wrapping_run(backend: Backend) {
     let Some(h) = Setup::new(2)
-        .engine_settings(0, |settings| settings.max_concurrent_runs = 1)
+        .engine_settings(0, |settings| settings.worker.max_concurrent_runs = 1)
         .on(backend)
         .await
     else {

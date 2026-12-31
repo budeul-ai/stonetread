@@ -3,6 +3,7 @@ use super::*;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use stonetread::AnswerKind;
 use stonetread::testing::ScriptedToolset;
+use stonetread::{ErrorCode, GrantQuery, NewGrant, ToolOutcomeReason};
 
 async fn grant_options(app: App) {
     for ask in [false, true] {
@@ -75,14 +76,20 @@ async fn remember_on_the_originating_thread(app: App) {
     app.script("mail", [send("one"), Reply::text("Sent")]);
     let msg = Message::user("Make a delivery").id("user-request");
     let task = rt
-        .start_task_for_message(&app.thread, "mail", &app.user, msg.clone(), reuse)
+        .start_task(
+            stonetread::TaskRequest::for_message(&app.thread, "mail", &app.user, msg.clone())
+                .options(reuse),
+        )
         .await
         .unwrap();
     let q = app.question(&task).await;
     assert!(q.remember.is_some());
     for changed in [unattended.clone(), TaskOptions::new()] {
         let retry = rt
-            .start_task_for_message(&app.thread, "mail", &app.user, msg.clone(), changed)
+            .start_task(
+                stonetread::TaskRequest::for_message(&app.thread, "mail", &app.user, msg.clone())
+                    .options(changed),
+            )
             .await;
         assert_eq!(retry.err().unwrap().code(), ErrorCode::InvalidArgument);
     }
@@ -100,13 +107,15 @@ async fn remember_on_the_originating_thread(app: App) {
     // A worker allowed to reuse the requester's grant cannot use it for someone else.
     app.script("mail", [send("other"), Reply::text("Done")]);
     let other = rt
-        .start_task_with(
-            &app.thread,
-            "mail",
-            &Author::user("other"),
-            "other",
-            "Send",
-            unattended.clone(),
+        .start_task(
+            stonetread::TaskRequest::new(
+                &app.thread,
+                "mail",
+                &Author::user("other"),
+                "other",
+                "Send",
+            )
+            .options(unattended.clone()),
         )
         .await
         .unwrap();
@@ -209,13 +218,13 @@ async fn account_owner_gets_only_the_question(app: App) {
         .await
         .unwrap();
     let task = rt
-        .start_task(
+        .start_task(stonetread::TaskRequest::new(
             &app.thread,
             "notes",
             &app.user,
             "private-task",
             "Post notes",
-        )
+        ))
         .await
         .unwrap();
     let questions = task.wait_for_questions(&owner).await.unwrap().unwrap();
@@ -308,7 +317,10 @@ async fn expired_parent_cannot_create_a_grant(app: App) {
     let rt = app
         .builder(&app.store)
         .manual_ticks()
-        .operation_timeout(Duration::from_secs(60))
+        .limits(stonetread::ExecutionLimits {
+            operation_timeout: Some(Duration::from_secs(60)),
+            ..stonetread::ExecutionLimits::default()
+        })
         .agent(
             agent("lead")
                 .collaboration(Collaboration::new())
@@ -333,13 +345,9 @@ async fn expired_parent_cannot_create_a_grant(app: App) {
         app.script("research", [wait()]);
         app.script("mail", [send("private")]);
         let root = rt
-            .start_task_with(
-                &app.thread,
-                "lead",
-                &app.user,
-                id,
-                "Work",
-                TaskOptions::new().reuse_thread_grants(true),
+            .start_task(
+                stonetread::TaskRequest::new(&app.thread, "lead", &app.user, id, "Work")
+                    .options(TaskOptions::new().reuse_thread_grants(true)),
             )
             .await
             .unwrap();
@@ -373,12 +381,11 @@ async fn expired_parent_cannot_create_a_grant(app: App) {
         } else {
             let approve = Answer::approve(&q.id).remember(Remember::Thread);
             let result = if id == "by-run" {
-                rt.answer_run(
-                    &RunRef::standalone_child(scope, &q.run_id),
-                    [approve],
-                    &app.user,
-                )
-                .await
+                rt.run_handle(&RunRef::standalone_child(scope, &q.run_id))
+                    .await
+                    .unwrap()
+                    .answer([approve], &app.user)
+                    .await
             } else {
                 rt.answer(&app.thread, [approve], &app.user).await
             };
@@ -395,7 +402,13 @@ async fn expired_parent_cannot_create_a_grant(app: App) {
         }
         rt.test_control().tick_sweep().await;
         assert_eq!(root.wait().await.unwrap().status, TaskStatus::Expired);
-        let usage = rt.task_usage(&app.thread, child, &app.user).await.unwrap();
+        let usage = rt
+            .task_handle(&app.thread, child)
+            .await
+            .unwrap()
+            .usage(&app.user)
+            .await
+            .unwrap();
         assert_eq!(usage.run_ids, [q.run_id]);
         assert!(app.sent().is_empty());
     }

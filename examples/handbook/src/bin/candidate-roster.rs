@@ -3,6 +3,12 @@ use anyhow::{Result, ensure};
 use serde_json::json;
 use std::sync::{Arc, Mutex};
 use stonetread::{
+    RunStart, TaskStatus,
+    definition::{
+        AgentRead, AgentSource, CandidateRef, RunDefinition, RunDefinitionRead, StoredAgent,
+    },
+};
+use stonetread::{
     prelude::*,
     testing::{Reply, ScriptedProvider},
 };
@@ -80,13 +86,13 @@ async fn main() -> Result<()> {
         .build()
         .await?;
     let root = rt
-        .start_task(
+        .start_task(TaskRequest::new(
             &"cove".into(),
             "desk",
             &Author::user("hiker"),
             "walk",
             "When can I cross?",
-        )
+        ))
         .await?;
     let answer = root.wait().await?;
     ensure!(answer.status == TaskStatus::Completed);

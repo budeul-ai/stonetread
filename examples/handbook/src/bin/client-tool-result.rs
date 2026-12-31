@@ -2,6 +2,7 @@ use serde_json::json;
 use stonetread::agui;
 use stonetread::prelude::*;
 use stonetread::testing::ScriptedProvider;
+use stonetread::{ClientToolResult, Outcome};
 
 #[tokio::main]
 async fn main() -> stonetread::Result<()> {

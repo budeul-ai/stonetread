@@ -2,6 +2,13 @@
 
 [빠른 시작](../../docs/examples/quickstart.md)과 [Components](../../docs/components/index.mdx)의 **전체 코드**에 표시되는 파일들이다. Rust 프로그램은 `src/bin/`, Python 프로그램은 `python/`에 있다. 아래 명령은 StoneTread 저장소 루트에서 실행한다.
 
+[Rust](src/bin/import-paths.rs)와 [Python](python/import-paths.py)에서 같은 YAML을 등록하고 안내소 질문 하나에 답한다. 기본 실행 코드와 정의 발행에 필요한 명시적 import를 비교할 수 있다.
+
+```sh
+cargo run --locked --manifest-path examples/handbook/Cargo.toml --bin import-paths
+python3 examples/handbook/python/import-paths.py
+```
+
 ```sh
 cargo run --locked --manifest-path examples/handbook/Cargo.toml --bin quickstart-weather
 uv run --locked --project examples/handbook python examples/handbook/python/quickstart-weather.py
@@ -11,6 +18,7 @@ uv run --locked --project examples/handbook python examples/handbook/python/quic
 
 | 실행하려는 예제 | 준비 |
 | --- | --- |
+| [`parcel-archive`](src/bin/parcel-archive.rs) | 배송 업무의 저장소를 감싸고 실행 워커를 교체한 후 같은 승인 응답을 재전송한다. 운송장이 한 장만 출력되는지 확인한다. |
 | [`keyed-input`](src/bin/keyed-input.rs) | 좌석 예약 승인 응답을 잃은 뒤 같은 결정을 재전송하고, 같은 요청 ID를 다른 좌석에 재사용하면 거절되는지 확인한다. |
 | [`print-catalog`](src/bin/print-catalog.rs) | 워커를 시작하지 않고 후보를 묶어서 검사한 뒤 판본을 발행한다. |
 | [`library-counter`](src/bin/library-counter.rs) | 기본 도구와 대출 Skill의 추가 도구를 구분하고 정책에서 `AgentResources`를 읽는다. |

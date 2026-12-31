@@ -1,7 +1,8 @@
 import asyncio
 import os
 
-from stonetread import Agent, Message, MysqlStore, Runtime
+from stonetread import Agent, Message, Runtime
+from stonetread.store import MysqlStore
 from stonetread.testing import ScriptedProvider
 
 

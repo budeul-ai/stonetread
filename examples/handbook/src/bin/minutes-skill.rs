@@ -1,4 +1,5 @@
 use serde_json::json;
+use stonetread::SkillToolset;
 use stonetread::prelude::*;
 use stonetread::testing::ScriptedProvider;
 
@@ -17,7 +18,7 @@ async fn main() -> stonetread::Result<()> {
     let minutes = SkillToolset::new(skill).tool(format_decision);
     let agent = Agent::builder("office")
         .model("scripted")
-        .skill_toolset(minutes)
+        .skill(minutes)
         .build()?;
     let model = ScriptedProvider::new()
         .then_call("format_decision", json!({"decision": "금요일 배포"}))

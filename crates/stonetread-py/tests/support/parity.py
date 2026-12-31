@@ -46,6 +46,7 @@ FILES = {
     "test_delegated_approvals.py": None,
     "test_gemini.py": "gemini.rs",
     "test_definitions.py": "definitions.rs",
+    "test_execution_policy.py": "execution_policy.rs",
 }
 # Rust files whose tests without a Python twin are listed as `rust_only`, with the twin files'.
 ALSO_SCANNED = ["shutdown.rs", "sigterm.rs"]

@@ -17,6 +17,10 @@ use stonetread::testing::{
     Pause, Reply, ScriptedProvider, ScriptedToolset, observers_delivered, run_start, tool_context,
 };
 use stonetread::{ClockOffset, Store, Toolset, ToolsetTool};
+use stonetread::{
+    ErrorCode, FinishedRun, ObserverError, Outcome, Question, RunObserver, StoredMessage,
+    Subscribe, ToolsetPolicy, callbacks::BoxFuture,
+};
 use support::{builder, within};
 use tokio::sync::Notify;
 

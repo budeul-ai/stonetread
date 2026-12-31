@@ -17,8 +17,12 @@ pub use time::UtcDateTime;
 /// `grants`, `thread_admin`, `reads`, `maintenance` and `event_pages`.
 /// An inherent impl can expose just the reads used by subscriptions, e.g.
 /// `forward_store_methods!((pub(crate) inner); subscription_reads, event_pages);`.
-/// The `reads` group includes `subscription_reads`.
+/// The `reads` group includes `run_history`, `execution_context` and
+/// `subscription_reads`. The latter includes `run_records` and `journal_reads`.
+/// The `grants` group includes `grant_lookup`.
+/// To expose only run-body queries, forward `run_records, run_history, grant_lookup`.
 /// [`Store::team_store`](crate::Store::team_store),
+/// [`Store::supports_stop_observers`](crate::Store::supports_stop_observers),
 /// [`Store::supports_public_id_hint`](crate::Store::supports_public_id_hint) and
 /// [`Store::supports_delegated_approvals`](crate::Store::supports_delegated_approvals)
 /// are outside these groups. Forward them explicitly only when the wrapper
@@ -36,6 +40,78 @@ macro_rules! forward_store_methods {
             $(self.$hook(stringify!($name));)?
             self.$inner.$name($($arg),*)
         }
+    };
+    (@group $receiver:tt run_records) => {
+        $crate::forward_store_methods!(@methods $receiver;
+            fn run<'a>(&'a self, run: &'a $crate::RunRef) -> $crate::StoreFuture<'a, Option<$crate::RunRecord>>;
+            fn messages<'a>(
+                &'a self,
+                query: &'a $crate::MessageQuery,
+            ) -> $crate::StoreFuture<'a, Vec<$crate::StoredMessage>>;
+            fn tool_calls<'a>(
+                &'a self,
+                query: &'a $crate::ToolCallQuery,
+            ) -> $crate::StoreFuture<'a, Vec<$crate::ToolCallRecord>>;
+            fn questions<'a>(
+                &'a self,
+                query: &'a $crate::QuestionQuery,
+            ) -> $crate::StoreFuture<'a, Vec<$crate::QuestionRecord>>;
+        );
+    };
+    (@group $receiver:tt run_history) => {
+        $crate::forward_store_methods!(@methods $receiver;
+            fn runs<'a>(&'a self, query: &'a $crate::RunQuery) -> $crate::StoreFuture<'a, Vec<$crate::RunRecord>>;
+            fn latest_compaction<'a>(
+                &'a self,
+                thread_id: &'a $crate::ExecutionScope,
+                agent: &'a $crate::AgentKey,
+            ) -> $crate::StoreFuture<'a, Option<$crate::CompactionRecord>>;
+            fn model_calls<'a>(
+                &'a self,
+                run: &'a $crate::RunRef,
+            ) -> $crate::StoreFuture<'a, Vec<$crate::ModelCallRecord>>;
+            fn run_summaries<'a>(
+                &'a self,
+                query: &'a $crate::RunSummaryQuery,
+            ) -> $crate::StoreFuture<'a, Vec<$crate::RunSummary>>;
+        );
+    };
+    (@group $receiver:tt grant_lookup) => {
+        $crate::forward_store_methods!(@methods $receiver;
+            fn find_grant<'a>(
+                &'a self,
+                lookup: &'a $crate::GrantLookup,
+            ) -> $crate::StoreFuture<'a, Option<$crate::Grant>>;
+        );
+    };
+    (@group $receiver:tt execution_context) => {
+        $crate::forward_store_methods!(@methods $receiver;
+            fn tool_invocation<'a>(
+                &'a self, root: &'a $crate::RunId,
+            ) -> $crate::StoreFuture<'a, Option<$crate::ToolInvocation>>;
+            fn scope_state<'a>(
+                &'a self,
+                scope: &'a $crate::ExecutionScope,
+            ) -> $crate::StoreFuture<'a, Option<$crate::store_forward::JsonValue>>;
+            fn dispatch_links<'a>(
+                &'a self,
+                scope: &'a $crate::ExecutionScope,
+                inputs: &'a [$crate::MessageId],
+            ) -> $crate::StoreFuture<'a, Vec<($crate::RunId, $crate::MessageId)>>;
+        );
+    };
+    (@group $receiver:tt journal_reads) => {
+        $crate::forward_store_methods!(@methods $receiver;
+            fn task_journal<'a>(
+                &'a self, thread: &'a $crate::ThreadId, task_id: &'a str, by: &'a $crate::Author,
+            ) -> $crate::StoreFuture<'a, Option<$crate::store::TaskJournal>>;
+            fn first_continuation<'a>(
+                &'a self,
+                scope: &'a $crate::ExecutionScope,
+                agent: &'a $crate::AgentKey,
+                asking: &'a $crate::RunId,
+            ) -> $crate::StoreFuture<'a, Option<$crate::RunId>>;
+        );
     };
     (@group $receiver:tt event_writes) => {
         $crate::forward_store_methods!(@methods $receiver;
@@ -284,11 +360,8 @@ macro_rules! forward_store_methods {
         );
     };
     (@group $receiver:tt grants) => {
+        $crate::forward_store_methods!(@group $receiver grant_lookup);
         $crate::forward_store_methods!(@methods $receiver;
-            fn find_grant<'a>(
-                &'a self,
-                lookup: &'a $crate::GrantLookup,
-            ) -> $crate::StoreFuture<'a, Option<$crate::Grant>>;
             fn grant_approver<'a>(
                 &'a self,
                 scope: &'a $crate::ExecutionScope,
@@ -319,6 +392,8 @@ macro_rules! forward_store_methods {
         );
     };
     (@group $receiver:tt reads) => {
+        $crate::forward_store_methods!(@group $receiver execution_context);
+        $crate::forward_store_methods!(@group $receiver run_history);
         $crate::forward_store_methods!(@group $receiver subscription_reads);
         $crate::forward_store_methods!(@methods $receiver;
             fn delegated_questions<'a>(
@@ -326,41 +401,17 @@ macro_rules! forward_store_methods {
                 thread: &'a $crate::ThreadId,
                 ids: &'a [$crate::QuestionId],
             ) -> $crate::StoreFuture<'a, Vec<$crate::QuestionRecord>>;
-            fn tool_invocation<'a>(
-                &'a self, root: &'a $crate::RunId,
-            ) -> $crate::StoreFuture<'a, Option<$crate::ToolInvocation>>;
-            fn scope_state<'a>(
-                &'a self,
-                scope: &'a $crate::ExecutionScope,
-            ) -> $crate::StoreFuture<'a, Option<$crate::store_forward::JsonValue>>;
             fn thread_usage<'a>(
                 &'a self, thread: &'a $crate::ThreadId, by: &'a $crate::Author,
             ) -> $crate::StoreFuture<'a, $crate::ThreadUsage>;
             fn task_usage<'a>(
                 &'a self, thread: &'a $crate::ThreadId, task_id: &'a str, by: &'a $crate::Author,
             ) -> $crate::StoreFuture<'a, $crate::TaskUsage>;
-            fn runs<'a>(&'a self, query: &'a $crate::RunQuery) -> $crate::StoreFuture<'a, Vec<$crate::RunRecord>>;
-            fn dispatch_links<'a>(
-                &'a self,
-                scope: &'a $crate::ExecutionScope,
-                inputs: &'a [$crate::MessageId],
-            ) -> $crate::StoreFuture<'a, Vec<($crate::RunId, $crate::MessageId)>>;
-            fn latest_compaction<'a>(
-                &'a self,
-                thread_id: &'a $crate::ExecutionScope,
-                agent: &'a $crate::AgentKey,
-            ) -> $crate::StoreFuture<'a, Option<$crate::CompactionRecord>>;
-            fn model_calls<'a>(
-                &'a self,
-                run: &'a $crate::RunRef,
-            ) -> $crate::StoreFuture<'a, Vec<$crate::ModelCallRecord>>;
-            fn run_summaries<'a>(
-                &'a self,
-                query: &'a $crate::RunSummaryQuery,
-            ) -> $crate::StoreFuture<'a, Vec<$crate::RunSummary>>;
         );
     };
     (@group $receiver:tt subscription_reads) => {
+        $crate::forward_store_methods!(@group $receiver journal_reads);
+        $crate::forward_store_methods!(@group $receiver run_records);
         $crate::forward_store_methods!(@methods $receiver;
             fn thread<'a>(
                 &'a self,
@@ -378,33 +429,11 @@ macro_rules! forward_store_methods {
                 &'a self,
                 thread_id: &'a $crate::ExecutionScope,
             ) -> $crate::StoreFuture<'a, $crate::StoredConversation>;
-            fn run<'a>(&'a self, run: &'a $crate::RunRef) -> $crate::StoreFuture<'a, Option<$crate::RunRecord>>;
-            fn task_journal<'a>(
-                &'a self, thread: &'a $crate::ThreadId, task_id: &'a str, by: &'a $crate::Author,
-            ) -> $crate::StoreFuture<'a, Option<$crate::store::TaskJournal>>;
             fn response_boundary<'a>(
                 &'a self,
                 scope: &'a $crate::ExecutionScope,
                 request: &'a $crate::RunId,
             ) -> $crate::StoreFuture<'a, Option<$crate::store::ResponseBoundary>>;
-            fn first_continuation<'a>(
-                &'a self,
-                scope: &'a $crate::ExecutionScope,
-                agent: &'a $crate::AgentKey,
-                asking: &'a $crate::RunId,
-            ) -> $crate::StoreFuture<'a, Option<$crate::RunId>>;
-            fn messages<'a>(
-                &'a self,
-                query: &'a $crate::MessageQuery,
-            ) -> $crate::StoreFuture<'a, Vec<$crate::StoredMessage>>;
-            fn tool_calls<'a>(
-                &'a self,
-                query: &'a $crate::ToolCallQuery,
-            ) -> $crate::StoreFuture<'a, Vec<$crate::ToolCallRecord>>;
-            fn questions<'a>(
-                &'a self,
-                query: &'a $crate::QuestionQuery,
-            ) -> $crate::StoreFuture<'a, Vec<$crate::QuestionRecord>>;
             fn events<'a>(
                 &'a self,
                 thread_id: &'a $crate::ExecutionScope,

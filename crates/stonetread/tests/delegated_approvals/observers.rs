@@ -1,6 +1,9 @@
 //! Notifications follow the stored task, not a particular process or Run.
 use super::*;
 use stonetread::testing::observers_delivered;
+use stonetread::{
+    ErrorCode, FinishedTask, ObserverError, TaskObserver, WaitingTask, callbacks::BoxFuture,
+};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 #[derive(Clone)]
@@ -214,10 +217,7 @@ async fn expired_before_first_run_and_failed_model(app: App) {
     assert_eq!(notice.id, expired.id());
     assert_eq!(notice.status, TaskStatus::Expired);
     assert_eq!(
-        rt.task_usage(&app.thread, expired.id(), &app.user)
-            .await
-            .unwrap()
-            .run_ids,
+        expired.usage(&app.user).await.unwrap().run_ids,
         Vec::<RunId>::new()
     );
     app.script(
@@ -260,7 +260,13 @@ async fn child_wait_does_not_finish_root(app: App) {
         .await
         .unwrap();
     let root = rt
-        .start_task(&app.thread, "lead", &app.user, "root", "Work")
+        .start_task(stonetread::TaskRequest::new(
+            &app.thread,
+            "lead",
+            &app.user,
+            "root",
+            "Work",
+        ))
         .await
         .unwrap();
     let waiting = notices.recv().await.unwrap();

@@ -108,7 +108,7 @@ fn installing_in_an_existing_store_reuses_the_opaque_revision_and_refuses_retire
 -> Result<()> {
     let draft = |id: &str| {
         let spec = edition(&id.into(), "new");
-        let uses = spec.uses();
+        let uses = spec.declared_resources();
         CheckedAgent::from_validated(spec, uses)
     };
     let actor = Author::user("publisher");

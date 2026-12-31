@@ -1,4 +1,5 @@
 use std::time::Duration;
+use stonetread::RunStatus;
 use stonetread::prelude::*;
 use stonetread::testing::{Pause, Reply, ScriptedProvider};
 
@@ -17,7 +18,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .store(MemoryStore::new())
         .model_provider(provider.clone())
         .agent(Agent::builder("assistant").model("scripted").build()?)
-        .flush_interval(Duration::from_millis(1))
+        .worker(stonetread::WorkerSettings {
+            flush_interval: Duration::from_millis(1),
+            ..stonetread::WorkerSettings::default()
+        })
         .build()
         .await?;
     let thread = ThreadId::generate();

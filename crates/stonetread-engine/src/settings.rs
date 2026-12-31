@@ -80,6 +80,199 @@ pub(crate) const WAIT_POLL_MAX: Duration = Duration::from_secs(1);
 /// trial's output hub).
 pub(crate) const MAX_CYCLES_A_TICK: u32 = 4;
 
+/// Lease ownership, concurrency, durable writes, retries and shutdown for one worker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerSettings {
+    /// The name written as `lease_owner`. Default: `worker-` and 12 hex digits of a UUID v7.
+    pub name: String,
+    /// How long a lease lasts; it is renewed every third of it. Default 15 s.
+    pub lease_duration: Duration,
+    /// The write cycle. Default 100 ms.
+    pub flush_interval: Duration,
+    /// Deadline per fenced write, ownership operation or sweep query. Default 15 s.
+    /// A timed-out fenced write is retried with its original input.
+    pub store_write_timeout: Duration,
+    /// Optional retry window after a fenced write's first store failure. Unset uses three retries.
+    pub store_retry_for: Option<Duration>,
+    /// How many runs this process runs at once. Default 64.
+    pub max_concurrent_runs: u32,
+    /// How many times a run may be taken on before it fails. Default 5.
+    pub max_attempts: u32,
+    /// How long `shutdown` waits for the runs. Default 20 s.
+    pub shutdown_timeout: Duration,
+    /// How long a failing observer is tried again, counted from the run's finish; then it is
+    /// given up with one ERROR line. Default 24 h; more than 0, at most
+    /// 366 days.
+    pub observer_retry_for: Duration,
+}
+
+impl Default for WorkerSettings {
+    fn default() -> Self {
+        Self {
+            name: default_worker_name(),
+            lease_duration: Duration::from_secs(15),
+            flush_interval: Duration::from_millis(100),
+            store_write_timeout: Duration::from_secs(15),
+            store_retry_for: None,
+            max_concurrent_runs: 64,
+            max_attempts: 5,
+            shutdown_timeout: Duration::from_secs(20),
+            observer_retry_for: Duration::from_hours(24),
+        }
+    }
+}
+
+/// Time and resource limits for executions, including their continuations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecutionLimits {
+    /// Optional deadline for each application hook.
+    pub hook_timeout: Option<Duration>,
+    /// Optional deadline for one tool execution after dispatch.
+    pub tool_timeout: Option<Duration>,
+    /// Maximum tool calls dispatched concurrently by one step; unlimited by default.
+    pub max_parallel_tools: Option<usize>,
+    /// Limit admitted model calls, including compactions, across a root operation and its continuations.
+    pub operation_max_model_calls: Option<u32>,
+    /// Stop dispatching more model work once reported or estimated operation tokens reach this total.
+    pub operation_max_tokens: Option<u64>,
+    /// Time spent in running runs of an operation; gaps between runs do not count.
+    pub operation_timeout: Option<Duration>,
+    /// How long a client tool's result is waited for. Default 60 s.
+    pub client_tool_timeout: Duration,
+    /// How long a sub-agent's task is waited for when its `Subagent` gives no timeout
+    /// (subagents.md "설정"). Default 30 min; 1 s to 24 h.
+    pub subagent_timeout: Duration,
+    /// How many `delegate_task` calls one step may park; the calls past it fail without running.
+    /// Default 8; 1 to 64.
+    pub max_subagents_per_step: usize,
+    /// Default time to answer a question without its own deadline. Unset means no deadline.
+    pub question_timeout: Option<Duration>,
+}
+
+impl Default for ExecutionLimits {
+    fn default() -> Self {
+        Self {
+            hook_timeout: None,
+            tool_timeout: None,
+            max_parallel_tools: None,
+            operation_max_model_calls: None,
+            operation_max_tokens: None,
+            operation_timeout: None,
+            client_tool_timeout: Duration::from_mins(1),
+            subagent_timeout: Duration::from_mins(30),
+            max_subagents_per_step: 8,
+            question_timeout: None,
+        }
+    }
+}
+
+/// `worker-` and the last 12 hex digits of a UUID v7 (the random part, so two processes started
+/// in the same millisecond differ).
+fn default_worker_name() -> String {
+    let uuid = uuid::Uuid::now_v7().simple().to_string();
+    format!("worker-{}", &uuid[uuid.len() - 12..])
+}
+
+fn duration(name: &str, value: Duration, max: Duration) -> Result<()> {
+    stonetread_core::limits::check_duration(name, value)?;
+    if value.is_zero() || value > max {
+        return Err(Error::invalid_argument(format!(
+            "{name} ({value:?}) must be positive and at most {max:?}"
+        )));
+    }
+    Ok(())
+}
+
+impl WorkerSettings {
+    /// Check worker identity, lease renewal, positive counts and retry bounds.
+    pub fn validate(&self) -> Result<()> {
+        stonetread_core::limits::check_lease_owner(&self.name).map_err(|error| {
+            Error::invalid_argument(format!("worker.name: {}", error.message()))
+        })?;
+        for (name, value) in [
+            ("worker.lease_duration", self.lease_duration),
+            ("worker.flush_interval", self.flush_interval),
+            ("worker.store_write_timeout", self.store_write_timeout),
+            ("worker.shutdown_timeout", self.shutdown_timeout),
+        ] {
+            duration(name, value, MAX_SHORT_DURATION)?;
+        }
+        if let Some(value) = self.store_retry_for {
+            duration("worker.store_retry_for", value, MAX_SHORT_DURATION)?;
+        }
+        duration(
+            "worker.observer_retry_for",
+            self.observer_retry_for,
+            MAX_LONG_DURATION,
+        )?;
+        if self.lease_duration < self.flush_interval * 3 {
+            return Err(Error::invalid_argument(
+                "worker.lease_duration must be at least three times worker.flush_interval",
+            ));
+        }
+        if self.max_concurrent_runs == 0 {
+            return Err(Error::invalid_argument(
+                "worker.max_concurrent_runs must be at least 1",
+            ));
+        }
+        if self.max_attempts == 0 {
+            return Err(Error::invalid_argument(
+                "worker.max_attempts must be at least 1",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl ExecutionLimits {
+    /// Check deadlines, budgets and tool concurrency. Optional limits never accept zero.
+    pub fn validate(&self) -> Result<()> {
+        for (name, value) in [
+            ("limits.client_tool_timeout", Some(self.client_tool_timeout)),
+            ("limits.question_timeout", self.question_timeout),
+            ("limits.hook_timeout", self.hook_timeout),
+            ("limits.tool_timeout", self.tool_timeout),
+            ("limits.operation_timeout", self.operation_timeout),
+        ] {
+            if let Some(value) = value {
+                duration(name, value, MAX_LONG_DURATION)?;
+            }
+        }
+        for (name, invalid) in [
+            (
+                "limits.max_parallel_tools",
+                self.max_parallel_tools == Some(0),
+            ),
+            (
+                "limits.operation_max_model_calls",
+                self.operation_max_model_calls == Some(0),
+            ),
+            (
+                "limits.operation_max_tokens",
+                self.operation_max_tokens == Some(0),
+            ),
+        ] {
+            if invalid {
+                return Err(Error::invalid_argument(format!(
+                    "{name} must be at least 1"
+                )));
+            }
+        }
+        let (shortest, longest) = stonetread_core::SUBAGENT_TIMEOUT_RANGE;
+        if !(shortest..=longest).contains(&self.subagent_timeout) {
+            return Err(Error::invalid_argument(format!(
+                "limits.subagent_timeout must be from {shortest:?} to {longest:?}"
+            )));
+        }
+        if !(1..=MAX_SUBAGENTS_PER_STEP).contains(&self.max_subagents_per_step) {
+            return Err(Error::invalid_argument(format!(
+                "limits.max_subagents_per_step must be from 1 to {MAX_SUBAGENTS_PER_STEP}"
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// How the engine of one process runs (api.md "`Runtime`"). Each field has the default api.md
 /// gives; `sweep_interval` is the engine's own (runtime.md "주기적으로 찾는다").
 #[derive(Debug, Clone)]
@@ -93,207 +286,49 @@ pub struct EngineSettings {
         )
     )]
     pub tokenizers: std::collections::BTreeMap<String, crate::TokenCounter>,
-    /// The name written as `lease_owner`. Default: `worker-` and 12 hex digits of a UUID v7.
-    pub worker_name: String,
-    /// How long a lease lasts; it is renewed every third of it. Default 15 s.
-    pub lease_duration: Duration,
-    /// Deadline per fenced write, ownership operation or sweep query. Default 15 s.
-    /// A timed-out fenced write is retried with its original input.
-    pub store_write_timeout: Duration,
-    /// Optional retry window after a fenced write's first store failure. Unset uses three retries.
-    pub store_retry_for: Option<Duration>,
-    /// Optional deadline for each application hook.
-    pub hook_timeout: Option<Duration>,
+    /// Worker-local scheduling, storage and shutdown settings.
+    pub worker: WorkerSettings,
+    /// Per-operation, request and tool limits.
+    pub limits: ExecutionLimits,
     /// Require an explicit decision on every local tool, including skill candidates.
     pub require_declared_permissions: bool,
-    /// Optional deadline for one tool execution after dispatch.
-    pub tool_timeout: Option<Duration>,
-    /// Maximum tool calls dispatched concurrently by one step; unlimited by default.
-    pub max_parallel_tools: Option<usize>,
-    /// Limit admitted model calls, including compactions, across a root operation and its continuations.
-    pub operation_max_model_calls: Option<u32>,
-    /// Stop dispatching more model work once reported or estimated operation tokens reach this total.
-    pub operation_max_tokens: Option<u64>,
-    /// Time spent in running runs of an operation; gaps between runs do not count.
-    pub operation_timeout: Option<Duration>,
     /// Observer names explicitly retired by the application after draining their old workers.
     pub retired_observers: Vec<String>,
-    /// The write cycle. Default 100 ms.
-    pub flush_interval: Duration,
-    /// How many runs this process runs at once. Default 64.
-    pub max_concurrent_runs: u32,
-    /// How many times a run may be taken on before it fails. Default 5.
-    pub max_attempts: u32,
-    /// How long `shutdown` waits for the runs. Default 20 s.
-    pub shutdown_timeout: Duration,
-    /// How long a client tool's result is waited for. Default 60 s.
-    pub client_tool_timeout: Duration,
-    /// When a question that does not say when it expires expires. Default: never.
-    pub question_timeout: Option<Duration>,
     /// How often the sweep and the observer round run. Default 2 s.
     pub sweep_interval: Duration,
-    /// How long a failing observer is tried again, counted from the run's finish; then it is
-    /// given up with one ERROR line. Default 24 h; more than 0, at most
-    /// 366 days.
-    pub observer_retry_for: Duration,
-    /// How long a sub-agent's task is waited for when its `Subagent` gives no timeout
-    /// (subagents.md "설정"). Default 30 min; 1 s to 24 h.
-    pub subagent_timeout: Duration,
-    /// How many `delegate_task` calls one step may park; the calls past it fail without running.
-    /// Default 8; 1 to 64.
-    pub max_subagents_per_step: usize,
 }
 
 impl Default for EngineSettings {
     fn default() -> Self {
         Self {
             tokenizers: std::collections::BTreeMap::new(),
-            worker_name: default_worker_name(),
-            store_write_timeout: Duration::from_secs(15),
-            store_retry_for: None,
-            retired_observers: Vec::new(),
-            operation_max_model_calls: None,
-            operation_max_tokens: None,
-            operation_timeout: None,
-            hook_timeout: None,
+            worker: WorkerSettings::default(),
+            limits: ExecutionLimits::default(),
             require_declared_permissions: false,
-            tool_timeout: None,
-            max_parallel_tools: None,
-            lease_duration: Duration::from_secs(15),
-            flush_interval: Duration::from_millis(100),
-            max_concurrent_runs: 64,
-            max_attempts: 5,
-            shutdown_timeout: Duration::from_secs(20),
-            client_tool_timeout: Duration::from_mins(1),
-            question_timeout: None,
+            retired_observers: Vec::new(),
             sweep_interval: Duration::from_secs(2),
-            observer_retry_for: Duration::from_hours(24),
-            subagent_timeout: Duration::from_mins(30),
-            max_subagents_per_step: 8,
         }
     }
 }
 
-/// `worker-` and the last 12 hex digits of a UUID v7 (the random part, so two processes started
-/// in the same millisecond differ).
-fn default_worker_name() -> String {
-    let uuid = uuid::Uuid::now_v7().simple().to_string();
-    format!("worker-{}", &uuid[uuid.len() - 12..])
-}
-
 impl EngineSettings {
-    /// Checks the rules of api.md "`Runtime`": `worker_name` is 1 to 128 graphic ASCII
-    /// characters, every duration is above zero, a lease is at least three write cycles, and
-    /// `max_concurrent_runs` and `max_attempts` are at least 1. `lease_duration`,
-    /// `flush_interval`, `sweep_interval` and `shutdown_timeout` are at most 24 hours,
-    /// `client_tool_timeout`, `question_timeout` and `observer_retry_for` at most 366 days.
-    /// `subagent_timeout` is 1 s to 24 h and `max_subagents_per_step` 1 to 64.
-    /// `INVALID_ARGUMENT` otherwise.
+    /// Validate the full worker and execution configuration.
     pub fn validate(&self) -> Result<()> {
-        stonetread_core::limits::check_lease_owner(&self.worker_name)?;
+        self.worker.validate()?;
+        self.limits.validate()?;
+        duration("sweep_interval", self.sweep_interval, MAX_SHORT_DURATION)?;
         for model in self.tokenizers.keys() {
             stonetread_core::limits::check_model_name(model)?;
             if model.trim().is_empty() {
                 return Err(Error::invalid_argument("a tokenizer needs a model name"));
             }
         }
-        let mut durations = vec![
-            ("lease_duration", self.lease_duration, MAX_SHORT_DURATION),
-            ("flush_interval", self.flush_interval, MAX_SHORT_DURATION),
-            (
-                "store_write_timeout",
-                self.store_write_timeout,
-                MAX_SHORT_DURATION,
-            ),
-            (
-                "shutdown_timeout",
-                self.shutdown_timeout,
-                MAX_SHORT_DURATION,
-            ),
-            ("sweep_interval", self.sweep_interval, MAX_SHORT_DURATION),
-            (
-                "client_tool_timeout",
-                self.client_tool_timeout,
-                MAX_LONG_DURATION,
-            ),
-            (
-                "observer_retry_for",
-                self.observer_retry_for,
-                MAX_LONG_DURATION,
-            ),
-        ];
-        if let Some(duration) = self.store_retry_for {
-            durations.push(("store_retry_for", duration, MAX_SHORT_DURATION));
-        }
-        if self.operation_max_model_calls == Some(0) || self.operation_max_tokens == Some(0) {
-            return Err(Error::invalid_argument(
-                "operation limits must be greater than zero",
-            ));
-        }
-        if let Some(duration) = self.operation_timeout {
-            durations.push(("operation_timeout", duration, MAX_LONG_DURATION));
-        }
-        if self.max_parallel_tools == Some(0) {
-            return Err(Error::invalid_argument(
-                "max_parallel_tools must be at least 1",
-            ));
-        }
-        for (name, value) in [
-            ("hook_timeout", self.hook_timeout),
-            ("tool_timeout", self.tool_timeout),
-        ] {
-            if let Some(value) = value {
-                durations.push((name, value, MAX_LONG_DURATION));
-            }
-        }
-        if let Some(question_timeout) = self.question_timeout {
-            durations.push(("question_timeout", question_timeout, MAX_LONG_DURATION));
-        }
-        for (name, duration, max) in durations {
-            stonetread_core::limits::check_duration(name, duration)?;
-            if duration.is_zero() {
-                return Err(Error::invalid_argument(format!(
-                    "{name} must be longer than zero"
-                )));
-            }
-            if duration > max {
-                return Err(Error::invalid_argument(format!(
-                    "{name} ({duration:?}) must be at most {max:?}"
-                )));
-            }
-        }
-        if self.lease_duration < self.flush_interval * 3 {
-            return Err(Error::invalid_argument(format!(
-                "lease_duration ({:?}) must be at least three times flush_interval ({:?})",
-                self.lease_duration, self.flush_interval
-            )));
-        }
-        if self.max_concurrent_runs == 0 {
-            return Err(Error::invalid_argument(
-                "max_concurrent_runs must be at least 1",
-            ));
-        }
-        if self.max_attempts == 0 {
-            return Err(Error::invalid_argument("max_attempts must be at least 1"));
-        }
-        let (shortest, longest) = stonetread_core::SUBAGENT_TIMEOUT_RANGE;
-        if self.subagent_timeout < shortest || self.subagent_timeout > longest {
-            return Err(Error::invalid_argument(format!(
-                "subagent_timeout ({:?}) must be from {shortest:?} to {longest:?}",
-                self.subagent_timeout
-            )));
-        }
-        if !(1..=MAX_SUBAGENTS_PER_STEP).contains(&self.max_subagents_per_step) {
-            return Err(Error::invalid_argument(format!(
-                "max_subagents_per_step must be from 1 to {MAX_SUBAGENTS_PER_STEP}"
-            )));
-        }
         Ok(())
     }
 
     /// How often a lease is renewed: a third of it (runtime.md "5초마다").
     pub(crate) fn renew_every(&self) -> Duration {
-        self.lease_duration / 3
+        self.worker.lease_duration / 3
     }
 
     /// A run starts a model request or a tool only with at least this much lease left
@@ -305,7 +340,7 @@ impl EngineSettings {
     /// The uninterrupted span of successful store calls before this process takes a run over
     /// (runtime.md "남의 run은 조심해서 인계받는다").
     pub(crate) fn healthy_for(&self) -> Duration {
-        self.lease_duration
+        self.worker.lease_duration
     }
 }
 
@@ -315,7 +350,7 @@ mod tests {
 
     #[test]
     fn the_default_worker_name_is_worker_and_twelve_hex_digits() {
-        let name = EngineSettings::default().worker_name;
+        let name = EngineSettings::default().worker.name;
         let digits = name.strip_prefix("worker-").unwrap();
         assert_eq!(digits.len(), 12);
         assert!(digits.bytes().all(|byte| byte.is_ascii_hexdigit()));

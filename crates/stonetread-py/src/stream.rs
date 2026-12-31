@@ -9,8 +9,8 @@ use pyo3::exceptions::{PyStopAsyncIteration, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyString};
 use stonetread::{
-    Author, RunId, RunTextCursor, RunTextEvent, RunTextStream, Subscribe, Subscription, TaskWatch,
-    ThreadId, ThreadWatch, agui,
+    Author, RunId, RunTextCursor, RunTextEvent, RunTextStream, Subscribe, Subscription, ThreadId,
+    agui, agui::ThreadWatch, task::TaskWatch,
 };
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;

@@ -3,6 +3,7 @@
 use anyhow::{Context, ensure};
 use serde_json::json;
 use stonetread::prelude::*;
+use stonetread::{ToolConnection, ToolInvocation, ToolTarget};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -54,7 +55,8 @@ async fn main() -> anyhow::Result<()> {
         .question
         .context("an approval was expected")?;
     ensure!(q.connection().as_ref() == Some(&card) && q.target.as_ref() == Some(&room));
-    rt.answer_run(&handle.run_ref(), [Answer::approve(q.id)], &manager)
+    handle
+        .answer([Answer::approve(q.id)], &manager)
         .await?
         .wait()
         .await?;

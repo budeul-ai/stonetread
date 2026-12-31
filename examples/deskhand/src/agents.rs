@@ -8,6 +8,10 @@ use std::time::Duration;
 use stonetread::mcp::McpToolset;
 use stonetread::model::ModelParams;
 use stonetread::prelude::*;
+use stonetread::{
+    AgentResolver, ContextAddition, ContextError, ContextSource, Instruction, RecentRuns,
+    ResolveError, RunStart, callbacks::BoxFuture,
+};
 
 use crate::shop::Shop;
 use crate::tools;

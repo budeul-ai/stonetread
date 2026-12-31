@@ -1,5 +1,6 @@
 //! Resource permissions never extend a task or inherit its longer lifetime.
 use super::*;
+use stonetread::{GrantQuery, QuestionKind};
 
 both!("stg_qa_clock"; expired_approval, revoked_on_reconnect, grant_ttl);
 
@@ -12,13 +13,9 @@ async fn expired_approval(app: App) {
     let rt = service.runtime(&app, &app.store, "account").await;
     app.script("records", [Reply::call("inspect", json!({}))]);
     let t = rt
-        .start_task_with(
-            &app.thread,
-            "records",
-            &app.user,
-            "before",
-            "Inspect",
-            limited(60),
+        .start_task(
+            stonetread::TaskRequest::new(&app.thread, "records", &app.user, "before", "Inspect")
+                .options(limited(60)),
         )
         .await
         .unwrap();
@@ -28,13 +25,9 @@ async fn expired_approval(app: App) {
     app.clock.advance(Duration::from_secs(61));
     let next = service.runtime(&app, &app.peer, "account").await;
     let t2 = next
-        .start_task_with(
-            &app.thread,
-            "records",
-            &app.user,
-            "before",
-            "Inspect",
-            limited(60),
+        .start_task(
+            stonetread::TaskRequest::new(&app.thread, "records", &app.user, "before", "Inspect")
+                .options(limited(60)),
         )
         .await
         .unwrap();

@@ -8,18 +8,9 @@ import uvicorn
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict
-from stonetread import (
-    AgentAlreadyExistsError,
-    AgentNotFoundError,
-    AgentRevisionConflictError,
-    AgentSpec,
-    AgentSpecError,
-    AgentCatalog,
-    MemoryStore,
-    Message,
-    Runtime,
-    StoneTreadError,
-)
+from stonetread import AgentSpec, AgentCatalog, MemoryStore, Message, Runtime, StoneTreadError
+from stonetread.definition import AgentSpecError
+from stonetread.errors import AgentAlreadyExistsError, AgentNotFoundError, AgentRevisionConflictError
 from stonetread.testing import ScriptedProvider, Text
 
 
@@ -81,7 +72,8 @@ async def parse(request: Request) -> AgentSpec:
     spec = AgentSpec.from_json(bytes(raw))
     if not all(c.isascii() and (c.isalnum() or c in "-_") for c in spec.key):
         raise HTTPException(403)
-    if spec.uses()["model"] != "local" or spec.uses()["subagents"]:
+    declared = spec.declared_resources()
+    if declared["model"] != "local" or declared["subagents"]:
         raise HTTPException(403)
     return spec
 

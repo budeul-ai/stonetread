@@ -6,6 +6,7 @@ mod support;
 use serde_json::json;
 use std::sync::Arc;
 use std::time::Duration;
+use stonetread::TaskStatus;
 use stonetread::prelude::*;
 use stonetread::testing::{Reply, ScriptedProvider};
 use stonetread::{ClockOffset, Store, Usage};
@@ -67,8 +68,11 @@ async fn stopped_child(store: Arc<dyn Store>, clock: &ClockOffset, expire: bool)
     let rt = Runtime::builder()
         .store(store)
         .clock(clock.clone())
-        .flush_interval(Duration::from_millis(2))
-        .operation_max_tokens(110)
+        .worker(crate::support::test_worker())
+        .limits(stonetread::ExecutionLimits {
+            operation_max_tokens: Some(110),
+            ..stonetread::ExecutionLimits::default()
+        })
         .model_provider(model.clone())
         .agent(
             Agent::builder("lead")
@@ -95,7 +99,13 @@ async fn stopped_child(store: Arc<dyn Store>, clock: &ClockOffset, expire: bool)
     let thread = ThreadId::generate();
     let owner = Author::user("owner");
     let root = rt
-        .start_task(&thread, "lead", &owner, "one", "Research.")
+        .start_task(stonetread::TaskRequest::new(
+            &thread,
+            "lead",
+            &owner,
+            "one",
+            "Research.",
+        ))
         .await
         .unwrap();
     hold.entered.notified().await;
@@ -127,11 +137,7 @@ async fn stopped_child(store: Arc<dyn Store>, clock: &ClockOffset, expire: bool)
     })
     .await;
     let view = task.snapshot().await.unwrap();
-    let usage = rt
-        .task_usage(&thread, task.id(), &owner)
-        .await
-        .unwrap()
-        .usage;
+    let usage = task.usage(&owner).await.unwrap().usage;
     assert_eq!(usage, Usage::new(70, 30));
     assert_eq!(
         (
@@ -196,7 +202,13 @@ async fn cancelling_the_root_notifies_its_watcher_when_usage_arrives() {
     let thread = ThreadId::generate();
     let owner = Author::user("owner");
     let root = rt
-        .start_task(&thread, "lead", &owner, "one", "Research.")
+        .start_task(stonetread::TaskRequest::new(
+            &thread,
+            "lead",
+            &owner,
+            "one",
+            "Research.",
+        ))
         .await
         .unwrap();
     support::within("tool entry", hold.entered.notified()).await;
@@ -240,7 +252,13 @@ async fn a_failure_already_settled_is_not_charged_twice() {
     let thread = ThreadId::generate();
     let owner = Author::user("owner");
     let root = rt
-        .start_task(&thread, "lead", &owner, "one", "Research.")
+        .start_task(stonetread::TaskRequest::new(
+            &thread,
+            "lead",
+            &owner,
+            "one",
+            "Research.",
+        ))
         .await
         .unwrap();
     assert_eq!(

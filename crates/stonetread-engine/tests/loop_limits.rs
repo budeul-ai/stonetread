@@ -305,7 +305,7 @@ async fn hook_timeout_preserves_run_data_in_a_synchronous_tool_gate() {
     let parts = one(&model, agent("a").tool(tool).build().unwrap())
         .data(stonetread_core::DataMap::new().with(42_u32));
     let h = Setup::new(1)
-        .settings(|s| s.hook_timeout = Some(Duration::from_secs(5)))
+        .settings(|s| s.limits.hook_timeout = Some(Duration::from_secs(5)))
         .agents(parts)
         .memory()
         .await;
@@ -342,8 +342,8 @@ async fn a_tool_timeout_remains_unknown_and_the_parallel_limit_bounds_actual_sta
         .then_text("finished");
     let h = Setup::new(1)
         .settings(|s| {
-            s.max_parallel_tools = Some(1);
-            s.tool_timeout = Some(Duration::from_millis(100));
+            s.limits.max_parallel_tools = Some(1);
+            s.limits.tool_timeout = Some(Duration::from_millis(100));
         })
         .agents(one(
             &model,
@@ -930,7 +930,7 @@ async fn an_approved_continuation_uses_the_operations_remaining_model_calls() {
             &model,
             agent("a").tool(tool.approval()).build().unwrap(),
         ))
-        .settings(|settings| settings.operation_max_model_calls = Some(1))
+        .settings(|settings| settings.limits.operation_max_model_calls = Some(1))
         .memory()
         .await;
     let t = thread("limits");
@@ -975,7 +975,7 @@ async fn an_operation_time_budget_stops_a_paused_model() {
     let h = Setup::new(1)
         .auto()
         .agents(one(&model, agent("a").build().unwrap()))
-        .settings(|settings| settings.operation_timeout = Some(Duration::from_millis(100)))
+        .settings(|settings| settings.limits.operation_timeout = Some(Duration::from_millis(100)))
         .memory()
         .await;
     let run = h.a().engine.run(ask(&thread("t"), "a")).await.unwrap();

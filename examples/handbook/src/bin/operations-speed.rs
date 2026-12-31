@@ -2,6 +2,7 @@ use std::time::Duration;
 use stonetread::agui::Event;
 use stonetread::prelude::*;
 use stonetread::testing::ScriptedProvider;
+use stonetread::{OutputSpeed, Subscribe};
 
 #[tokio::main]
 async fn main() -> stonetread::Result<()> {
@@ -15,7 +16,10 @@ async fn main() -> stonetread::Result<()> {
         .store(MemoryStore::new())
         .model_provider(model)
         .agent(agent)
-        .flush_interval(Duration::from_millis(100))
+        .worker(stonetread::WorkerSettings {
+            flush_interval: Duration::from_millis(100),
+            ..stonetread::WorkerSettings::default()
+        })
         .build()
         .await?;
     for name in ["chat", "widget"] {

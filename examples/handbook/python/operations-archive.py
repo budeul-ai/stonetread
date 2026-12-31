@@ -1,13 +1,7 @@
 import asyncio
 
-from stonetread import (
-    Agent,
-    MemoryStore,
-    Message,
-    Runtime,
-    ThreadArchivedError,
-    ThreadDeletedError,
-)
+from stonetread import Agent, MemoryStore, Message, Runtime
+from stonetread.errors import ThreadArchivedError, ThreadDeletedError
 from stonetread.testing import Pause, Reply, ScriptedProvider
 
 

@@ -1,7 +1,7 @@
 //! A server can expose both retriable lookups and one-shot writes.
 use super::*;
 use stonetread_core::{ToolEffect, Toolset, store::ToolObservation};
-use stonetread_engine::TaskStatus;
+use stonetread_engine::{TaskRequest, TaskStatus};
 
 #[test]
 fn observation_requires_a_selected_non_idempotent_member() {
@@ -97,11 +97,8 @@ async fn recovery_after_restart(rpc_error: bool) {
     .await;
     let thread = stonetread_core::ThreadId::generate();
     let scope = ExecutionScope::from(&thread);
-    let task = pods
-        .a()
-        .start_task(&thread, "a".into(), &owner, "one", "reserve")
-        .await
-        .unwrap();
+    let request = TaskRequest::new(&thread, "a", &owner, "one", "reserve");
+    let task = pods.a().start_task(request).await.unwrap();
     let approval = task
         .wait_for_questions(&owner)
         .await
@@ -155,11 +152,8 @@ async fn recovery_after_restart(rpc_error: bool) {
             .unwrap()
             .is_some()
     );
-    let regular = pods
-        .b()
-        .start_task(&thread, "a".into(), &owner, "two", "check")
-        .await
-        .unwrap();
+    let request = TaskRequest::new(&thread, "a", &owner, "two", "check");
+    let regular = pods.b().start_task(request).await.unwrap();
     assert_eq!(regular.wait().await.unwrap().status, TaskStatus::Completed);
     let lookup = regular.tool_outcomes(&owner).await.unwrap().remove(0);
     assert_eq!(lookup.status, ToolCallStatus::Succeeded);
@@ -264,7 +258,7 @@ async fn a_delegated_observation_cannot_follow_a_rebound_mcp_tool() -> stonetrea
     let south = ToolTarget::new("venue", "south")?;
     let task = pods
         .a()
-        .start_task(&thread, "a".into(), &reader, "one", "reserve")
+        .start_task(TaskRequest::new(&thread, "a", &reader, "one", "reserve"))
         .await?;
     let approval = task.wait_for_questions(&owner).await?.unwrap().remove(0);
     assert_eq!(approval.target.as_ref(), Some(&north));

@@ -1,4 +1,5 @@
 //! A library desk reads the newest notes first. Only the host sees catalog metadata.
+use stonetread::output::MessageCursor;
 use stonetread::prelude::*;
 use stonetread::testing::ScriptedProvider;
 

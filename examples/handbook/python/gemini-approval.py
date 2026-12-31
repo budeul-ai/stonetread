@@ -4,7 +4,7 @@ import json
 import os
 import secrets
 
-from stonetread import Agent, Answer, MemoryStore, Message, ModelParams, Runtime, gemini, tool
+from stonetread import Agent, Answer, MemoryStore, Message, ModelParams, Runtime, gemini, tool, ExecutionLimits
 
 
 async def main() -> None:
@@ -52,8 +52,7 @@ async def main() -> None:
             store=store,
             agents=[agent],
             model_providers=[gemini(max_retries=1)],
-            operation_max_model_calls=5,
-            operation_timeout=90,
+            limits=ExecutionLimits(operation_max_model_calls=5, operation_timeout=90),
         )
 
     store = MemoryStore()

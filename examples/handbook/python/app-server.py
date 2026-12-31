@@ -5,17 +5,8 @@ from contextlib import asynccontextmanager
 import uvicorn
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
-from stonetread import (
-    SSE_HEADERS,
-    Agent,
-    Author,
-    MemoryStore,
-    Runtime,
-    StoneTreadError,
-    Stream,
-    last_event_id,
-    tool,
-)
+from stonetread import Agent, Author, MemoryStore, RunRef, Runtime, StoneTreadError, Stream, tool
+from stonetread.agui import SSE_HEADERS, last_event_id
 from stonetread.testing import Call, ScriptedProvider, Text
 
 
@@ -154,7 +145,7 @@ async def stop(thread: str, request: Request):
 
 @app.get("/threads/{thread}/runs/{run}", dependencies=[Depends(member)])
 async def status(thread: str, run: str, request: Request):
-    handle = await request.app.state.runtime.run_handle(thread, run)
+    handle = await request.app.state.runtime.run_handle(RunRef(thread, run))
     return JSONResponse(handle.status)
 
 

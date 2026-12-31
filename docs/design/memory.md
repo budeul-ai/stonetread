@@ -41,7 +41,7 @@ cargo run --locked --manifest-path examples/handbook/Cargo.toml --bin app-greenh
 | `RunObserver` | run이 끝난 뒤 | run 종료와 함께 저장한 알림 행을 보고 앱에 `FinishedRun`을 전달한다. 앱은 피드 또는 자체 메모리 테이블을 갱신한다. |
 | `run_summaries` | 앱이 요약을 조회할 때 | 성공한 run의 종료 트랜잭션에서 기록한 요약을 조회한다. Agent와 허용된 thread 목록으로 범위를 정할 수 있다. |
 
-전달이 실패하면 Runtime이 간격을 늘려 RunObserver를 다시 호출한다. `observer_retry_for`의 기본값은 run 종료 후 24시간이다. 이 기간을 지난 뒤에도 실패하면 행에 `abandoned_at`과 마지막 오류를 남긴다. 앱은 같은 run이 두 번 전달돼도 같은 결과가 되도록 쓴다. [완료 알림의 전달 규칙](runtime.md#끝난-run-알리기)
+전달이 실패하면 Runtime이 간격을 늘려 RunObserver를 다시 호출한다. `worker.observer_retry_for`의 기본값은 run 종료 후 24시간이다. 이 기간을 지난 뒤에도 실패하면 행에 `abandoned_at`과 마지막 오류를 남긴다. 앱은 같은 run이 두 번 전달돼도 같은 결과가 되도록 쓴다. [완료 알림의 전달 규칙](runtime.md#끝난-run-알리기)
 
 ## 지침과 숨은 메시지의 수명
 

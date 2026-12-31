@@ -2,6 +2,9 @@ use std::{env, sync::Arc, time::Duration};
 use stonetread::Store;
 use stonetread::prelude::*;
 use stonetread::testing::ScriptedProvider;
+use stonetread::{
+    Compaction, ContextPolicy, ModelSpec, Outcome, OutputSpeed, SummaryPolicy, store::MysqlStore,
+};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -31,17 +34,18 @@ async fn main() -> anyhow::Result<()> {
                 .summary_model("scripted:summary"),
         )
         .run_summary(SummaryPolicy::cut().request_chars(400).response_chars(800));
-    let worker_settings = Runtime::builder()
+    let runtime = Runtime::builder()
         .store(store)
-        .worker_name(&worker)
-        .lease_duration(Duration::from_secs(15))
-        .flush_interval(Duration::from_millis(100))
-        .max_concurrent_runs(200)
-        .max_attempts(5)
-        .shutdown_timeout(Duration::from_secs(20))
-        .client_tool_timeout(Duration::from_secs(60))
-        .observer_retry_for(Duration::from_secs(24 * 3600));
-    let runtime = worker_settings
+        .worker(stonetread::WorkerSettings {
+            name: worker.clone(),
+            max_concurrent_runs: 200,
+            ..stonetread::WorkerSettings::default()
+        })
+        .limits(stonetread::ExecutionLimits {
+            operation_max_model_calls: Some(12),
+            operation_timeout: Some(Duration::from_secs(180)),
+            ..stonetread::ExecutionLimits::default()
+        })
         .model_provider(model)
         .output_speed(OutputSpeed::Unlimited)
         .context_policy(policy)

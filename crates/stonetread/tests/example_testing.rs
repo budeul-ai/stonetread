@@ -67,6 +67,7 @@ mod approval {
     use serde_json::json;
     use std::time::Duration;
     use stonetread::prelude::*;
+    use stonetread::{ErrorCode, Outcome, RunStatus};
     use stonetread::testing::ScriptedProvider;
 
     #[tokio::test]
@@ -81,7 +82,10 @@ mod approval {
             .model_provider(provider.clone())
             .agent(Agent::builder("assistant").model("scripted").tool(send_mail).build()?)
             .data(mailer.clone())
-            .flush_interval(Duration::from_millis(1)) // 테스트가 쓰기 주기를 오래 기다리지 않게
+            .worker(stonetread::WorkerSettings {
+                flush_interval: Duration::from_millis(1),
+                ..stonetread::WorkerSettings::default()
+            })
             .build()
             .await?;
         let thread = ThreadId::generate();
@@ -137,6 +141,7 @@ mod permissions {
     use serde_json::json;
     use std::time::Duration;
     use stonetread::prelude::*;
+    use stonetread::{ErrorCode, GrantQuery, Outcome, Remember};
     use stonetread::testing::ScriptedProvider;
 
     async fn runtime_with(provider: &ScriptedProvider, agent: Agent, data: impl Send + Sync + 'static) -> anyhow::Result<Runtime> {
@@ -145,7 +150,10 @@ mod permissions {
             .model_provider(provider.clone())
             .agent(agent)
             .data(data)
-            .flush_interval(Duration::from_millis(1))
+            .worker(stonetread::WorkerSettings {
+                flush_interval: Duration::from_millis(1),
+                ..stonetread::WorkerSettings::default()
+            })
             .build()
             .await?)
     }
@@ -265,6 +273,7 @@ mod mid_run {
     use serde_json::json;
     use std::time::Duration;
     use stonetread::prelude::*;
+    use stonetread::Outcome;
     use stonetread::testing::ScriptedProvider;
     use stonetread::tools;
 
@@ -283,7 +292,10 @@ mod mid_run {
             .agent(Agent::builder("deployer").model("scripted")
                 .tool(build).tool(deploy).tool(tools::ask_user()).build()?)
             .data(building.clone())
-            .flush_interval(Duration::from_millis(1))
+            .worker(stonetread::WorkerSettings {
+                flush_interval: Duration::from_millis(1),
+                ..stonetread::WorkerSettings::default()
+            })
             .build()
             .await?;
         let thread = ThreadId::generate();
@@ -327,6 +339,7 @@ mod assembly {
     use app::{Db, Instances};
     use std::time::Duration;
     use stonetread::prelude::*;
+    use stonetread::{ErrorCode, FinishedRun, ObserverError, Outcome, RunObserver, callbacks::BoxFuture};
     use stonetread::testing::ScriptedProvider;
 
     /// 프로젝트 하나, 인스턴스 AA, AA가 들어간 thread 둘.
@@ -345,7 +358,10 @@ mod assembly {
             .model_provider(provider.clone())
             .agent_resolver(Instances::new(db.clone()))
             .data(db.clone())
-            .flush_interval(Duration::from_millis(1))
+            .worker(stonetread::WorkerSettings {
+                flush_interval: Duration::from_millis(1),
+                ..stonetread::WorkerSettings::default()
+            })
             .build()
             .await
     }
@@ -443,7 +459,10 @@ mod assembly {
             .agent_resolver(Instances::new(db.clone()))
             .observer("seen", seen.clone())
             .data(db.clone())
-            .flush_interval(Duration::from_millis(1))
+            .worker(stonetread::WorkerSettings {
+                flush_interval: Duration::from_millis(1),
+                ..stonetread::WorkerSettings::default()
+            })
             .build()
             .await?;
 
@@ -486,7 +505,10 @@ mod scripts {
             .model_provider(provider.clone())
             .agent(Agent::builder("writer").model("scripted:writer").build()?)
             .agent(Agent::builder("reviewer").model("scripted:reviewer").build()?)
-            .flush_interval(Duration::from_millis(1))
+            .worker(stonetread::WorkerSettings {
+                flush_interval: Duration::from_millis(1),
+                ..stonetread::WorkerSettings::default()
+            })
             .build()
             .await?;
         let thread = ThreadId::generate();
@@ -517,6 +539,7 @@ mod scripts {
 mod pause_while_answering {
     use std::time::Duration;
     use stonetread::prelude::*;
+    use stonetread::RunStatus;
     use stonetread::testing::{Pause, Reply, ScriptedProvider};
 
     #[tokio::test]
@@ -530,7 +553,10 @@ mod pause_while_answering {
             .store(MemoryStore::new())
             .model_provider(provider.clone())
             .agent(Agent::builder("assistant").model("scripted").build()?)
-            .flush_interval(Duration::from_millis(1))
+            .worker(stonetread::WorkerSettings {
+                flush_interval: Duration::from_millis(1),
+                ..stonetread::WorkerSettings::default()
+            })
             .build()
             .await?;
         let thread = ThreadId::generate();
@@ -592,6 +618,7 @@ mod claims {
     use super::app::{Db, Instances};
     use stonetread::prelude::*;
     use stonetread::testing::{ScriptedProvider, run_start};
+    use stonetread::{ErrorCode, Outcome};
 
     /// "대본이 다 떨어졌는데 요청이 오면 모델 오류(`MODEL_FAILED`)를 낸다."
     #[tokio::test]
@@ -601,7 +628,10 @@ mod claims {
             .store(MemoryStore::new())
             .model_provider(model.clone())
             .agent(Agent::builder("assistant").model("scripted").build()?)
-            .flush_interval(Duration::from_millis(1))
+            .worker(stonetread::WorkerSettings {
+                flush_interval: Duration::from_millis(1),
+                ..stonetread::WorkerSettings::default()
+            })
             .build()
             .await?;
         let result = runtime
@@ -629,6 +659,7 @@ mod claims {
     /// api.md "테스트용": `resolver.resolve(&run_start("assistant", &thread)).await.map_err(stonetread::Error::from)?`.
     #[tokio::test]
     async fn run_start_builds_a_run_start_for_a_resolver() -> stonetread::Result<()> {
+        use stonetread::AgentResolver;
         let db = Db::memory();
         db.add_project("p1", "봄 행사", "행사 예산은 원 단위로 적는다.")
             .await;

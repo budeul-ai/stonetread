@@ -5,10 +5,8 @@ from typing import Literal
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request
 from pydantic import BaseModel
-from stonetread import (
-    Agent, Answer, AnswerNotAllowedError, PermissionDecision, MemoryStore,
-    Message, QuestionNotPendingError, Runtime, ToolContext, tool,
-)
+from stonetread import Agent, Answer, PermissionDecision, MemoryStore, Message, Runtime, ToolContext, tool
+from stonetread.errors import AnswerNotAllowedError, QuestionNotPendingError
 from stonetread.testing import Call, ScriptedProvider, Text
 
 

@@ -17,3 +17,5 @@ pub use stonetread_agui::{
     RunToolCall, Sse, ThreadSnapshot, Tool, ToolActivity, decode, frame, interrupt, last_event_id,
     sse,
 };
+pub use stonetread_agui::{Frame, ThreadUpdated, ThreadWatch};
+pub use stonetread_core::AguiRunOptions;

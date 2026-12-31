@@ -12,6 +12,7 @@ use std::{
     },
     time::Duration,
 };
+use stonetread::jobs::{JobContext, JobError, JobResult, JobState, Jobs, MemoryJobs, job};
 use stonetread::{
     jobs::JobStore,
     prelude::*,

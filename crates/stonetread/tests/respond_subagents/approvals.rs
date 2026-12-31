@@ -1,6 +1,7 @@
 //! The private child journal must never be copied into the public thread.
 use super::*;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use stonetread::{ErrorCode, Outcome, agui::AguiRunOptions, dispatch::DispatchPlan};
 
 #[derive(Clone)]
 struct Policy {
@@ -37,7 +38,7 @@ impl Policy {
             .delegated_approvals(true)
             .store(store)
             .model_provider(model.clone())
-            .flush_interval(Duration::from_millis(2))
+            .worker(crate::support::test_worker())
             .may_view_question(move |q, by| {
                 std::future::ready(
                     by == Author::user("manager")
@@ -336,7 +337,13 @@ async fn parallel_delegated_answers(store: Arc<dyn Store>) {
     })
     .await;
     let parent = parked(&store, &thread).await;
-    let progress = rt.run_progress(&parent, &sam()).await.unwrap();
+    let progress = rt
+        .run_handle(&parent)
+        .await
+        .unwrap()
+        .progress(&sam())
+        .await
+        .unwrap();
     assert_eq!(progress.current.status, RunStatus::Interrupted);
     assert_eq!(progress.current.run_ref(), parent);
     let history = held(&rt, &thread).await;

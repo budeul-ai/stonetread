@@ -1,6 +1,6 @@
 import asyncio
 
-from stonetread import Agent, MemoryStore, Message, OutputSpeed, Runtime
+from stonetread import Agent, MemoryStore, Message, OutputSpeed, Runtime, WorkerSettings
 from stonetread.testing import ScriptedProvider, Text
 
 
@@ -11,7 +11,7 @@ async def main() -> None:
         "writer", model="scripted", output_speed=OutputSpeed.chars_per_sec(40, max_lag=2.0)
     )
     async with Runtime(
-        store=MemoryStore(), model_providers=[model], agents=[writer], flush_interval=0.1
+        store=MemoryStore(), model_providers=[model], agents=[writer], worker=WorkerSettings(flush_interval=0.1)
     ) as runtime:
         for thread in ["chat", "widget"]:
             speed = OutputSpeed.unlimited() if thread == "widget" else None

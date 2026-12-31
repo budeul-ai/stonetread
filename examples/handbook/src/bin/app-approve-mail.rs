@@ -2,6 +2,7 @@ use serde_json::json;
 use std::time::Duration;
 use stonetread::prelude::*;
 use stonetread::testing::ScriptedProvider;
+use stonetread::{ErrorCode, Outcome, RunStatus};
 
 #[derive(Default, Clone)]
 struct Mailer(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
@@ -39,7 +40,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .build()?,
         )
         .data(mailer.clone())
-        .flush_interval(Duration::from_millis(1)) // 테스트가 쓰기 주기를 오래 기다리지 않게
+        .worker(stonetread::WorkerSettings {
+            flush_interval: Duration::from_millis(1), // 테스트가 쓰기 주기를 오래 기다리지 않게
+            ..stonetread::WorkerSettings::default()
+        })
         .build()
         .await?;
     let thread = ThreadId::generate();

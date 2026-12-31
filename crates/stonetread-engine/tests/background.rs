@@ -60,7 +60,7 @@ async fn the_lease_loop_sees_a_stop_requested_elsewhere() {
 async fn the_lease_loop_keeps_a_held_run_its_own() {
     let h = Setup::new(2)
         .auto()
-        .settings(|settings| settings.lease_duration = Duration::from_millis(150))
+        .settings(|settings| settings.worker.lease_duration = Duration::from_millis(150))
         .memory()
         .await;
     let t = thread("t");
@@ -93,7 +93,7 @@ async fn the_lease_loop_keeps_a_held_run_its_own() {
 async fn the_sweep_loop_starts_what_could_not_start() {
     let h = Setup::new(2)
         .auto()
-        .engine_settings(0, |settings| settings.max_concurrent_runs = 1)
+        .engine_settings(0, |settings| settings.worker.max_concurrent_runs = 1)
         .memory()
         .await;
     let hold = Hold::new();
@@ -148,7 +148,7 @@ async fn an_essential_task_failure_closes_only_its_worker_and_wakes_waiters() {
 async fn a_persistently_stalled_write_closes_the_worker_after_its_fenced_retries() {
     let h = Setup::new(1)
         .auto()
-        .settings(|settings| settings.store_write_timeout = Duration::from_millis(10))
+        .settings(|settings| settings.worker.store_write_timeout = Duration::from_millis(10))
         .memory()
         .await;
     let hold = Hold::new();

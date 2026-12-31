@@ -2,6 +2,7 @@ use serde_json::json;
 use std::time::Duration;
 use stonetread::prelude::*;
 use stonetread::testing::ScriptedProvider;
+use stonetread::{ErrorCode, GrantQuery, Outcome, Remember};
 
 async fn runtime_with(
     provider: &ScriptedProvider,
@@ -13,7 +14,10 @@ async fn runtime_with(
         .model_provider(provider.clone())
         .agent(agent)
         .data(data)
-        .flush_interval(Duration::from_millis(1))
+        .worker(stonetread::WorkerSettings {
+            flush_interval: Duration::from_millis(1),
+            ..stonetread::WorkerSettings::default()
+        })
         .build()
         .await?)
 }

@@ -16,6 +16,10 @@ use serde_json::json;
 use stonetread::prelude::*;
 use stonetread::store::{QuestionQuery, RunQuery, ToolCallQuery};
 use stonetread::testing::{Pause, Reply, ScriptedProvider};
+use stonetread::{
+    ExecutionScope, MessageId, Outcome, RunStatus,
+    dispatch::{DispatchPlan, DispatchStatus, StepStatus},
+};
 use stonetread::{QuestionStatus, Store, ToolCallStatus};
 use stonetread_store::testing::TestDatabase;
 
@@ -37,7 +41,7 @@ async fn host(store: Arc<dyn Store>, model: &ScriptedProvider) -> Runtime {
     Runtime::builder()
         .store(store)
         .model_provider(model.clone())
-        .flush_interval(Duration::from_millis(2))
+        .worker(crate::support::test_worker())
         .agent(
             agent("lead")
                 .tool(support::approval_tool("publish"))

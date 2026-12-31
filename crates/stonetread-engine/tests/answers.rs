@@ -919,7 +919,7 @@ async fn hook_timeout_refuses_stalled_answer_checks_without_recording_input() {
     let hold = Hold::new();
     let policy = hold.clone();
     let h = Setup::new(1)
-        .settings(|s| s.hook_timeout = Some(Duration::from_millis(20)))
+        .settings(|s| s.limits.hook_timeout = Some(Duration::from_millis(20)))
         .may_answer(std::sync::Arc::new(move |_, _, _| {
             let policy = policy.clone();
             Box::pin(async move {

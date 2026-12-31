@@ -10,14 +10,14 @@ from typing import Any
 import pytest
 
 from stonetread import (
+    ExecutionLimits,
+    WorkerSettings,
     Agent,
     Compaction,
     ContextPolicy,
-    InvalidArgumentError,
     MemoryStore,
     Message,
     ModelSpec,
-    MysqlStore,
     OpenAiCompatible,
     OutputSpeed,
     RunStart,
@@ -26,6 +26,8 @@ from stonetread import (
     Tool,
     ToolContext,
 )
+from stonetread.errors import InvalidArgumentError
+from stonetread.store import MysqlStore
 from stonetread.testing import Call, ScriptedProvider, run_start
 
 from app.db import Db
@@ -37,7 +39,16 @@ from app.testing import Hold
 async def operations_block_1(db: Db) -> None:
     import os
 
-    from stonetread import Compaction, ContextPolicy, ModelSpec, MysqlStore, OutputSpeed, Runtime, SummaryPolicy, qwen_cloud
+    from stonetread import (
+        Compaction,
+        ContextPolicy,
+        ModelSpec,
+        OutputSpeed,
+        Runtime,
+        SummaryPolicy,
+        qwen_cloud,
+    )
+    from stonetread.store import MysqlStore
 
     # 모든 pod가 같은 데이터베이스를 쓴다. MysqlStore는 스키마를 올리지 않는다. 배포할 때 migrate가 올린다.
     store = MysqlStore(os.environ["DATABASE_URL"])
@@ -45,13 +56,8 @@ async def operations_block_1(db: Db) -> None:
     runtime = Runtime(
         store=store,
         # run을 맡은 pod로 적히는 이름. Kubernetes라면 pod 이름을 준다.
-        worker_name=os.environ.get("POD_NAME", "local"),
-        lease_duration=15.0,
-        flush_interval=0.1,
-        max_concurrent_runs=200,
-        max_attempts=5,  # 이 run 때문에 pod가 거듭 죽으면 여기서 멈춘다
-        shutdown_timeout=20.0,
-        client_tool_timeout=60.0,
+        worker=WorkerSettings(name=os.environ.get("POD_NAME", "local"), max_concurrent_runs=200),
+        limits=ExecutionLimits(operation_max_model_calls=12, operation_timeout=180),
         handle_signals=True,  # SIGTERM을 받으면 바로 shutdown을 시작한다. 아래 "내릴 때"
         model_providers=[
             qwen_cloud(models={
@@ -74,7 +80,8 @@ async def operations_block_1(db: Db) -> None:
 async def operations_block_2() -> None:
     import os
 
-    from stonetread import MemoryStore, MysqlStore
+    from stonetread import MemoryStore
+    from stonetread.store import MysqlStore
 
     # DATABASE_URL이 있으면 MySQL, 없으면 메모리. 메모리의 것은 프로세스가 끝나면 없어진다.
     url = os.environ.get("DATABASE_URL")
@@ -129,13 +136,8 @@ def the_settings_of_the_page(store: MemoryStore | MysqlStore, db: Db) -> Runtime
     runtime = Runtime(
         store=store,
         # run을 맡은 pod로 적히는 이름. Kubernetes라면 pod 이름을 준다.
-        worker_name=os.environ.get("POD_NAME", "local"),
-        lease_duration=15.0,
-        flush_interval=0.1,
-        max_concurrent_runs=200,
-        max_attempts=5,  # 이 run 때문에 pod가 거듭 죽으면 여기서 멈춘다
-        shutdown_timeout=20.0,
-        client_tool_timeout=60.0,
+        worker=WorkerSettings(name=os.environ.get("POD_NAME", "local"), max_concurrent_runs=200),
+        limits=ExecutionLimits(operation_max_model_calls=12, operation_timeout=180),
         handle_signals=True,  # SIGTERM을 받으면 바로 shutdown을 시작한다. 아래 "내릴 때"
         model_providers=[
             OpenAiCompatible("qwen", "http://127.0.0.1:9/v1", "not-a-key", models={
@@ -174,11 +176,11 @@ async def test_settings_out_of_range_are_invalid_argument() -> None:
         )
 
     for setting, wrong in [
-        ("lease_duration", runtime(flush_interval=0.1, lease_duration=0.25)),
-        ("max_attempts", runtime(max_attempts=0)),
-        ("worker_name", runtime(worker_name="")),
-        ("max_concurrent_runs", runtime(max_concurrent_runs=0)),
-        ("flush_interval", runtime(flush_interval=0)),
+        ("lease_duration", runtime(worker=WorkerSettings(flush_interval=0.1, lease_duration=0.25))),
+        ("max_attempts", runtime(worker=WorkerSettings(max_attempts=0))),
+        ("worker.name", runtime(worker=WorkerSettings(name=""))),
+        ("max_concurrent_runs", runtime(worker=WorkerSettings(max_concurrent_runs=0))),
+        ("flush_interval", runtime(worker=WorkerSettings(flush_interval=0))),
     ]:
         with pytest.raises(InvalidArgumentError) as refused:
             await wrong.start()
@@ -202,8 +204,7 @@ async def test_shutdown_ends_subscriptions_first_then_releases_runs() -> None:
         model_providers=[model],
         agents=[Agent("assistant", model="scripted", tools=[held_tool()])],
         data={"hold": hold},
-        shutdown_timeout=0.3,
-        flush_interval=0.001,
+        worker=WorkerSettings(shutdown_timeout=0.3, flush_interval=0.001),
     )
     await runtime.start()
     try:
@@ -234,7 +235,7 @@ async def test_shutdown_twice_is_fine() -> None:
         store=MemoryStore(),
         model_providers=[ScriptedProvider()],
         agents=[Agent("assistant", model="scripted")],
-        flush_interval=0.001,
+        worker=WorkerSettings(flush_interval=0.001),
     ) as runtime:
         await runtime.shutdown()
         await asyncio.wait_for(runtime.shutdown(), 5)

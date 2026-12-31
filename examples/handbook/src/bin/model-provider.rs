@@ -1,5 +1,6 @@
 use stonetread::prelude::*;
 use stonetread::{ModelParams, OpenAiCompatible};
+use stonetread::{ModelSpec, Outcome};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {

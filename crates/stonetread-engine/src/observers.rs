@@ -385,7 +385,12 @@ async fn deliver(
         Ok(Some(mut record)) => {
             record.finished_at = stopped_at.or(record.finished_at);
             finished_at = record.finished_at;
-            finished_run(&*store, &record, stopped_at.is_some()).await
+            finished_run(
+                &crate::body::StoreReads::new(store.clone()),
+                &record,
+                stopped_at.is_some(),
+            )
+            .await
         }
         // The row went with its thread (a purge); nothing is left to tell.
         Ok(None) => return,

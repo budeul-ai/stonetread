@@ -115,7 +115,7 @@ fn triage_agent(issue: Issue) -> stonetread::Result<Agent> {
     for tool in issue.into_tools() {
         agent = match tool.name() {
             "issues__status" => agent.tool(tool),
-            _ => agent.skill_tool(tool),
+            _ => agent.skill_only(tool.name()).tool(tool),
         };
     }
     agent.build()

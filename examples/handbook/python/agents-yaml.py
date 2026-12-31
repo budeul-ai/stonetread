@@ -1,7 +1,8 @@
 import asyncio
 from pathlib import Path
 
-from stonetread import AgentDir, AgentCatalog, MemoryStore, Message, Runtime, tool
+from stonetread import AgentCatalog, MemoryStore, Message, Runtime, tool
+from stonetread.definition import AgentDir
 from stonetread.testing import Call, ScriptedProvider, Text
 
 

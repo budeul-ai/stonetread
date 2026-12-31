@@ -4,7 +4,7 @@
 //! clone captured state into its future. The adapters neither spawn tasks nor copy a run's
 //! messages, so cancellation and errors follow the same path as a trait implementation.
 
-use futures::future::BoxFuture;
+pub use futures::future::BoxFuture;
 
 use crate::{
     Agent, AgentResolver, ContextAddition, ContextError, ContextSource, FinishedRun, ObserverError,

@@ -2,8 +2,10 @@
 use serde_json::json;
 use std::sync::Arc;
 use stonetread::Store;
+use stonetread::definition::AgentStore;
 use stonetread::prelude::*;
 use stonetread::testing::{Reply, ScriptedProvider, ScriptedToolset};
+use stonetread::{TaskStatus, definition::MemoryAgents};
 use stonetread_store::testing::TestDatabase;
 
 fn guide(name: &str, text: &str) -> Skill {
@@ -45,7 +47,9 @@ async fn task_picks_are_ordered_deduplicated_and_scoped_to_the_root() -> anyhow:
         .build()
         .await?;
     let thread = ThreadId::generate();
-    let start = |o| rt.start_task_with(&thread, "lead", &by, "one", "Check", o);
+    let start = |o| {
+        rt.start_task(stonetread::TaskRequest::new(&thread, "lead", &by, "one", "Check").options(o))
+    };
     let selected = TaskOptions::new()
         .skill("second")
         .skills(["first", "second"]);
@@ -70,19 +74,19 @@ async fn task_picks_are_ordered_deduplicated_and_scoped_to_the_root() -> anyhow:
         assert_eq!(text.matches("TWO").count(), 1);
         assert!(text.find("TWO") < text.find("ONE"));
     }
-    let plain = rt.start_task(&thread, "lead", &by, "two", "Brief").await?;
+    let plain = rt
+        .start_task(stonetread::TaskRequest::new(
+            &thread, "lead", &by, "two", "Brief",
+        ))
+        .await?;
     assert_eq!(plain.wait().await?.result.as_deref(), Some("plain"));
     let requests = model.requests_for("lead");
     let plain = requests.last().expect("plain input").instructions();
     assert!(!plain.contains("ONE") && !plain.contains("TWO"));
     let absent = rt
-        .start_task_with(
-            &thread,
-            "lead",
-            &by,
-            "missing",
-            "Read",
-            TaskOptions::new().skill("unknown"),
+        .start_task(
+            stonetread::TaskRequest::new(&thread, "lead", &by, "missing", "Read")
+                .options(TaskOptions::new().skill("unknown")),
         )
         .await?;
     assert_eq!(absent.wait().await?.status, TaskStatus::Failed);
@@ -151,7 +155,10 @@ async fn submission(
     roles.create(rt.check_agent(agent).await?, &owner).await?;
     let selected = || TaskOptions::new().skill("booking");
     let task = rt
-        .start_task_for_message(&thread, "desk", &owner, question.clone(), selected())
+        .start_task(
+            stonetread::TaskRequest::for_message(&thread, "desk", &owner, question.clone())
+                .options(selected()),
+        )
         .await?;
     let pending = task
         .wait_for_questions(&owner)
@@ -165,12 +172,9 @@ async fn submission(
     assert!(initial[0].tool_names().contains(&"calendar__reserve"));
     assert!(!initial[0].tool_names().contains(&"calendar__delete"));
     assert!(
-        rt.start_task_for_message(
-            &thread,
-            "desk",
-            &owner,
-            question.clone(),
-            TaskOptions::new()
+        rt.start_task(
+            stonetread::TaskRequest::for_message(&thread, "desk", &owner, question.clone())
+                .options(TaskOptions::new())
         )
         .await
         .is_err()
@@ -191,7 +195,10 @@ async fn submission(
         .build()
         .await?;
     let resumed = rt
-        .start_task_for_message(&thread, "desk", &owner, question, selected())
+        .start_task(
+            stonetread::TaskRequest::for_message(&thread, "desk", &owner, question)
+                .options(selected()),
+        )
         .await?;
     assert_eq!(task.id(), resumed.id());
     let restored = resumed.wait_for_questions(&owner).await?.expect("restored");

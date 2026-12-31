@@ -3,6 +3,7 @@
 use serde_json::json;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use stonetread::dispatch::{DispatchPlan, DispatchStatus, StepStatus};
 use stonetread::{
     Store,
     model::ModelError,
@@ -54,7 +55,10 @@ async fn check(store: Arc<dyn Store>) -> stonetread::Result<()> {
     let rt = Runtime::builder()
         .store(store.clone())
         .model_provider(model.clone())
-        .flush_interval(Duration::from_millis(2))
+        .worker(stonetread::WorkerSettings {
+            flush_interval: Duration::from_millis(2),
+            ..stonetread::WorkerSettings::default()
+        })
         .agent(
             Agent::builder("assistant")
                 .model("scripted:a")

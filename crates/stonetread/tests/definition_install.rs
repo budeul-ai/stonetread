@@ -1,7 +1,10 @@
 //! Immutable, deployment-qualified keys can be installed by multiple workers.
+#[path = "definition_install/lost_receipt.rs"]
+mod lost_receipt;
+
 use stonetread::{
-    AgentCatalog, AgentSpec, AgentStore, Author, ErrorCode, MemoryAgents, Runtime,
-    testing::ScriptedProvider,
+    AgentCatalog, AgentSpec, Author, ErrorCode, Runtime, definition::AgentStore,
+    definition::MemoryAgents, testing::ScriptedProvider,
 };
 use stonetread_store::testing::TestDatabase;
 
@@ -23,7 +26,7 @@ async fn check_install(store: impl AgentStore) -> anyhow::Result<()> {
     let actor = Author::user("publisher");
     assert_eq!(
         store.install(Vec::new(), &actor).await?,
-        [] as [stonetread::StoredAgent; 0]
+        [] as [stonetread::definition::StoredAgent; 0]
     );
     let original = check("Guide", "first").await;
     let key = &original.spec().key;
@@ -97,7 +100,15 @@ async fn check_install(store: impl AgentStore) -> anyhow::Result<()> {
             .is_none()
     );
     assert_eq!(store.history(key, None, 10).await?.len(), 2);
-    Ok(())
+    lost_receipt::retry(
+        store,
+        vec![
+            check("airport", "check in").await,
+            check("theatre", "show tickets").await,
+        ],
+        &actor,
+    )
+    .await
 }
 
 #[tokio::test]

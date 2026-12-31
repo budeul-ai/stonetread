@@ -9,18 +9,9 @@ from typing import Any
 
 import pytest
 
-from stonetread import (
-    Agent,
-    Frame,
-    MemoryStore,
-    Message,
-    Runtime,
-    ShutDownError,
-    Stream,
-    ThreadDeletedError,
-    ThreadUpdated,
-    last_event_id,
-)
+from stonetread import WorkerSettings, Agent, MemoryStore, Message, Runtime, Stream
+from stonetread.agui import Frame, ThreadUpdated, last_event_id
+from stonetread.errors import ShutDownError, ThreadDeletedError
 from stonetread import _invoke
 from stonetread.testing import ScriptedProvider, Text
 
@@ -65,7 +56,7 @@ def runtime(model: ScriptedProvider | None = None) -> Runtime:
         store=MemoryStore(),
         model_providers=[model if model is not None else ScriptedProvider()],
         agents=[Agent("assistant", model="scripted")],
-        flush_interval=0.001,
+        worker=WorkerSettings(flush_interval=0.001),
         handle_signals=False,
     )
 

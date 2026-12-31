@@ -7,7 +7,7 @@ use crate::{
 use pyo3::{exceptions::PyTypeError, prelude::*};
 use serde_json::json;
 use stonetread::{
-    RunId, RunRelations, RunToolOutcome, TaskToolOutcome, ToolResultRef, VerifiedToolResult,
+    RunId, RunRelations, RunToolOutcome, ToolResultRef, VerifiedToolResult, task::TaskToolOutcome,
 };
 
 #[pyclass(frozen, module = "stonetread", name = "RunRelations")]

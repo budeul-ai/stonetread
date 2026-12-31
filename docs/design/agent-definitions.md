@@ -158,15 +158,17 @@ subagents:
 | `.tool(t)`, `.tools(ts)`, `.tool_group(g)` | `tools`. 그룹은 namespace로 부른다. |
 | `.toolset(t)` | `toolsets` |
 | `.toolset_provider(name, f)` | `toolsets` |
-| `.skill(s)`, `.skills(ss)`, `.skill_toolset(b)` | `skills`. `skill_toolset`을 고르면 묶인 도구도 함께 붙는다. |
-| `.skill_tool(t)`, `.skill_toolset_source(t)` | Skill에서 이름으로만 참조하는 후보. 일반 도구에 노출하지 않는다. |
+| `.skill(s)`, `.skills(ss)` | `skills`. 명시적인 `SkillToolset`을 전달하면 묶인 도구도 함께 붙는다. |
+| `.skill_only(name)` | 등록한 도구·그룹·공유 Toolset·공급자를 Skill 참조로 제한한다. 기본 선택은 거부한다. |
 | `.model(alias, provider, name)` | `model` |
 
 `build()`는 이름이 겹치는 항목을 모두 찾아 오류로 돌려준다. `toolset`과 `toolset_provider`는 같은 이름 공간을 쓴다. 도구와 도구 그룹도 마찬가지다.
 
-`catalog.inventory()`는 등록한 항목의 이름, 설명, 권한 선언을 직렬화할 수 있는 값으로 돌려준다. 정의를 작성하는 화면에서 선택 목록을 만들 때 쓴다.
+`catalog.inventory()`는 등록한 항목의 이름, 설명, 권한 선언을 직렬화할 수 있는 값으로 돌려준다. 정의를 작성하는 화면에서 선택 목록을 만들 때 쓴다. `tools`와 `toolsets`의 `skill_only`가 참이면 기본 도구 선택 목록에서 빼고 Skill 참조 목록에서만 보여 준다.
 
-### Skill에서 실행별 도구를 직접 참조하기
+### Skill에서 등록된 도구를 직접 참조하기
+
+로컬 도구, 그룹 멤버, 공유 Toolset과 동적 공급자 모두 Skill의 `tool_refs`에서 이름으로 선택할 수 있다. 같은 도구가 기본 목록에도 있으면 한 번만 노출된다. 호스트의 `skill_only`는 Catalog 등록 시 적용하며 정의 입력에서는 해제할 수 없다.
 
 `calendar`를 동적 공급자로 등록했다면 회의실 조회 Skill은 `calendar__free`를, 예약 Skill은 `calendar__free`와 `calendar__book`을 참조할 수 있다. `AgentSpec.skills`에서 원하는 Skill을 고른다. 기본 도구가 없다면 `toolsets`에 이 공급자를 추가하지 않아도 된다.
 
@@ -301,6 +303,8 @@ pub trait AgentStore: AgentSource {
 - `Store`와 별도의 트레이트로 둔다. `Store`를 직접 구현한 앱이 이 기능 때문에 코드를 고칠 필요가 없다.
 - 소유자나 조직은 저장하지 않는다. 여러 조직이 쓰는 앱은 키에 조직을 포함하거나(`acme.devops`) 앱의 테이블로 `AgentSource`를 구현한다.
 
+발행 권한이 필요한 곳에만 `AgentStore`를 직접 전달한다. 실행기에는 같은 저장소의 `Arc<dyn AgentSource>`를 전달해 정의 조회만 허용할 수 있다. 읽기 전용 소스에서 쓰기 핸들을 얻을 수 없다. [택배 접수 예제](../../examples/handbook/src/bin/parcel-archive.rs)는 두 핸들의 수명을 분리한다.
+
 활성 상태인 여러 키의 지정 판본 본문이 필요하면 Rust의 `agents.active_revisions(&pins).await?` 또는 Python의 `await agents.active_revisions([("desk", "2"), ("guide", "1")])`를 쓴다. 각 입력 쌍에 같은 순서로 답하며, 반복한 입력도 유지한다. 키가 삭제됐거나 해당 판본이 없으면 그 자리는 `None`이다. 내장 MySQL은 한 문장에서 활성 상태와 정확한 판본을 함께 조회한다. 사용자 저장소의 기본 구현은 키별로 `get`과 필요할 때 `get_revision`을 호출하므로 여러 키가 같은 시점의 상태라는 보장은 없다.
 
 변경 이력에서 특정 판본 하나를 읽으려면 앱이 먼저 이력 열람 권한을 확인한다. Rust에서는 `agents.get_revision(&key, "2").await?`, Python에서는 `await agents.get_revision(key, "2")`를 사용한다.
@@ -326,10 +330,10 @@ MySQL은 `0010_agents.sql`에 표 두 개를 추가한다. 키와 문자 집합�
 
 ## 4. 실행할 때 덧붙이기 {#layer}
 
-정의는 여러 프로젝트와 담당자가 함께 쓴다. 프로젝트 지침이나 최근 작업 요약처럼 실행마다 다른 내용은 `agent_layer`로 더한다.
+`source_layer`는 `AgentSource`에서 읽은 정의에만 프로젝트 지침이나 최근 작업 요약을 더한다. 고정 Agent와 사용자 지정 `AgentResolver`를 함께 제어할 때는 [공통 실행 정책](#execution-policy)을 쓴다.
 
 ```rust
-.agent_layer(|start: RunStart, agent: StoredAgent| async move {
+.source_layer(|start: RunStart, agent: StoredAgent| async move {
     let project = projects::of(start.scope()).await?;
     Ok(AgentLayer::new()
         .instruction(Instruction::new("project", project.instructions))
@@ -350,7 +354,7 @@ async def add_project(start: RunStart, agent: StoredAgent) -> AgentLayer:
 
 `AgentBuilder`를 직접 넘기지 않는 이유는 Python에 빌더가 없기 때문이다. 같은 값을 돌려주게 하면 두 언어의 동작이 같아진다.
 
-[#11](https://github.com/budeul-ai/stonetread/issues/11)의 AgentInstance도 이 자리를 쓴다. 정의는 "검토자가 하는 일"이고 인스턴스는 "검토자 01"이다. 인스턴스 ID를 정의에 넣지 않는다. #11이 `RunStart`에 인스턴스를 추가하면 `agent_layer`가 그 값을 읽어 담당자별 지침을 더한다. 인스턴스의 이력과 동시 실행은 #11에서 설계한다.
+[#11](https://github.com/budeul-ai/stonetread/issues/11)의 AgentInstance도 이 자리를 쓴다. 정의는 "검토자가 하는 일"이고 인스턴스는 "검토자 01"이다. 인스턴스 ID를 정의에 넣지 않는다. #11이 `RunStart`에 인스턴스를 추가하면 `source_layer`가 그 값을 읽어 담당자별 지침을 더한다. 인스턴스의 이력과 동시 실행은 #11에서 설계한다.
 
 ### 한 번의 조립 안에서 자료 공유하기 {#assembly-data}
 
@@ -358,11 +362,11 @@ Rust에서 `AgentSource::get_for_run`은 `start.set_assembly_data(value)?`로 �
 
 SDK는 이 자료를 저장하지 않는다. 조립이 끝나면 보관한 `RunStart` 복사본에서도 조회 결과는 `None`이다. 동시 실행, 재시도, 승인 재개, 자식 Task는 각각 새 조립을 거친다. 자격과 허용 판정은 넣지 않는다. 연결·도구가 바뀌면 정책을 다시 검사하고 전송 직전에는 현재 권한을 확인한다.
 
-### 직접 조립하기 {#custom-resolver}
+### 사용자 지정 resolver에서 직접 조립하기 {#custom-resolver}
 
-정의의 형식은 쓰되 조립을 직접 제어하려는 앱은 `AgentResolver`에서 `AgentCatalog`를 부른다. Rust의 `catalog.assemble(&spec, &start).await?`는 `AgentBuilder`를, Python의 `await catalog.assemble(spec, start, layer=None)`은 `Agent`를 돌려준다.
+직접 조립해야 하는 앱은 Rust의 `catalog.assemble_for_resolver(&spec, &start).await?`로 `AgentBuilder`를 얻고, Python에서는 `await catalog.assemble_for_resolver(spec, start, layer=None)`로 Agent를 얻는다. 이 고급 경로는 도구 공급자를 호출할 수 있다. resolver는 호출 전에 앱에서 접근 권한을 확인해야 한다. 실행 엔진은 resolver가 Agent를 반환한 뒤에야 최종 자원을 검사할 수 있다.
 
-`agent_source`와 `agent_resolver`를 함께 등록하면 `build()`가 실패한다. 어느 쪽이 먼저인지 외울 필요가 없다.
+보통은 `agent_source`를 등록하면 SDK가 연결 전 검사와 조립을 맡는다. `agent_source`와 `agent_resolver`를 동시에 등록하면 `build()`가 실패한다.
 
 ## 5. 검사와 실행 {#check}
 
@@ -370,22 +374,25 @@ SDK는 이 자료를 저장하지 않는다. 조립이 끝나면 보관한 `RunS
 | --- | --- |
 | `AgentSpec::from_yaml`, `from_json` | 형식, 크기, 필드별 범위 |
 | `catalog.check(&spec)` | 도구, Toolset, Skill, 별칭의 이름. 고른 항목의 이름 충돌 |
-| `runtime.lookup_agent(key)` | 앱이 조회 권한을 확인한 뒤 저장된 정의와 버전을 읽는다. 실행 시와 같은 `hook_timeout`과 키 검사를 적용한다. 키가 없으면 `None`을 돌려준다. |
+| `runtime.lookup_agent(key)` | 앱이 조회 권한을 확인한 뒤 저장된 정의와 버전을 읽는다. 실행 시와 같은 `limits.hook_timeout`과 키 검사를 적용한다. 키가 없으면 `None`을 돌려준다. |
 | `runtime.check_agent(spec)`, Rust의 `validator.check(spec)` | 정의와 등록을 검사한 뒤 모델 제공자, 도구에 필요한 `data`, 엄격 모드의 권한 선언, 코드로 등록한 Agent와의 키 충돌, 하위 Agent의 존재를 확인한다. `CheckedAgent`를 돌려준다. |
 | `RuntimeBuilder::build()` | `preloaded()`의 모든 정의를 `check_agent`와 같은 규칙으로 검사한다. 코드로 등록한 키를 `AgentSource`에서도 찾으면 실패한다. |
 | 실행 시작, 재개, 인계 | 저장된 정의를 읽어 이름 검사부터 다시 한다. |
 
 `check_agent`는 연결 함수를 부르거나 원격 MCP 서버에 접속하지 않는다. 요청자가 있어야 알 수 있는 문제는 실행할 때 드러난다.
 
-실행을 시작하면 아래 순서로 Agent를 만든다.
+### 공통 실행 정책 {#execution-policy}
 
-1. 코드로 등록한 Agent 중에 키가 같은 것이 있으면 그것을 쓴다.
-2. `AgentSource::get_for_run`을 부른다. 없으면 `AGENT_NOT_FOUND`다.
-3. 도구, Skill, 모델 별칭과 하위 Agent를 확인한다. 앱의 `agent_policy(start, uses)`가 있으면 현재 실행 권한을 확인한다.
-4. `agent_layer`를 적용한다. 사용 대상이 바뀌면 권한을 다시 확인한다. 연결 함수를 동시에 호출하고 `AgentBuilder::build()`를 부른다.
-5. 이후 과정은 지금과 같다. 실행 기록의 `AgentSnapshot`에 `definition_revision`을 남긴다.
+`agent_policy(start, resources)`는 Agent를 선택한 뒤 모델과 도구를 사용하기 전에 실행 권한을 검사한다. [박물관 예제](https://github.com/budeul-ai/stonetread/blob/main/examples/handbook/src/bin/collection-access.rs)는 고정 안내원과 등록한 보관소 담당자에 같은 정책을 적용한다.
 
-2~4단계는 현재 `AgentResolver`를 부르는 자리에서 실행한다. 그래서 `hook_timeout`, 취소, 패닉 처리가 그대로 적용된다. 구성 실패는 `AGENT_SETUP_FAILED`로 끝낸다. 저장 전 오류의 경로와 코드는 `check_agent`의 `issues`를 사용한다.
+| 선택 경로 | 검사 시점 |
+| --- | --- |
+| 고정 Agent | 등록된 키로 선택하고 Toolset 목록을 읽거나 모델을 호출하기 전에 검사한다. |
+| `AgentSource` | 정의의 자원을 먼저 검사한다. `source_layer`가 모델·도구·Skill 등을 추가하거나 바꾸면 동적 공급자를 호출하기 전에 다시 검사한다. 실제 연결이 결정되면 목록 조회 전에 변경된 자원을 검사한다. |
+| 사용자 지정 `AgentResolver` | resolver가 반환한 Agent를 검사한다. resolver 안에서 이미 수행한 입출력의 권한은 앱이 확인한다. |
+| Rust의 `invoke_tool` | 모델 없는 `tool_only()` Agent도 위와 같은 검사 대상이다. `resources.model`은 `None`이고 `start.tool_invocation()`에서 요청한 도구를 확인한다. |
+
+한 번의 조립에서 같은 자원 조합은 한 번만 검사한다. 인계한 모델이 현재 모델과 다르면 두 모델 모두 검사한다. 승인 재개, 재시도, 자식 Task는 각각 새로 검사한다. `limits.hook_timeout`, 취소, 패닉 처리는 공통 실행 경계에 적용된다. 권한을 얻어도 실제 전송 때 도구별 승인, 동의와 철회 검사가 여전히 필요하다.
 
 ### 워커 없이 발행하기 {#validator}
 
@@ -398,7 +405,7 @@ let validator = Runtime::builder()
     .build_validator()
     .await?;
 let checked = validator.check_with_candidates(spec, direct).await?;
-app.may_use(&editor, checked.uses())?;
+app.may_use(&editor, checked.resources())?;
 let saved = agents.create(checked, &editor.author()).await?;
 ```
 
@@ -412,19 +419,44 @@ let installed = agents.install(vec![press, desk], &publisher).await?;
 
 `AgentStore::install`은 입력 순서를 유지하고 같은 키와 내용이 이미 있으면 그 판본을 돌려준다. 중복 키, 내용이 다른 기존 판본, 폐기한 키는 저장 전에 거절한다. MySQL 구현은 기존 판본을 최대 64개씩 읽는다. 동시에 다른 워커가 먼저 만들면 저장된 본문까지 비교한다.
 
-저장은 키마다 독립적이다. 생성 도중 취소되거나 저장소에 장애가 나면 일부 판본이 남을 수 있다. 같은 입력으로 재시도하고, 모두 성공한 뒤에만 앱의 활성 참조를 교체한다.
+저장은 키마다 독립적이다. 생성 도중 취소되거나 저장소에 장애가 나면 일부 판본이 남을 수 있다. 같은 입력으로 재시도하고, 모두 성공한 뒤에만 앱의 활성 참조를 교체한다. [저장 직후 응답 유실 시험](../../crates/stonetread/tests/definition_install/lost_receipt.rs)은 같은 판본을 중복 생성하지 않는지 확인한다.
 
 ### 선언, 등록, 실행에서 본 자원 {#resources}
 
-Rust의 `AgentResources`가 나타내는 범위는 얻은 시점에 따라 달라진다. 0.4.x에서는 기존 이름 `AgentUses`도 같은 타입을 가리킨다. 다음 호환성 변경 전에 새 이름으로 바꾼다. 직렬화 필드는 유지한다.
+Rust와 Python은 `AgentResources`로 자원 요구 사항을 보여 준다. 접근 허용 여부와 실제 호출 기록은 별도로 확인한다.
 
 | 시점 | 얻는 방법 | 의미 |
 |---|---|---|
-| 선언 | `spec.uses()` | 사용자가 적은 도구, Skill, 모델 별칭과 하위 Agent 참조 |
-| 등록 확인 | `catalog.check(&spec)?`, `checked.uses()` | 모델 별칭과 도구 그룹을 풀고 Skill의 도구도 합친 요구사항 |
-| 이번 실행 | `agent_policy(start, resources)` | 인계한 모델, 레이어와 실제 연결 선택을 반영하며 변경 단계마다 다시 검사할 자원 |
+| 선언 | `spec.declared_resources()` | 사용자가 적은 도구, Skill, 모델 별칭과 하위 Agent 참조 |
+| 등록 확인 | `catalog.check(&spec)?`, `checked.resources()` | 모델 별칭과 도구 그룹을 풀고 Skill의 도구도 합친 요구 사항 |
+| 이번 실행 | `agent_policy(start, resources)` | 인계한 모델, 레이어와 실제 연결을 반영한 자원. 모델이 없는 실행에서 `model`은 `None`이다. |
 
-이 정보만으로 접근을 허용하거나 실제 도구 호출 여부를 판단할 수 없다. 도구의 출처는 `catalog.tool_requirements(&spec)?`로 확인한다. 이미 게시 전 검사를 마쳤다면 `checked.tool_requirements()`로 같은 결과를 읽는다. `defaults`와 `by_skill`에는 겹치는 멤버도 각각 들어간다. `members`의 `None`은 등록 상한 전체, 빈 집합은 선택한 멤버가 없다는 뜻이다. [자료실 예제](https://github.com/budeul-ai/stonetread/blob/main/examples/handbook/src/bin/library-counter.rs)에서 기본 도구와 Skill별 도구를 구분한다.
+`catalog.tool_requirements(&spec)?`는 연결을 열거나 Skill을 활성화하지 않는다. 발행 검사에서 받은 `checked.tool_requirements()`를 쓰면 같은 검사를 반복하지 않아도 된다. `resources`는 합집합이고 `defaults`와 `by_skill`은 각각의 출처를 유지한다. 두 Skill과 기본 설정에 동시에 속한 도구라면 세 곳에 모두 나타난다.
+
+`members`에 제공자 이름이 없으면 해당 도구 묶음을 선택하지 않은 것이다. `ToolsetSelection::Selected`의 빈 집합은 도구를 하나도 고르지 않은 상태다. `ToolsetSelection::All`은 제공자가 허용한 전체 범위를 요청한다. 제한된 허용 목록을 검사할 때 `allows_only`는 전체 선택을 거절한다. 등록된 모든 멤버를 호스트가 확인할 수 있을 때만 전체 선택을 별도로 허용한다.
+
+[자료실 예제](https://github.com/budeul-ai/stonetread/blob/main/examples/handbook/src/bin/library-counter.rs)처럼 허용한 멤버만 검사할 수 있다.
+
+```rust
+let allowed = resources.members.get("books").is_some_and(|books| {
+    books.allows_only(|member| matches!(member, "find" | "lend"))
+});
+```
+
+Python은 같은 정보를 타입이 지정된 사전으로 제공한다.
+
+```python
+resources = checked.resources()
+books = resources["members"].get("books")
+allowed = (books is not None and books["kind"] == "selected"
+           and set(books["members"]) <= {"find", "lend"})
+```
+
+#### 0.5로 전환하기
+
+- Rust에서 이전 `AgentUses` 타입을 `AgentResources`로 바꾼다. Rust와 Python 모두 기존 `uses()`를 입력 정의에서는 `declared_resources()`, 검증 결과에서는 `resources()`로 교체한다.
+- 요약 JSON의 `members` 값은 이전 `null`과 배열에서 각각 `{"kind":"all"}`, `{"kind":"selected","members":[]}` 형태로 바뀐다. 도구 묶음 이름은 `members`의 키, 확정한 연결 ID는 `connections`와 `local_connections`의 값에서 얻는다. Rust는 `toolsets()`와 `connection_ids()`를 제공한다. 따로 저장하던 요약 필드 `toolsets`와 `accounts`는 제거했다.
+- YAML의 `account`는 사용자 입력이므로 `selectors`에만 나타난다. `connections`는 도구 묶음별로, `local_connections`는 로컬 도구별로 호스트가 실제로 결정한 연결만 담는다. 두 종류의 이름이 같아도 연결을 각각 확인할 수 있다. 예전 요약이 저장돼 있다면 검증된 원래 정의에서 다시 계산한다. 입력 형식과 저장한 Agent 판본, 도구 호출, 승인 및 동의의 식별 규칙은 그대로다.
 
 ### 실행 중에 정의가 바뀌면 {#changes}
 
@@ -461,7 +493,7 @@ async fn create_agent(State(app): State<App>, user: User, body: Bytes) -> Result
     app.require_agent_editor(&user)?;
     let spec = AgentSpec::from_json(&body)?;
     let checked = app.runtime.check_agent(spec).await?;
-    app.may_use(&user, checked.uses())?;
+    app.may_use(&user, checked.resources())?;
     Ok(Json(app.agents.create(checked, &user.author()).await?))
 }
 ```
@@ -472,7 +504,7 @@ async def create_agent(request: Request, user: CurrentUser) -> dict[str, Any]:
     user.require_agent_editor()
     spec = AgentSpec.from_json(await request.body())
     checked = await runtime.check_agent(spec)
-    user.require_tools(checked.uses())
+    user.require_tools(checked.resources())
     return (await agents.create(checked, by=user.id)).to_dict()
 
 
@@ -488,13 +520,21 @@ async def start_run(thread_id: str, body: NewRun, user: CurrentUser) -> dict[str
 
 인계 시 `RunStart::restored_model()`과 Python의 `start.restored_model`로 기존 모델을 확인할 수 있다. 최신 정의와 모델이 다르면 원래 실행의 모델도 권한 검사를 거친다.
 
-실행 권한을 결정하는 Rust `agent_policy`는 허용 시 `Ok(())`, 거절 시 `Err(ResolveError)`를 돌려준다. Python은 bool을 반환한다. 이 콜백은 모델이나 연결 함수가 실행되기 전에 호출된다. 복구한 모델, 앱이 추가한 구성, 연결 시 선택된 계정이 달라지면 실행 전 다시 검사한다. 콜백은 여러 번 호출돼도 같은 권한 판단을 할 수 있어야 한다. 최종 도구 호출은 별도로 Runtime의 `gate`를 거친다.
+실행 권한을 결정하는 Rust `agent_policy`는 허용 시 `Ok(())`, 거절 시 `Err(ResolveError)`를 돌려준다. Python에서는 `True`로 허용하고 `False`로 거절한다. SDK가 `agent_source`에서 읽은 역할을 조립하면 공급자에 연결하기 전에 검사한다. 고정 Agent와 사용자 정의 resolver의 결과는 실행 직전에 검사한다. resolver 내부의 외부 호출은 앱이 직접 인가한다. 복구한 모델, 앱이 추가한 구성, 연결 시 선택된 계정이 달라지면 실행 전 다시 검사한다. 콜백은 여러 번 호출돼도 같은 권한 판단을 할 수 있어야 한다. 최종 도구 호출은 별도로 Runtime의 `gate`를 거친다.
 
 ## 8. Python {#python}
 
 정의의 해석, 검사, 조립은 Rust에 한 번만 구현한다. Python은 값을 넘기고 결과를 받는다.
 
 ```python
+from stonetread import AgentCatalog, AgentResources, RunStart, Runtime
+from stonetread.definition import AgentDir
+
+async def authorize(start: RunStart, resources: AgentResources) -> bool:
+    if start.requested_by is None:
+        return False
+    return await permissions.allow(start.requested_by, start.agent, resources)
+
 catalog = AgentCatalog(
     tools=[restart_service],
     toolsets=[grafana],
@@ -507,11 +547,14 @@ runtime = Runtime(
     model_providers=[office],
     catalog=catalog,
     agent_source=AgentDir("agents"),
-    agent_layer=add_project,
+    source_layer=add_project,
+    agent_policy=authorize,
 )
 ```
 
-- `connect_github`과 `agent_layer`는 일반 함수와 `async` 함수를 모두 받는다. 앱의 이벤트 루프에서 실행하는 기존 `agent_resolver`의 방식을 쓴다.
+- `agent_policy`, `connect_github`과 `source_layer`는 일반 함수와 `async` 함수를 모두 받는다. 위 예제의 `permissions.allow`는 앱의 접근 정책이다.
+- `agent_policy`는 고정 Agent, `agent_source`, `agent_resolver`에 공통으로 적용한다. `source_layer`는 `agent_source`로 읽은 정의에만 적용한다.
+- `await catalog.assemble_for_resolver(spec, start, layer=None)`는 직접 구현한 resolver에서 쓰는 고급 API다. 이 도우미가 공급자에 연결하기 전에 호출자가 접근 권한을 확인해야 한다.
 - 앱이 만드는 `AgentSource`는 `async def get(self, key: str) -> StoredAgent | None`을 구현한다. `async def get_for_run(self, start: RunStart) -> RunDefinition | None`을 추가하면 직접 후보를 함께 제공할 수 있다. 예를 들어 `RunDefinition(desk, [CandidateRef("guide", "1", "안내")])`를 반환한다.
 - 검사 오류는 `AgentSpecError`로 나오고 `issues` 목록을 가진다.
 
@@ -561,10 +604,10 @@ runtime = Runtime(
 
 | 위치 | 변경 |
 | --- | --- |
-| `crates/stonetread/src/builder.rs` | `catalog`, `agent_source`, `agent_layer`. 함께 쓸 수 없는 설정과 `agent_resolver`의 두 번째 등록을 거절 |
+| `crates/stonetread/src/builder.rs` | `catalog`, `agent_source`, `source_layer`. 함께 쓸 수 없는 설정과 `agent_resolver`의 두 번째 등록을 거절 |
 | `crates/stonetread/src/runtime.rs` | `check_agent`, `catalog` |
 | `crates/stonetread/src/definition.rs` (새 파일) | `AgentSource`, `Catalog`, `AgentLayer`를 합치는 내부 `AgentResolver` |
-| `crates/stonetread-core/src/agent.rs` | `AgentSnapshot::definition_revision: Option<String>`. `serde(default)`로 기존 기록을 읽는다. |
+| `crates/stonetread-core/src/agent/snapshot.rs` | `AgentSnapshot::definition_revision: Option<String>`. `serde(default)`로 기존 기록을 읽는다. |
 | `crates/stonetread-engine/src/assemble/prepare.rs` | 버전과 호출 한도를 기록하고 인계 시 새 위임 대상을 제한한다. |
 
 내부 `AgentResolver`가 만든 Agent에서 버전을 꺼낼 수 있도록 `Agent`에 공개하지 않는 필드를 둔다.
@@ -583,7 +626,7 @@ runtime = Runtime(
 | 위치 | 변경 |
 | --- | --- |
 | `crates/stonetread-py/src/definition.rs` (새 파일) | `AgentSpec`, `Catalog`, `AgentLayer`, `AgentDir`, `CheckedAgent`, `StoredAgent` |
-| `crates/stonetread-py/src/definition.rs`와 `bridge.rs` | 연결 함수, `agent_layer`, `AgentSource.get`의 호출 |
+| `crates/stonetread-py/src/definition.rs`와 `bridge.rs` | 연결 함수, `source_layer`, `AgentSource.get`의 호출 |
 | `crates/stonetread-py/src/runtime.rs`, `python/stonetread/_runtime.py` | 새 설정과 `check_agent` |
 | `python/stonetread/_native.pyi`, `_errors.py`, `tests/parity.toml` | 타입, 오류, 같은 시나리오 목록 |
 
@@ -593,7 +636,7 @@ runtime = Runtime(
 
 | 위치 | 변경 |
 | --- | --- |
-| `crates/stonetread-core/src/definition/mod.rs` (새 파일) | `AgentStore`, `AgentRevision` |
+| `crates/stonetread-core/src/definition/store.rs` | `AgentStore`, `AgentRevision` |
 | `crates/stonetread-core/src/error.rs` | `AGENT_ALREADY_EXISTS`, `AGENT_REVISION_CONFLICT` |
 | `crates/stonetread-store/migrations/0010_agents.sql` | 표 두 개 |
 | `crates/stonetread-store/src/agents.rs`, `src/mysql/agents.rs` | 구현 |
@@ -637,6 +680,6 @@ runtime = Runtime(
 
 - 정의 사이의 상속과 템플릿 변수
 - 실행마다 특정 버전의 정의를 고르는 기능
-- 사용자가 만든 Skill을 DB에서 찾는 기능. 지금은 `agent_layer`에서 `Skill::builder(..).loader(..)`로 추가한다.
+- 사용자가 만든 Skill을 DB에서 찾는 기능. 지금은 `source_layer`에서 `Skill::builder(..).loader(..)`로 추가한다.
 - 파일 변경 감지. `AgentDir::reload`를 앱이 부른다.
 - [#11](https://github.com/budeul-ai/stonetread/issues/11)의 인스턴스 이력과 동시 실행

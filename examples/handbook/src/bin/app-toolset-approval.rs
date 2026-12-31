@@ -2,6 +2,7 @@ use serde_json::json;
 use std::time::Duration;
 use stonetread::prelude::*;
 use stonetread::testing::{ScriptedProvider, ScriptedToolset};
+use stonetread::{ErrorCode, Outcome};
 
 async fn toolset_tool_waits_for_approval() -> Result<(), Box<dyn std::error::Error>> {
     // gate를 주지 않았으니 모든 호출이 승인을 거친다. 계정은 지영의 것이고, 승인은 지영만 한다.
@@ -22,7 +23,10 @@ async fn toolset_tool_waits_for_approval() -> Result<(), Box<dyn std::error::Err
                 .toolset(notion.clone())
                 .build()?,
         )
-        .flush_interval(Duration::from_millis(1))
+        .worker(stonetread::WorkerSettings {
+            flush_interval: Duration::from_millis(1),
+            ..stonetread::WorkerSettings::default()
+        })
         .build()
         .await?;
     let thread = ThreadId::generate();
@@ -86,7 +90,10 @@ async fn model_reads_a_skill() -> Result<(), Box<dyn std::error::Error>> {
                 .skill(skill)
                 .build()?,
         )
-        .flush_interval(Duration::from_millis(1))
+        .worker(stonetread::WorkerSettings {
+            flush_interval: Duration::from_millis(1),
+            ..stonetread::WorkerSettings::default()
+        })
         .build()
         .await?;
 

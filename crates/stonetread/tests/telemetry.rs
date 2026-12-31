@@ -13,6 +13,11 @@ use opentelemetry_sdk::trace::{SpanData, SpanExporter};
 use stonetread::prelude::*;
 use stonetread::telemetry::{self, SdkTracerProvider};
 use stonetread::testing::{Reply, ScriptedProvider};
+use stonetread::{
+    FinishedRun, ObserverError, Outcome, RunObserver,
+    callbacks::BoxFuture,
+    dispatch::{DispatchPlan, DispatchStatus},
+};
 use tracing_subscriber::prelude::*;
 
 #[derive(Debug, Default, Clone)]

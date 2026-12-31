@@ -111,7 +111,7 @@ async fn a_released_run_is_taken_over_without_waiting_for_its_lease(backend: Bac
 async fn shutdown_gives_up_on_a_body_after_the_timeout_and_still_releases() {
     let h = Setup::new(2)
         .engine_settings(0, |settings| {
-            settings.shutdown_timeout = Duration::from_millis(50);
+            settings.worker.shutdown_timeout = Duration::from_millis(50);
         })
         .memory()
         .await;
@@ -159,7 +159,7 @@ async fn an_engine_that_shuts_down_starts_no_run() {
 async fn a_stalled_background_sweep_cannot_hold_shutdown_open() {
     let h = Setup::new(1)
         .auto()
-        .settings(|settings| settings.shutdown_timeout = Duration::from_millis(50))
+        .settings(|settings| settings.worker.shutdown_timeout = Duration::from_millis(50))
         .memory()
         .await;
     let stalled = h.a().store.hold_next("startable_runs");
@@ -317,14 +317,14 @@ async fn calls_after_shutdown_are_shut_down() {
     engine.observers_delivered().await.unwrap();
     engine.shutdown().await;
     engine.shutdown_now();
-    assert_eq!(engine.settings().worker_name, "pod-a");
+    assert_eq!(engine.settings().worker.name, "pod-a");
     let _ = RunRef::clone(&finished.run_ref());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn current_status_reads_the_store() {
     let h = Setup::new(1)
-        .engine_settings(0, |settings| settings.max_concurrent_runs = 1)
+        .engine_settings(0, |settings| settings.worker.max_concurrent_runs = 1)
         .memory()
         .await;
     let (busy, work, _) = working(&h, &thread("t0")).await;
@@ -449,7 +449,7 @@ fn call_act(id: &str) -> Act {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_wait_in_flight_ends_with_shut_down() {
     let h = Setup::new(1)
-        .engine_settings(0, |settings| settings.max_concurrent_runs = 1)
+        .engine_settings(0, |settings| settings.worker.max_concurrent_runs = 1)
         .memory()
         .await;
     h.body.script("a", vec![end(RunStatus::Succeeded)]);
@@ -485,7 +485,7 @@ async fn a_wait_in_flight_ends_with_shut_down() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shutdown_now_starts_nothing_and_hands_over() {
     let h = Setup::new(2)
-        .engine_settings(0, |settings| settings.max_concurrent_runs = 1)
+        .engine_settings(0, |settings| settings.worker.max_concurrent_runs = 1)
         .memory()
         .await;
     let t = thread("t");
@@ -561,8 +561,8 @@ crate::both!(run_handle_reads_the_run_row, threads);
 async fn run_handle_reads_the_run_row(backend: Backend) {
     let Some(h) = Setup::new(2)
         .engine_settings(0, |settings| {
-            settings.flush_interval = Duration::from_mins(1);
-            settings.lease_duration = Duration::from_mins(3);
+            settings.worker.flush_interval = Duration::from_mins(1);
+            settings.worker.lease_duration = Duration::from_mins(3);
         })
         .on(backend)
         .await
@@ -707,7 +707,7 @@ async fn a_handed_over_run_is_taken_within_grace_and_one_sweep() {
         .settings(|settings| {
             settings.sweep_interval = Duration::from_secs(2);
             // The taker must have been healthy for a lease's length (here 3 s) first.
-            settings.lease_duration = Duration::from_secs(3);
+            settings.worker.lease_duration = Duration::from_secs(3);
         })
         .on(Backend::Mysql)
         .await

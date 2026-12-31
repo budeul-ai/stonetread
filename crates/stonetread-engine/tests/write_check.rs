@@ -812,7 +812,7 @@ crate::both!(
 );
 async fn a_timed_out_commit_reply_recovers_without_repeating_its_messages(backend: Backend) {
     let Some(h) = Setup::new(1)
-        .settings(|settings| settings.store_write_timeout = Duration::from_millis(200))
+        .settings(|settings| settings.worker.store_write_timeout = Duration::from_millis(200))
         .on(backend)
         .await
     else {
@@ -843,7 +843,7 @@ crate::both!(
 );
 async fn a_longer_retry_window_recovers_the_same_write_after_a_store_outage(backend: Backend) {
     let Some(h) = Setup::new(1)
-        .settings(|settings| settings.store_retry_for = Some(Duration::from_secs(6)))
+        .settings(|settings| settings.worker.store_retry_for = Some(Duration::from_secs(6)))
         .on(backend)
         .await
     else {
@@ -875,8 +875,8 @@ async fn an_unconfirmed_commit_at_the_retry_deadline_stops_new_claims() {
     let h = Setup::new(1)
         .auto()
         .settings(|settings| {
-            settings.store_write_timeout = Duration::from_millis(50);
-            settings.store_retry_for = Some(Duration::from_millis(100));
+            settings.worker.store_write_timeout = Duration::from_millis(50);
+            settings.worker.store_retry_for = Some(Duration::from_millis(100));
         })
         .memory()
         .await;

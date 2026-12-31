@@ -5,9 +5,8 @@ from contextlib import asynccontextmanager
 import uvicorn
 from fastapi import FastAPI, Request, Response
 from fastapi.responses import PlainTextResponse, StreamingResponse
-from stonetread import (
-    SSE_HEADERS, Agent, MemoryStore, Runtime, StoneTreadError, Stream, last_event_id,
-)
+from stonetread import Agent, MemoryStore, Runtime, StoneTreadError, Stream
+from stonetread.agui import SSE_HEADERS, last_event_id
 from stonetread.testing import ScriptedProvider, Text
 
 

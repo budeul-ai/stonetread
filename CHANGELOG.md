@@ -2,7 +2,13 @@
 
 ## 0.4.5
 
-- `AgentResources` is the canonical Rust name of the resource summary. `AgentUses` is a transitional re-export until the next breaking release. Fields and serialization are unchanged.
+**Breaking patch release for Rust and Python.** Cargo requirements such as `stonetread = "0.4"` can resolve to this version on a fresh build or lockfile update. Projects using the old API should pin `stonetread = "=0.4.4"` in Cargo or `stonetread==0.4.4` in Python until they follow the [migration guide](docs/development/upgrade-0.4.5.md).
+
+- Replace `AgentUses` with `AgentResources`. Inspect declarations separately from resolved resources. A missing toolset, an explicit empty selection and all tools are distinct.
+- Register implementations once. Defaults belong to the agent and conditional members to Skills. Host restrictions on Skill-only implementations still apply.
+- Apply the runtime resource policy to fixed, sourced and custom-resolved agents. Keep authorization before SDK-managed provider calls and check changed resources.
+- Use handles for operations on one execution and `TaskRequest` to start work. Configure optional worker settings and execution limits together.
+- Import specialized APIs explicitly and inject the writable definition store only at publication sites.
 - Validate agent definitions without starting a worker. Supply a batch of trusted candidate references to check the declared delegates without an extra lookup per candidate.
 - Inspect default and per-Skill tool requirements, including overlapping members. Listing requirements does not activate a Skill or grant access.
 - Share immutable application data during a single assembly attempt. The host still checks live authority before model and tool calls and disclosure.

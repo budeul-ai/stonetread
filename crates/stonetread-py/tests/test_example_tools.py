@@ -9,19 +9,19 @@ from dataclasses import dataclass
 import pytest
 
 from stonetread import (
+    WorkerSettings,
     Agent,
     Answer,
     Author,
     MemoryStore,
     Message,
     PendingQuestion,
-    QuestionNotPendingError,
-    RememberNotOfferedError,
     RunHandle,
     RunResult,
     Runtime,
     tools,
 )
+from stonetread.errors import QuestionNotPendingError, RememberNotOfferedError
 from stonetread.testing import Call, ScriptedProvider, Text
 
 from app.bank import FakeBank
@@ -103,7 +103,7 @@ async def setup(*script: Text | Call) -> AsyncIterator[Setup]:
         model_providers=[model],
         agents=[agent],
         data={"mailer": mailer, "bank": bank, "git": git, "docs": docs},
-        flush_interval=0.001,
+        worker=WorkerSettings(flush_interval=0.001),
     ) as runtime:
         yield Setup(model, mailer, bank, git, docs, runtime)
     assert model.remaining == 0

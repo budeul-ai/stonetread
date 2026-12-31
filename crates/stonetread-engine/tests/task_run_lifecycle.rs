@@ -35,7 +35,13 @@ async fn unsupported_keyed_steering_leaves_the_mailbox_untouched() {
     let task = h
         .a()
         .engine
-        .start_task(&"room".into(), "lead".into(), &by, "one", "work")
+        .start_task(stonetread_engine::TaskRequest::new(
+            &"room".into(),
+            "lead",
+            &by,
+            "one",
+            "work",
+        ))
         .await
         .unwrap();
     tokio::time::timeout(PATIENCE, pause.entered())
@@ -64,7 +70,13 @@ async fn task_reads_stop_at_deletion_before_purge(backend: Backend) {
     let by = person("sam");
     let engine = &h.a().engine;
     let task = engine
-        .start_task(t, "lead".into(), &by, "one", "private request")
+        .start_task(stonetread_engine::TaskRequest::new(
+            t,
+            "lead",
+            &by,
+            "one",
+            "private request",
+        ))
         .await
         .unwrap();
     let result = tokio::time::timeout(PATIENCE, task.wait())
@@ -139,7 +151,13 @@ async fn delete_retry_purges_a_task_admitted_after_the_stop_scan(backend: Backen
     let task = h
         .b()
         .engine
-        .start_task(t, "lead".into(), &person("sam"), "late", "wait")
+        .start_task(stonetread_engine::TaskRequest::new(
+            t,
+            "lead",
+            &person("sam"),
+            "late",
+            "wait",
+        ))
         .await
         .unwrap();
     wait_until("task to park", || async {
@@ -193,14 +211,20 @@ async fn completed_task() -> (Harness, stonetread_engine::TaskHandle, ScriptedPr
     let h = Setup::new(2)
         .agents(parts(&model))
         .engine_settings(1, |s| {
-            s.store_write_timeout = std::time::Duration::from_millis(50);
+            s.worker.store_write_timeout = std::time::Duration::from_millis(50);
         })
         .memory()
         .await;
     let task = h
         .a()
         .engine
-        .start_task(&"room".into(), "lead".into(), &person("sam"), "one", "work")
+        .start_task(stonetread_engine::TaskRequest::new(
+            &"room".into(),
+            "lead",
+            &person("sam"),
+            "one",
+            "work",
+        ))
         .await
         .unwrap();
     assert_eq!(task.wait().await.unwrap().status, TaskStatus::Completed);
@@ -333,7 +357,9 @@ async fn task_result_and_relationships_recheck_the_parent_at_return(backend: Bac
     let task = h
         .a()
         .engine
-        .start_task(t, "desk".into(), &by, "hold", "find")
+        .start_task(stonetread_engine::TaskRequest::new(
+            t, "desk", &by, "hold", "find",
+        ))
         .await
         .unwrap();
     assert_eq!(task.wait().await.unwrap().status, TaskStatus::Completed);

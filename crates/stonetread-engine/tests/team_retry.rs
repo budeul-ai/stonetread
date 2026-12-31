@@ -157,13 +157,13 @@ async fn team_sweeps_coalesce_without_losing_a_wake_up() {
     let root = h
         .a()
         .engine
-        .start_task(
+        .start_task(stonetread_engine::TaskRequest::new(
             &"team".into(),
-            "lead".into(),
+            "lead",
             &person("sam"),
             "request",
             "Start.",
-        )
+        ))
         .await
         .unwrap();
     first.entered().await;
@@ -192,20 +192,20 @@ async fn a_stalled_team_worker_cannot_admit_after_shutdown() {
     for immediate in [false, true] {
         let h = Setup::new(1)
             .agents(launch_parts(&ScriptedProvider::new()))
-            .settings(|s| s.shutdown_timeout = Duration::from_millis(50))
+            .settings(|s| s.worker.shutdown_timeout = Duration::from_millis(50))
             .memory()
             .await;
         let held = h.a().store.hold_next("run");
         let task = h
             .a()
             .engine
-            .start_task(
+            .start_task(stonetread_engine::TaskRequest::new(
                 &"team".into(),
-                "lead".into(),
+                "lead",
                 &person("sam"),
                 "request",
                 "Start.",
-            )
+            ))
             .await
             .unwrap();
         held.entered().await;
@@ -231,8 +231,8 @@ async fn shutdown_hands_over_a_team_start_with_an_outstanding_reply(backend: Bac
         let Some(h) = Setup::new(2)
             .agents(launch_parts(&model))
             .settings(|s| {
-                s.shutdown_timeout = Duration::from_millis(50);
-                s.max_attempts = 1;
+                s.worker.shutdown_timeout = Duration::from_millis(50);
+                s.worker.max_attempts = 1;
             })
             .on(backend)
             .await
@@ -247,7 +247,13 @@ async fn shutdown_hands_over_a_team_start_with_an_outstanding_reply(backend: Bac
         let task = h
             .a()
             .engine
-            .start_task(&thread, "lead".into(), &person("sam"), "request", "Start.")
+            .start_task(stonetread_engine::TaskRequest::new(
+                &thread,
+                "lead",
+                &person("sam"),
+                "request",
+                "Start.",
+            ))
             .await
             .unwrap();
         held.entered().await;
@@ -299,7 +305,13 @@ async fn stale_admission_reloads_the_team_without_a_sweep(backend: Backend) {
     let root = h
         .a()
         .engine
-        .start_task(&thread, "lead".into(), &person("sam"), "request", "Start.")
+        .start_task(stonetread_engine::TaskRequest::new(
+            &thread,
+            "lead",
+            &person("sam"),
+            "request",
+            "Start.",
+        ))
         .await
         .unwrap();
     admission.entered().await;
@@ -349,7 +361,13 @@ async fn private_spawn_recovers_its_original_child(backend: Backend) {
     let root = h
         .a()
         .engine
-        .start_task(&thread, "lead".into(), &person("sam"), "request", "Start.")
+        .start_task(stonetread_engine::TaskRequest::new(
+            &thread,
+            "lead",
+            &person("sam"),
+            "request",
+            "Start.",
+        ))
         .await
         .unwrap();
     paused.entered().await;
@@ -433,7 +451,13 @@ async fn a_stale_worker_cannot_spawn_after_a_revoked_gate(backend: Backend) {
     let root = h
         .a()
         .engine
-        .start_task(&thread, "lead".into(), &person("sam"), "request", "Start.")
+        .start_task(stonetread_engine::TaskRequest::new(
+            &thread,
+            "lead",
+            &person("sam"),
+            "request",
+            "Start.",
+        ))
         .await
         .unwrap();
     tokio::time::timeout(Duration::from_secs(15), paused.entered())

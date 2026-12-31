@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use serde_json::json;
 use stonetread::prelude::*;
 use stonetread::testing::ScriptedProvider;
+use stonetread::{ErrorCode, GateError, Outcome, PendingQuestion, ToolCall};
 use support::{approval_tool, builder, scripted_agent, within};
 
 /// A tool without a gate of its own that counts its runs.

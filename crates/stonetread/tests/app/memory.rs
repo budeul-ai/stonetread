@@ -11,6 +11,10 @@ use super::{ConnectorRow, Db, FeedItem, FeedKind, Instance, ProjectId};
 // ---- examples/memory.md lines 26–73 ----
 
 use stonetread::prelude::*;
+use stonetread::{
+    AgentResolver, ContextAddition, ContextError, ContextSource, FinishedRun, Instruction,
+    ObserverError, Outcome, RecentRuns, ResolveError, RunObserver, RunStart, callbacks::BoxFuture,
+};
 
 /// Agent Navigator의 인스턴스를 run마다 agent로 조립한다.
 #[derive(Clone)]
@@ -194,7 +198,6 @@ pub fn notices(db: Db, project: ProjectId) -> Notices {
 // ---- examples/skills-and-toolsets.md lines 79–115 ----
 
 use std::collections::BTreeMap;
-use stonetread::prelude::*;
 
 /// 이 workspace에서 언제나 지킬 것. 짧아서 지침에 미리 싣는다.
 fn house_rules() -> Skill {

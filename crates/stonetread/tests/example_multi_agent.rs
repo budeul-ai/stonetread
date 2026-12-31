@@ -27,6 +27,10 @@ use serde_json::json;
 use stonetread::agui::Event;
 use stonetread::prelude::*;
 use stonetread::testing::{Pause, Reply, ScriptedProvider, observers_delivered};
+use stonetread::{
+    FinishedRun, ObserverError, Outcome, RunObserver, RunStart, RunStatus, Subscribe,
+    callbacks::BoxFuture, store::MysqlStore,
+};
 use support::{runs, wait_until, within};
 
 use app::{Db, Feed, Handoff, Instance, Instances};
@@ -171,7 +175,10 @@ async fn runtime_on(
         .observer("handoff", Handoff::new(db.clone()))
         .observer("seen", seen.clone())
         .data(db.clone())
-        .flush_interval(Duration::from_millis(1))
+        .worker(stonetread::WorkerSettings {
+            flush_interval: Duration::from_millis(1),
+            ..stonetread::WorkerSettings::default()
+        })
         .build()
         .await
         .unwrap()
@@ -527,7 +534,10 @@ async fn starts_after_lets_the_summary_wait_for_the_search_and_its_approval()
                 .model("scripted:summary")
                 .build()?,
         )
-        .flush_interval(Duration::from_millis(1))
+        .worker(stonetread::WorkerSettings {
+            flush_interval: Duration::from_millis(1),
+            ..stonetread::WorkerSettings::default()
+        })
         .build()
         .await?;
     let app = app::App {

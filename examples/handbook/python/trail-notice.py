@@ -2,7 +2,8 @@
 
 import asyncio
 
-from stonetread import Agent, AguiRunOptions, MemoryStore, Runtime, Skill
+from stonetread import Agent, MemoryStore, Runtime, Skill
+from stonetread.agui import AguiRunOptions
 from stonetread.testing import ScriptedProvider, Text
 
 

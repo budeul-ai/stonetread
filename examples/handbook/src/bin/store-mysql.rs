@@ -1,4 +1,5 @@
 use stonetread::prelude::*;
+use stonetread::store::MysqlStore;
 use stonetread::testing::ScriptedProvider;
 
 #[tokio::main]

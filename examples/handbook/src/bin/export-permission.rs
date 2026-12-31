@@ -1,6 +1,7 @@
 use serde_json::json;
 use stonetread::prelude::*;
 use stonetread::testing::ScriptedProvider;
+use stonetread::{Outcome, PendingQuestion, Remember};
 
 fn export_gate(args: &ExportListArgs, _cx: &ToolContext) -> PermissionDecision {
     match args.category.as_str() {
@@ -64,7 +65,7 @@ async fn main() -> anyhow::Result<()> {
         anyhow::bail!("팀 목록은 먼저 승인을 요청해야 합니다.");
     };
     let answer = Answer::approve(&questions[0].id).remember(Remember::Thread);
-    let continued = runtime.answer_run(&run.run_ref(), [answer], &by).await?;
+    let continued = run.answer([answer], &by).await?;
     assert_eq!(continued.wait().await?.text(), "공유했습니다.");
     assert!(
         model.requests()[1]
@@ -80,7 +81,7 @@ async fn main() -> anyhow::Result<()> {
         other.wait().await?.outcome,
         Outcome::Interrupted(_)
     ));
-    runtime.cancel(&other.run_ref()).await?;
+    other.cancel().await?;
     assert!(
         runtime
             .snapshot(&ThreadId::from("other-chat"))

@@ -1,6 +1,7 @@
 //! External deliveries use a source key; the framework generates the run and message IDs.
 mod support;
 
+use stonetread::{ErrorCode, ExternalMessage};
 use stonetread::{
     IntoStore, Role, RunSummaryQuery,
     prelude::*,

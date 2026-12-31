@@ -96,6 +96,7 @@ cargo run --locked --manifest-path examples/handbook/Cargo.toml --bin app-local-
 ```rust
 use std::sync::atomic::{AtomicBool, Ordering};
 use stonetread::prelude::*;
+use stonetread::ToolTarget;
 
 struct Issue {
     target: ToolTarget,

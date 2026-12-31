@@ -210,13 +210,13 @@ pub async fn serve(
                     && let Some(text) = prompt(params) =>
             {
                 match runtime
-                    .start_task(
+                    .start_task(stonetread::TaskRequest::new(
                         &session,
                         super::LEAD,
                         by,
                         MessageId::generate().as_str(),
                         &text,
-                    )
+                    ))
                     .await
                 {
                     Ok(root) => {

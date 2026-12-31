@@ -10,7 +10,8 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
-from stonetread import Agent, InvalidArgumentError, PermissionDecision, MemoryStore, Message, Runtime
+from stonetread import Agent, PermissionDecision, MemoryStore, Message, Runtime, WorkerSettings
+from stonetread.errors import InvalidArgumentError
 from stonetread.mcp import CredentialRequest, McpToolset
 from stonetread.testing import Call, ScriptedProvider, Text
 from support.server import serve
@@ -71,7 +72,7 @@ async def test_credentials_refresh_after_401_and_server_receives_client_identity
         model = ScriptedProvider([Call("remote__whoami", {}), Text("done")])
         request.set("startup")
         async with Runtime(store=MemoryStore(), model_providers=[model], agents=[agent],
-                           flush_interval=0.001, handle_signals=False) as rt:
+                           worker=WorkerSettings(flush_interval=0.001), handle_signals=False) as rt:
             request.set("outside")
             result = await (await rt.run("t", "a", messages=[Message.user("go")])).wait()
             assert result.text == "done"

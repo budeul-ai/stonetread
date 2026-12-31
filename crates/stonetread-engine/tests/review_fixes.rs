@@ -530,7 +530,7 @@ async fn shutdown_does_not_cut_a_takeover_in_half() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shutdown_returns_by_its_deadline_when_the_store_hangs() {
     let h = Setup::new(1)
-        .settings(|settings| settings.shutdown_timeout = Duration::from_millis(200))
+        .settings(|settings| settings.worker.shutdown_timeout = Duration::from_millis(200))
         .memory()
         .await;
     let t = thread("t");
@@ -559,7 +559,7 @@ async fn shutdown_returns_by_its_deadline_when_the_store_hangs() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shutdown_hurries_a_finish_waiting_behind_paced_text() {
     let h = Setup::new(1)
-        .settings(|settings| settings.shutdown_timeout = Duration::from_millis(200))
+        .settings(|settings| settings.worker.shutdown_timeout = Duration::from_millis(200))
         .memory()
         .await;
     let t = thread("t");
@@ -728,7 +728,7 @@ async fn a_refusal_is_not_a_failed_database_call() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn too_many_attempts_marks_every_running_call_of_the_thread_unknown() {
     let h = Setup::new(2)
-        .settings(|settings| settings.max_attempts = 1)
+        .settings(|settings| settings.worker.max_attempts = 1)
         .memory()
         .await;
     let t = thread("t");
@@ -797,7 +797,7 @@ async fn too_many_attempts_marks_every_running_call_of_the_thread_unknown() {
 async fn too_many_attempts_with_its_finish_lost_or_refused() {
     for refused in [false, true] {
         let h = Setup::new(2)
-            .settings(|settings| settings.max_attempts = 1)
+            .settings(|settings| settings.worker.max_attempts = 1)
             .memory()
             .await;
         let t = thread("t");
@@ -839,8 +839,8 @@ async fn a_hung_observer_is_a_failed_attempt_and_is_given_up_in_time() {
     let h = Setup::new(1)
         .observer("feed")
         .settings(|settings| {
-            settings.shutdown_timeout = Duration::from_millis(100);
-            settings.observer_retry_for = Duration::from_mins(2);
+            settings.worker.shutdown_timeout = Duration::from_millis(100);
+            settings.worker.observer_retry_for = Duration::from_mins(2);
         })
         .memory()
         .await;
@@ -895,19 +895,19 @@ async fn settings_refuse_durations_above_their_caps() {
         settings.validate().unwrap_err().code()
     };
     assert_eq!(
-        refused(|s| s.shutdown_timeout = Duration::from_hours(25)),
+        refused(|s| s.worker.shutdown_timeout = Duration::from_hours(25)),
         ErrorCode::InvalidArgument
     );
     assert_eq!(
-        refused(|s| s.question_timeout = Some(Duration::from_hours(367 * 24))),
+        refused(|s| s.limits.question_timeout = Some(Duration::from_hours(367 * 24))),
         ErrorCode::InvalidArgument
     );
     assert_eq!(
-        refused(|s| s.shutdown_timeout = Duration::MAX),
+        refused(|s| s.worker.shutdown_timeout = Duration::MAX),
         ErrorCode::InvalidArgument
     );
     assert_eq!(
-        refused(|s| s.flush_interval = Duration::MAX),
+        refused(|s| s.worker.flush_interval = Duration::MAX),
         ErrorCode::InvalidArgument
     );
 }
@@ -917,7 +917,7 @@ async fn settings_refuse_durations_above_their_caps() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_write_whose_caller_is_gone_is_still_made() {
     let h = Setup::new(1)
-        .settings(|settings| settings.shutdown_timeout = Duration::from_millis(100))
+        .settings(|settings| settings.worker.shutdown_timeout = Duration::from_millis(100))
         .memory()
         .await;
     let t = thread("t");
@@ -1129,7 +1129,7 @@ async fn emit_on_a_full_backlog_drops_counts_and_logs_once() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn max_concurrent_runs_holds_across_takeovers() {
     let h = Setup::new(2)
-        .engine_settings(1, |settings| settings.max_concurrent_runs = 1)
+        .engine_settings(1, |settings| settings.worker.max_concurrent_runs = 1)
         .memory()
         .await;
     let (t1, t2) = (thread("t1"), thread("t2"));
@@ -1288,7 +1288,7 @@ async fn a_tool_that_stops_within_the_shutdown_wait_is_recorded_cancelled() {
             .then_call("work", json!({}))
             .then_text("끝");
         let h = Setup::new(2)
-            .settings(|settings| settings.shutdown_timeout = Duration::from_millis(100))
+            .settings(|settings| settings.worker.shutdown_timeout = Duration::from_millis(100))
             .agents(
                 Parts::new(&model).agent(agent("a").tool(tool(late, &release)).build().unwrap()),
             )

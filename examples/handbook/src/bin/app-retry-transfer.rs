@@ -1,6 +1,7 @@
 use serde_json::json;
 use stonetread::prelude::*;
 use stonetread::testing::ScriptedProvider;
+use stonetread::{Outcome, QuestionKind};
 
 /// 송금 접수 뒤 영수증 연결이 끊기는 상황을 재현한다.
 #[tool(approval)]

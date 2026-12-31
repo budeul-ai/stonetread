@@ -1,6 +1,7 @@
 use serde_json::json;
 use stonetread::prelude::*;
 use stonetread::testing::{Reply, ScriptedProvider, observers_delivered};
+use stonetread::{FinishedRun, ObserverError, Outcome, RunObserver, callbacks::BoxFuture};
 
 const MEMBERS: [(&str, &str, bool); 2] = [("search", "검색봇", true), ("summary", "정리봇", true)];
 

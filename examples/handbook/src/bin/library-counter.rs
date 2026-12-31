@@ -2,6 +2,10 @@
 use anyhow::{Result, ensure};
 use stonetread::prelude::*;
 use stonetread::testing::{ScriptedProvider, ScriptedToolset};
+use stonetread::{
+    ResolveError, ToolsetPolicy,
+    definition::{AgentStore, MemoryAgents},
+};
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -39,22 +43,23 @@ skills: [checkout]",
         .catalog(catalog)
         .agent_source(roles.clone())
         .agent_policy(|_, resources: AgentResources| async move {
-            let Some(Some(books)) = resources.members.get("books") else {
-                return Err(ResolveError::new("Select individual book tools"));
-            };
-            if books
-                .iter()
-                .any(|name| !matches!(name.as_str(), "find" | "lend"))
-            {
-                return Err(ResolveError::new("Unknown book action"));
+            // Only a bounded selection can prove this allowlist.
+            let allowed = resources
+                .members
+                .get("books")
+                .is_some_and(|books| books.allows_only(|name| matches!(name, "find" | "lend")));
+            if !allowed {
+                return Err(ResolveError::new("Select individual book actions"));
             }
             Ok(())
         })
         .build()
         .await?;
 
+    let declared = spec.declared_resources();
+    ensure!(declared.members["books"].allows_only(|name| name == "find"));
     let checked = runtime.check_agent(spec).await?;
-    let resources: &stonetread::AgentResources = checked.uses();
+    let resources: &stonetread::AgentResources = checked.resources();
     let plan = checked.tool_requirements().expect("publication check");
     let checkout = &plan.by_skill["checkout"];
     // Both sources refer to find. Only checkout contributes lend.

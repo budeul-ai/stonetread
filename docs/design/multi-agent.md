@@ -99,7 +99,7 @@ jobs = await rt.dispatch_agui(
 )
 ```
 
-Rust의 라우팅 함수는 트랜잭션 밖에서 후보별로 동작한다. 이력도 후보에 포함될 수 있으므로 부수 효과를 두지 않는다. `client_tools`는 가장 최근에 추가한 단계에만 적용한다. `dispatch_for_run`으로 Observer가 실행의 소속을 확인하면 같은 작업을 두 번 예약하는 일을 피할 수 있다. [Deskhand 서버](../../examples/deskhand/src/server.rs)
+Rust의 라우팅 함수는 트랜잭션 밖에서 후보별로 동작한다. 이력도 후보에 포함될 수 있으므로 부수 효과를 두지 않는다. `client_tools`는 가장 최근에 추가한 단계에만 적용한다. `run.dispatch()`로 Observer가 실행의 소속을 확인하면 같은 작업을 두 번 예약하는 일을 피할 수 있다. [Deskhand 서버](../../examples/deskhand/src/server.rs)
 
 일반 `dispatch`에 같은 키로 작성자 ID·본문·메타데이터·계획을 바꿔 다시 제출하면 거절한다. AG-UI 이력은 기존 메시지 ID를 건너뛴다. 둘 다 새 작업을 의도할 때는 새 ID가 필요하다. 외부 전달은 [공개 출력과 최종 답변](runtime.md#공개-출력과-최종-답변)을 구분한다.
 

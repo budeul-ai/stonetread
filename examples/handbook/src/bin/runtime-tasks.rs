@@ -4,6 +4,7 @@ use std::time::Duration;
 use anyhow::ensure;
 use stonetread::prelude::*;
 use stonetread::testing::{Pause, Reply, ScriptedProvider};
+use stonetread::{Outcome, TaskStatus};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -25,7 +26,10 @@ async fn main() -> anyhow::Result<()> {
         .store(MemoryStore::new())
         .agent(agent)
         .model_provider(model.clone())
-        .max_concurrent_runs(2)
+        .worker(stonetread::WorkerSettings {
+            max_concurrent_runs: 2,
+            ..stonetread::WorkerSettings::default()
+        })
         .build()
         .await?;
     rt.append(&thread, [Message::user("팀 회의 준비").author(&owner)])
@@ -33,17 +37,14 @@ async fn main() -> anyhow::Result<()> {
 
     let inherit = TaskOptions::new().inherit_context(true);
     let a = rt
-        .start_task_for_message(
-            &thread,
-            "office",
-            &owner,
-            pine,
-            inherit.clone().publish_result(true),
+        .start_task(
+            TaskRequest::for_message(&thread, "office", &owner, pine)
+                .options(inherit.clone().publish_result(true)),
         )
         .await?;
     tokio::time::timeout(Duration::from_secs(5), pause.entered()).await?;
     let b = rt
-        .start_task_for_message(&thread, "office", &owner, maple, inherit)
+        .start_task(TaskRequest::for_message(&thread, "office", &owner, maple).options(inherit))
         .await?;
 
     // B의 답은 검토 후 공유한다. 그동안 A에만 추가 지시를 보낸다.
@@ -71,8 +72,8 @@ async fn main() -> anyhow::Result<()> {
         [tasks[0].id.as_str(), tasks[1].id.as_str()],
         [a.id(), b.id()]
     );
-    let a_runs = rt.task_usage(&thread, a.id(), &owner).await?.run_ids.len();
-    let b_runs = rt.task_usage(&thread, b.id(), &owner).await?.run_ids.len();
+    let a_runs = a.usage(&owner).await?.run_ids.len();
+    let b_runs = b.usage(&owner).await?.run_ids.len();
     assert_eq!((a_runs, b_runs), (2, 1));
     let requests = model.requests();
     assert!(requests[0].messages()[0].text().contains("팀 회의 준비"));

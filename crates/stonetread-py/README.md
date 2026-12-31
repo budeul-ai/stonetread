@@ -3,6 +3,8 @@
 Run agents with persistent conversations, tool approvals and resumable work.
 The Python SDK uses asyncio and the same Rust engine as [the Rust SDK](https://crates.io/crates/stonetread).
 
+**[0.4.5 breaks the previous API](https://github.com/budeul-ai/stonetread/blob/v0.4.5/docs/development/upgrade-0.4.5.md).** Pin `stonetread==0.4.4` until you migrate.
+
 ## Install
 
 ```sh
@@ -57,7 +59,7 @@ asyncio.run(main())
 
 Use `runtime.respond_run` for one HTTP request or `runtime.respond_thread` for
 a shared conversation. Cancelling a wait leaves the run active. To stop it, call
-`await runtime.cancel(run)`.
+`await run.cancel()`.
 
 [Examples](https://budeul-ai.github.io/stonetread/examples/quickstart/) ·
 [Tool approvals](https://budeul-ai.github.io/stonetread/components/permissions/) ·

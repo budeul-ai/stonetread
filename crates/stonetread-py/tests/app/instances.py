@@ -3,7 +3,8 @@
 from app.db import Db
 from app.memory_tools import memory_read, memory_write
 
-from stonetread import Agent, AgentNotFoundError, Instruction, RecentRuns, RunStart
+from stonetread import Agent, Instruction, RecentRuns, RunStart
+from stonetread.errors import AgentNotFoundError
 
 
 class Instances:

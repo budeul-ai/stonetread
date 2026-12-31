@@ -1,6 +1,7 @@
 //! Key reuse must be checked under the owning conversation's lock.
 use super::*;
-use stonetread::TaskInputKey;
+use stonetread::ErrorCode;
+use stonetread::task::TaskInputKey;
 
 async fn one_key_under_two_roots(app: App) {
     app.script(
@@ -200,7 +201,13 @@ async fn keyed_decisions_are_private_to_the_answerer(app: App) {
     ] {
         app.script("mail", [send(address), Reply::text("Sent")]);
         let task = rt
-            .start_task(&app.thread, "mail", &by, address, "Send a notice")
+            .start_task(stonetread::TaskRequest::new(
+                &app.thread,
+                "mail",
+                &by,
+                address,
+                "Send a notice",
+            ))
             .await
             .unwrap();
         let pending = task.wait_for_questions(&by).await.unwrap().unwrap();
@@ -228,7 +235,6 @@ async fn keyed_decisions_are_private_to_the_answerer(app: App) {
 both!("st_keyed"; one_key_under_two_roots, steering_and_answers_share_the_key, unauthorized_and_invalid_offers_leave_the_key_free, keyed_decisions_are_private_to_the_answerer);
 
 async fn keyed_conversation_and_standalone_runs_have_distinct_namespaces(app: App) {
-    use stonetread::RunRef;
     let publish = || Reply::call("publish", json!({}));
     app.script(
         "press",
@@ -259,19 +265,15 @@ async fn keyed_conversation_and_standalone_runs_have_distinct_namespaces(app: Ap
     rt.answer_once(&app.thread, "same", [decision.clone()], &app.user)
         .await
         .unwrap();
-    rt.answer_run_once(&public.run_ref(), "same", [decision], &app.user)
+    public
+        .answer_once("same", [decision], &app.user)
         .await
         .unwrap();
-    let carrier = app
-        .store
-        .first_continuation(&public.run_ref().scope, &q.agent, &q.run_id)
+    let result = public
+        .progress(&app.user)
         .await
         .unwrap()
-        .unwrap();
-    let result = rt
-        .run_handle(&RunRef::new(&app.thread, carrier))
-        .await
-        .unwrap()
+        .current
         .wait()
         .await
         .unwrap();
@@ -286,40 +288,44 @@ async fn keyed_conversation_and_standalone_runs_have_distinct_namespaces(app: Ap
         .unwrap();
     let ask = private.wait().await.unwrap().pending_questions.remove(0);
     let run = private.run_ref();
+    drop(private);
+    let private = rt.run_handle(&run).await.unwrap();
     assert!(
-        rt.answer_run_once(&run, "same", [Answer::approve(&q.id)], &app.user)
+        private
+            .answer_once("same", [Answer::approve(&q.id)], &app.user)
             .await
             .is_err()
     );
-    rt.answer_run_once(&run, "same", [Answer::approve(&ask.id)], &app.user)
+    private
+        .answer_once("same", [Answer::approve(&ask.id)], &app.user)
         .await
         .unwrap();
-    let carrier = app
-        .store
-        .first_continuation(&run.scope, &ask.agent, &ask.run_id)
+    let done = private
+        .progress(&app.user)
         .await
         .unwrap()
-        .unwrap();
-    let done = rt
-        .run_handle(&RunRef::new(&run.scope, carrier))
-        .await
-        .unwrap()
+        .current
         .wait()
         .await
         .unwrap();
     assert_eq!(done.text(), "private");
+    drop(private);
     rt.shutdown().await;
     let rt = app.builder(&app.peer).build().await.unwrap();
-    rt.answer_run_once(&run, "same", [Answer::approve(&ask.id)], &app.user)
+    let private = rt.run_handle(&run).await.unwrap();
+    private
+        .answer_once("same", [Answer::approve(&ask.id)], &app.user)
         .await
         .unwrap();
     assert_eq!(
-        rt.answer_run_once(&run, "same", [Answer::reject(&ask.id)], &app.user)
+        private
+            .answer_once("same", [Answer::reject(&ask.id)], &app.user)
             .await
             .unwrap_err()
             .code(),
         ErrorCode::InvalidArgument
     );
+    assert_eq!(app.model.requests_for("press").len(), 4);
     app.finish(rt).await;
 }
 
@@ -356,7 +362,13 @@ async fn keyed_child_answers_are_checked_across_both_entry_points(app: App) {
         .await
         .unwrap();
     let tree = rt
-        .start_task(&app.thread, "lead", &app.user, "lead", "Prepare once.")
+        .start_task(stonetread::TaskRequest::new(
+            &app.thread,
+            "lead",
+            &app.user,
+            "lead",
+            "Prepare once.",
+        ))
         .await
         .unwrap();
     let first = app.question(&tree).await;
@@ -370,7 +382,10 @@ async fn keyed_child_answers_are_checked_across_both_entry_points(app: App) {
         .await
         .unwrap();
     let source = RunRef::standalone_child(&child.instance_id, &first.run_id);
-    rt.answer_run_once(&source, "review", [Answer::approve(&first.id)], &app.user)
+    rt.run_handle(&source)
+        .await
+        .unwrap()
+        .answer_once("review", [Answer::approve(&first.id)], &app.user)
         .await
         .unwrap();
     let next = app.question(&tree).await;

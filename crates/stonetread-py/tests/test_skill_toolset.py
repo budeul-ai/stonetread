@@ -3,7 +3,23 @@ from pathlib import Path
 
 import pytest
 
-from stonetread import Agent, Answer, Approval, PermissionDecision, InvalidArgumentError, MemoryStore, Message, Runtime, Skill, SkillToolset, load_skills_from_dir, tool
+from stonetread import (
+    Agent,
+    AgentCatalog,
+    AgentSpec,
+    Answer,
+    Approval,
+    PermissionDecision,
+    MemoryStore,
+    Message,
+    Runtime,
+    Skill,
+    SkillToolset,
+    load_skills_from_dir,
+    tool,
+)
+from stonetread.definition import AgentSpecError
+from stonetread.errors import InvalidArgumentError
 from stonetread.testing import Call, ScriptedProvider, ScriptedToolset, Text
 
 
@@ -17,7 +33,7 @@ async def test_skill_activation_exposes_local_and_remote_tools_to_one_run() -> N
     rooms = ScriptedToolset("rooms", tools={"list": "List rooms"}, gate=lambda *_: PermissionDecision.open())
     booking = SkillToolset(Skill("booking", "Book rooms", "Reserve after checking."), tools=[reserve], toolsets=[rooms])
     assert (booking.skill.name, booking.tools, booking.toolsets) == ("booking", ["reserve"], ["rooms"])
-    agent = Agent("office", model="scripted", toolsets=[booking])
+    agent = Agent("office", model="scripted", skills=[booking])
     assert [binding.skill.name for binding in agent.skill_toolsets] == ["booking"]
     model = ScriptedProvider([Call("read_skill", {"name": "booking"}), Call("reserve"), Text("done"), Text("next"), Text("picked")])
     async with Runtime(store=MemoryStore(), agents=[agent], model_providers=[model]) as rt:
@@ -29,7 +45,7 @@ async def test_skill_activation_exposes_local_and_remote_tools_to_one_run() -> N
     ]
     model.assert_done()
     with pytest.raises(InvalidArgumentError):
-        Agent("office", model="scripted", skills=[booking.skill], toolsets=[booking])
+        Agent("office", model="scripted", skills=[booking.skill, booking])
 
 
 def test_bulk_skill_loading_is_ordered_and_reports_a_bad_package(tmp_path: Path) -> None:
@@ -60,11 +76,11 @@ async def test_packaged_and_python_skills_select_from_the_same_pool(tmp_path: Pa
     )
     lookup = Skill.from_dir(directory)
     booking = Skill("booking", "Book a room", "Book after checking availability.",
-                    tools=[*lookup.tools, "calendar__book_slot"])
+                    tool_refs=[*lookup.tool_refs, "calendar__book_slot"])
     calendar = ScriptedToolset("calendar", tools={
         "next_slot": "Read a slot", "book_slot": "Book a slot", "delete": "Delete a calendar",
     })
-    office = Agent("office", model="scripted", skill_tools=[room_code, calendar],
+    office = Agent("office", model="scripted", tools=[room_code], toolsets=[calendar], skill_only=["room_code", "calendar"],
                    skills=[lookup, booking])
     model = ScriptedProvider([Text("ready"), Text("lookup"), Text("book"), Text("both")])
     selections = [[], ["lookup"], ["booking"], ["lookup", "booking"]]
@@ -73,7 +89,7 @@ async def test_packaged_and_python_skills_select_from_the_same_pool(tmp_path: Pa
             run = await runtime.run("t", "office", skills=selected, messages=[Message.user("Help.")])
             assert (await run.wait()).outcome == "succeeded"
     assert [set(r.tool_names) - {"read_skill"} for r in model.requests] == [
-        set(), set(lookup.tools), set(booking.tools), set(booking.tools),
+        set(), set(lookup.tool_refs), set(booking.tool_refs), set(booking.tool_refs),
     ]
     assert model.requests[-1].tool_names.count("room_code") == 1
     assert model.requests[-1].tool_names.count("calendar__next_slot") == 1
@@ -137,7 +153,7 @@ async def test_guarded_skill_files_require_activation_and_observe_content_change
         assert q.remember and q.remember.key.startswith("skill.notes:")
         assert "Private" not in q.message
         assert "read_skill first" in model.requests[1].messages[-1].text
-        result = await (await rt.answer(run, [Answer.approve(q.id, remember="thread")], by="user:lee")).wait()
+        result = await (await run.answer([Answer.approve(q.id, remember="thread")], by="user:lee")).wait()
         assert result.outcome == "succeeded"
         assert model.requests[3].messages[-1].text == "Private format"
         picked = await rt.run("picked", "office", messages=[Message.user("selected")], skills=["notes"])
@@ -162,9 +178,48 @@ def test_static_skill_document_matches_directory(tmp_path: Path) -> None:
     alias = source.with_name("guide-v3")
     assert (source.name, alias.name) == ("guide", "guide-v3")
     assert alias.fingerprint == disk.fingerprint != Skill.from_document(doc).fingerprint
-    assert alias.tools == disk.tools == ["hours"]
+    assert alias.tool_refs == disk.tool_refs == ["hours"]
     assert alias.front_matter == disk.front_matter
     with pytest.raises(InvalidArgumentError):
         source.with_name("bad name")
     with pytest.raises(InvalidArgumentError):
         Skill.from_document(doc, {"../hidden.md": "text"})
+
+
+@pytest.mark.asyncio
+async def test_one_catalog_registration_supports_defaults_and_shared_skill_members() -> None:
+    @tool
+    def format_title() -> str:
+        """Format the title."""
+        return "Title"
+
+    archive = ScriptedToolset(
+        "archive", tools={"today": "Today", "source": "Source", "hidden": "Hidden"},
+        gate=lambda *_: PermissionDecision.open(),
+    )
+    catalog = AgentCatalog(
+        models={"desk": ("scripted", "daily")}, tools=[format_title], toolsets=[archive],
+        skill_only=["format_title"],
+        skills=[Skill("proof", "Proofread", "Check.", tool_refs=["format_title", "archive__source"])],
+    )
+    assert catalog.inventory()["tools"][0]["skill_only"] is True
+    assert catalog.inventory()["toolsets"][0]["skill_only"] is False
+    role = "key: daily\nmodel: desk\ninstructions: Check.\nskills: [proof]\n"
+    with pytest.raises(AgentSpecError):
+        catalog.check(AgentSpec.from_yaml(role + "tools: [format_title]"))
+    with pytest.raises(AgentSpecError):
+        catalog.check(AgentSpec.from_yaml(role + "toolsets: [archive]"))
+    store = MemoryStore()
+    roles = store.agents()
+    model = ScriptedProvider([Text("default"), Text("selected")])
+    async with Runtime(store=store, catalog=catalog, agent_source=roles, model_providers=[model]) as rt:
+        spec = AgentSpec.from_yaml(role + "toolsets: [{use: archive, tools: [today]}]")
+        await roles.create(await rt.check_agent(spec), by="author")
+        for selected in ([], ["proof"]):
+            run = await rt.run("desk", "daily", skills=selected, messages=[Message.user("Check.")])
+            assert (await run.wait()).outcome == "succeeded"
+    assert [sorted(r.tool_names) for r in model.requests] == [
+        ["archive__today", "read_skill"],
+        ["archive__source", "archive__today", "format_title", "read_skill"],
+    ]
+    model.assert_done()

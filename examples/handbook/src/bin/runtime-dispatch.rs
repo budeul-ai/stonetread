@@ -1,3 +1,4 @@
+use stonetread::dispatch::{DispatchPlan, DispatchStatus, StepStatus};
 use stonetread::prelude::*;
 use stonetread::testing::ScriptedProvider;
 

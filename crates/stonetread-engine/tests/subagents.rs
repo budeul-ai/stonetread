@@ -1486,7 +1486,7 @@ async fn calls_past_the_limit_unknown_agents_and_empty_tasks_fail(backend: Backe
             lead(researcher_subagent()).build().unwrap(),
             researcher().build().unwrap(),
         ],
-        |setup| setup.settings(|settings| settings.max_subagents_per_step = 2),
+        |setup| setup.settings(|settings| settings.limits.max_subagents_per_step = 2),
     )
     .await
     else {
@@ -2358,7 +2358,7 @@ async fn a_child_stopped_in_the_queue_is_delivered_as_stopped(backend: Backend) 
             lead(researcher_subagent()).build().unwrap(),
             researcher().build().unwrap(),
         ],
-        |setup| setup.settings(|settings| settings.max_concurrent_runs = 1),
+        |setup| setup.settings(|settings| settings.worker.max_concurrent_runs = 1),
     )
     .await
     else {
@@ -3042,7 +3042,7 @@ mod delegation_lifecycle {
                 lead(researcher_subagent()).build().unwrap(),
                 researcher().build().unwrap(),
             ],
-            |setup| setup.settings(|settings| settings.max_concurrent_runs = 1),
+            |setup| setup.settings(|settings| settings.worker.max_concurrent_runs = 1),
         )
         .await
         else {
@@ -3276,8 +3276,12 @@ async fn approval_engine(h: &Harness, parts: &Parts) -> stonetread_engine::Engin
                 .clock(h.clock.clone())
                 .delegated_approvals(true)
                 .settings(stonetread_engine::EngineSettings {
-                    lease_duration: Duration::from_hours(1),
-                    flush_interval: Duration::from_millis(2),
+                    worker: stonetread_engine::WorkerSettings {
+                        lease_duration: Duration::from_hours(1),
+                        flush_interval: Duration::from_millis(2),
+                        ..stonetread_engine::WorkerSettings::default()
+                    },
+
                     ..stonetread_engine::EngineSettings::default()
                 }),
         )

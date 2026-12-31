@@ -69,7 +69,8 @@ async fn submit(rt: &Runtime, applicant: Author, curator: Author) -> stonetread:
     let state = rt.tool_invocation(input.root_id(), &curator).await?;
     if let Some(question) = state.question {
         // 인증한 관리자가 이 판본을 확인하고 승인한 경우에만 실행한다.
-        rt.answer_run(&state.run, [Answer::approve(question.id)], &curator)
+        rt.run_handle(&state.run).await?
+            .answer([Answer::approve(question.id)], &curator)
             .await?.wait().await?;
     }
     Ok(())
@@ -80,11 +81,11 @@ async fn submit(rt: &Runtime, applicant: Author, curator: Author) -> stonetread:
 
 같은 요청자와 요청 키를 다시 제출하면 기존 루트에 연결된다. 대상·판본·인자·기한을 바꾸면 거절한다. 기존 `PermissionDecision`, `Grant`, 질문 열람·응답 검사와 실행 직전 재검사를 거친다. 소유자가 지정된 호출은 그 소유자만 결정하며, 요청자와 승인자가 정확히 일치하는 유효한 동의만 재사용한다. 자동 허용을 기억한 승인으로 바꾸지 않는다. `Remember::Thread`의 범위는 이번 독립 실행에 한정된다.
 
-재시작 뒤에는 루트 ID와 인증된 소유자로 `tool_invocation`을 다시 읽는다. 계정이 없는 호출은 요청자만 읽는다. 단건 루트와 후속 실행은 일반 `Runtime::run_messages`, `RunHandle::tool_call`, `RunHandle::tool_result`, `ToolResultRef::resolve`에서 제외한다. 서버 전용 Store, 실행 핸들, 이벤트 원문을 사용자의 조회 API로 노출하지 않는다.
+재시작 뒤에는 루트 ID와 인증된 소유자로 `tool_invocation`을 다시 읽는다. 계정이 없는 호출은 요청자만 읽는다. 단건 루트와 후속 실행은 일반 `RunHandle::messages`, `RunHandle::tool_call`, `RunHandle::tool_result`, `ToolResultRef::resolve`에서 제외한다. 서버 전용 Store, 실행 핸들, 이벤트 원문을 사용자의 조회 API로 노출하지 않는다.
 
 단건을 접수하거나 실행 핸들을 다시 열어 `wait()`를 호출하면 실행 상태와 사용량만 확인할 수 있다. 공용 관찰자도 메시지·질문·결과 본문이나 오류 상세를 받지 않는다. `Outcome::Interrupted`의 목록은 비어 있으므로 승인 카드는 해당 사용자의 `tool_invocation`에서 읽는다. 일반 독립 실행과 하위 Agent의 메시지 조회는 그대로 사용할 수 있다.
 
-`status`는 실행의 상태다. 실제 결과는 `call.status`, `allowed_by`, `approved_by`, `grant_id`로 구분한다. `result`에는 원래 호출과 결과 메시지를 대조한 성공 응답만 들어간다. 전송 후 도구가 panic하거나 결과가 불명확하면 `Unknown`으로 남기고 멱등 도구라도 자동 재시도하지 않는다. 취소는 `cancel(&RunRef::threadless(root))`로 승인 이후 실행까지 중단한다. `expires_at`은 접수와 승인, 실행 시작의 절대 한도다. 두 저장소 모두 마이크로초 미만을 버려 기한이 늘어나지 않는다. 외부 전송과 결과 공개 시점의 권한 및 실제 반영 여부는 앱이 확인한다.
+`status`는 실행의 상태다. 실제 결과는 `call.status`, `allowed_by`, `approved_by`, `grant_id`로 구분한다. `result`에는 원래 호출과 결과 메시지를 대조한 성공 응답만 들어간다. 전송 후 도구가 panic하거나 결과가 불명확하면 `Unknown`으로 남기고 멱등 도구라도 자동 재시도하지 않는다. 취소는 `rt.run_handle(&RunRef::threadless(root)).await?.cancel().await?`로 승인 이후 실행까지 중단한다. `expires_at`은 접수와 승인, 실행 시작의 절대 한도다. 두 저장소 모두 마이크로초 미만을 버려 기한이 늘어나지 않는다. 외부 전송과 결과 공개 시점의 권한 및 실제 반영 여부는 앱이 확인한다.
 
 질문을 읽는 사이 다른 워커가 응답·취소를 반영하면 실행과 호출의 변경을 확인해 최대 세 번까지 다시 읽는다. 그동안 계속 바뀌면 `STORE_FAILED`를 반환한다. 이 경우 조회만 다시 시도한다. 앱에서 실행 완료를 확정하거나 외부 요청을 다시 보내지 않는다.
 
@@ -98,7 +99,7 @@ Memory와 MySQL은 기존 독립 실행과 응답 영수증을 원자적으로 �
 
 ### 정책 변경으로 승인 질문 한 건 철회하기 {#withdraw-approval}
 
-자료실에서 A와 B의 반출을 함께 요청한 뒤 A가 보존 처리 대상이 되면, 서버는 먼저 A를 허용 목록에서 제거한다. 그다음 원래 A의 승인 질문과 실행을 지정해 `Runtime::withdraw_approval`을 호출한다. B의 질문은 그대로 남는다. [자료실 예제](https://github.com/budeul-ai/stonetread/blob/main/examples/museum/examples/loans.rs)는 재시작 뒤 B만 반출하는 과정을 보여 준다.
+자료실에서 A와 B의 반출을 함께 요청한 뒤 A가 보존 처리 대상이 되면, 서버는 먼저 A를 허용 목록에서 제거한다. 그다음 원래 A의 승인 질문과 실행을 지정해 `RunHandle::withdraw_approval`을 호출한다. B의 질문은 그대로 남는다. [자료실 예제](https://github.com/budeul-ai/stonetread/blob/main/examples/museum/examples/loans.rs)는 재시작 뒤 B만 반출하는 과정을 보여 준다.
 
 ~~~rust
 use stonetread::{PendingQuestion, RunRef, Runtime};
@@ -108,7 +109,7 @@ async fn withdraw(
     asking: &RunRef,
     original: &PendingQuestion,
 ) -> stonetread::Result<bool> {
-    runtime.withdraw_approval(asking, original).await
+    runtime.run_handle(asking).await?.withdraw_approval(original).await
 }
 ~~~
 
@@ -134,11 +135,11 @@ Task 워커가 질문 저장 직후 중단되면 다음 워커가 원래 미결 
 
 앱이 `may_answer(question, answer, by)`를 등록하면 그 함수가 응답 권한을 결정한다. 일회성 승인과 여러 대화에 적용되는 승인을 구분하려면 `answer.remember`를 확인한다. Rust는 비동기 함수를, Python은 `def` 또는 `async def` 함수를 등록할 수 있다.
 
-`hook_timeout`을 설정하면 질문에 대한 답과 클라이언트 도구 결과를 검사하는 `may_answer` 호출마다 시간 제한을 적용한다. 정책이 답을 거절하거나 검사 중 오류가 나거나 제한 시간을 넘기면 `ANSWER_NOT_ALLOWED`를 반환한다. 이때 요청에 함께 들어온 답과 메시지, 도구 결과는 모두 기록되지 않는다.
+`limits.hook_timeout`을 설정하면 질문에 대한 답과 클라이언트 도구 결과를 검사하는 `may_answer` 호출마다 시간 제한을 적용한다. 정책이 답을 거절하거나 검사 중 오류가 나거나 제한 시간을 넘기면 `ANSWER_NOT_ALLOWED`를 반환한다. 이때 요청에 함께 들어온 답과 메시지, 도구 결과는 모두 기록되지 않는다.
 
 화면의 AG-UI `resume`을 처리하는 `receive`와 직접 호출하는 `answer`가 같은 확인을 거친다. 인증된 사용자가 `receive`로 보내는 클라이언트 도구 결과도 이 정책을 적용한다. 앱이 자체적으로 결과를 제출하는 `submit_tool_results`에는 사용자 인자가 없다.
 
-질문의 만료 시간은 호출 정책의 반환값 또는 질문에 지정하는 `expires_in`으로, 공통 기본값은 Runtime의 `question_timeout`으로 지정한다. 둘 다 생략하면 일반 대화의 질문에는 자동 만료 시한이 없다. 위임 질문에는 [승인 기한](delegated-approvals.md#clock)을 적용한다. 저장소는 응답을 기록하는 트랜잭션의 시각을 기준으로 승인·재실행·차단 입력 질문의 기한을 확인하므로, 만료 처리 전이라도 기한에 도달한 질문에는 답할 수 없다. 응답 기한이 지난 승인·실행 전 입력·재실행 질문과 대기 호출은 `expired`가 되고 Agent는 만료 사실을 도구 결과로 전달받는다.
+질문의 만료 시간은 호출 정책의 반환값 또는 질문에 지정하는 `expires_in`으로, 공통 기본값은 Runtime의 `limits.question_timeout`으로 지정한다. 둘 다 생략하면 일반 대화의 질문에는 자동 만료 시한이 없다. 위임 질문에는 [승인 기한](delegated-approvals.md#clock)을 적용한다. 저장소는 응답을 기록하는 트랜잭션의 시각을 기준으로 승인·재실행·차단 입력 질문의 기한을 확인하므로, 만료 처리 전이라도 기한에 도달한 질문에는 답할 수 없다. 응답 기한이 지난 승인·실행 전 입력·재실행 질문과 대기 호출은 `expired`가 되고 Agent는 만료 사실을 도구 결과로 전달받는다.
 
 ### 승인을 기억한다 (Q5)
 
@@ -228,11 +229,11 @@ Rust의 도구 본문은 `cx.inspect_admission("tray_light", &args).await?`로 �
 
 ## 앱의 접근 제어 {#앱의-몫과-넣지-않는-것-q8}
 
-로그인, 대화 조회·구독, 실행 시작·취소, Grant 관리와 외부 계정 연결의 접근 권한은 앱 진입점에서 확인한다. 응답 처리기는 인증된 사용자를 `by`에 전달한다. 취소 처리기는 대상 run에 대한 권한을 확인한 뒤 Rust의 `runtime.cancel(&run_ref)` 또는 Python의 `await runtime.cancel(run)`을 호출한다.
+로그인, 대화 조회·구독, 실행 시작·취소, Grant 관리와 외부 계정 연결의 접근 권한은 앱 진입점에서 확인한다. 응답 처리기는 인증된 사용자를 `by`에 전달한다. 취소 처리기는 대상 run에 대한 권한을 확인한 뒤 Rust의 `run.cancel().await?` 또는 Python의 `await run.cancel()`을 호출한다.
 
 ## API
 
-대화 전체에서 질문을 찾으려면 Rust의 `Runtime::answer(&ThreadId, answers, &Author)` 또는 Python의 `await runtime.answer(thread, answers, by=user)`를 쓴다. 특정 run에서 나온 질문과 독립 실행의 질문에는 Rust의 `answer_run(&RunRef, ...)` 또는 Python의 `answer(run_handle_or_ref, ...)`가 맞는다. 반환된 핸들은 첫 번째 답을 이어서 처리할 run을 가리킨다. [Permission](../components/permissions.mdx)
+대화 전체에서 질문을 찾으려면 Rust의 `Runtime::answer(&ThreadId, answers, &Author)` 또는 Python의 `await runtime.answer(thread, answers, by=user)`를 쓴다. 특정 run에서 나온 질문과 독립 실행의 질문에는 Rust의 `run.answer(answers, &user).await?` 또는 Python의 `await run.answer(answers, by=user)`가 맞는다. 반환된 핸들은 첫 번째 답을 이어서 처리할 run을 가리킨다. [Permission](../components/permissions.mdx)
 
 ## 저장 기록
 

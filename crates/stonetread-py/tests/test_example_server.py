@@ -27,6 +27,7 @@ from app.testing import Hold
 from app.tools import send_mail
 from app.web import User
 from stonetread import (
+    WorkerSettings,
     Agent,
     PermissionDecision,
     MemoryStore,
@@ -125,8 +126,7 @@ def the_lifespan(db: Db, model: ScriptedProvider, mailer: FakeMailer, notion: Sc
             data={"db": db, "mailer": mailer},
             gate=app_gate,
             handle_signals=True,           # SIGTERM을 받으면 바로 구독을 끝내고 run을 내려놓는다
-            flush_interval=0.001,
-            shutdown_timeout=shutdown_timeout,
+            worker=WorkerSettings(flush_interval=0.001, shutdown_timeout=shutdown_timeout),
         ) as runtime:
             app.state.db, app.state.runtime = db, runtime
             yield

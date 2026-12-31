@@ -210,7 +210,7 @@ impl Step {
                 ));
             }
             Route::Delegate(subagent, task) => {
-                let most = live.owned.settings.max_subagents_per_step;
+                let most = live.owned.settings.limits.max_subagents_per_step;
                 if self.delegations.len() >= most {
                     changes.fail(live, &exec.key, too_many_subagents(most));
                     return;

@@ -147,7 +147,10 @@ fn collection() -> ScriptedToolset {
 fn host(store: Arc<dyn Store>, set: ScriptedToolset, revision: &str) -> stonetread::RuntimeBuilder {
     Runtime::builder()
         .store(store)
-        .flush_interval(Duration::from_millis(4))
+        .worker(stonetread::WorkerSettings {
+            flush_interval: Duration::from_millis(4),
+            ..stonetread::WorkerSettings::default()
+        })
         .agent(
             Agent::builder("archive")
                 .tool_only()
@@ -191,7 +194,10 @@ async fn restart(store: Arc<dyn Store>, peer: Arc<dyn Store>) {
     assert_eq!(saved.status, RunStatus::Interrupted);
     assert_eq!(saved.call.unwrap().status, ToolCallStatus::AwaitingApproval);
     assert_eq!(
-        rt.answer_run(&saved.run, [Answer::approve(&question.id)], &requester())
+        rt.run_handle(&saved.run)
+            .await
+            .unwrap()
+            .answer([Answer::approve(&question.id)], &requester())
             .await
             .unwrap_err()
             .code(),
@@ -211,9 +217,10 @@ async fn restart(store: Arc<dyn Store>, peer: Arc<dyn Store>) {
     let restored = rt.tool_invocation(&root, &owner()).await.unwrap();
     assert_eq!(restored.question.unwrap().id, question.id);
     let by = owner();
+    let reopened = rt.run_handle(&saved.run).await.unwrap();
     let (left, right) = tokio::join!(
-        rt.answer_run(&saved.run, [Answer::approve(&question.id)], &by),
-        rt.answer_run(&saved.run, [Answer::approve(&question.id)], &by),
+        reopened.answer([Answer::approve(&question.id)], &by),
+        reopened.answer([Answer::approve(&question.id)], &by),
     );
     assert_ne!(left.is_ok(), right.is_ok());
     let resumed = left.or(right).unwrap();
@@ -251,11 +258,12 @@ async fn assert_private_and_purge(
     // A standard result reader must not bypass the account owner's view.
     assert!(rt.tool_invocation(&root, &requester()).await.is_err());
     for run in [&RunRef::threadless(&root), resumed] {
+        let opened = rt.run_handle(run).await.unwrap();
         assert!(matches!(
-            rt.run_messages(run).await,
+            opened.messages().await,
             Err(error) if error.code() == ErrorCode::RunNotFound
         ));
-        let wait = rt.run_handle(run).await.unwrap().wait().await.unwrap();
+        let wait = opened.wait().await.unwrap();
         assert_eq!(wait.messages.len(), 0);
         assert_eq!(wait.pending_questions.len(), 0);
         assert_eq!(wait.client_tool_calls.len(), 0);
@@ -318,7 +326,7 @@ async fn the_owner_cannot_read_a_reply_without_its_exact_source_and_approval() {
     let input = order("verify-source");
     let run = rt.invoke_tool(input.clone()).await.unwrap();
     let q = pending(&rt, &run, &owner()).await;
-    rt.answer_run(&run.run_ref(), [Answer::approve(q.id)], &owner())
+    run.answer([Answer::approve(q.id)], &owner())
         .await
         .unwrap()
         .wait()
@@ -354,7 +362,7 @@ async fn the_owner_cannot_read_a_reply_without_its_exact_source_and_approval() {
 
 #[tokio::test]
 async fn a_shared_observer_only_receives_status_for_private_calls() {
-    use stonetread::{FinishedRun, Outcome, run_observer_fn};
+    use stonetread::{FinishedRun, Outcome, callbacks::run_observer_fn};
     let visible = Arc::new(AtomicBool::new(true));
     let read = visible.clone();
     let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -378,8 +386,8 @@ async fn a_shared_observer_only_receives_status_for_private_calls() {
     let input = order("observer");
     let handle = rt.invoke_tool(input.clone()).await.unwrap();
     let q = pending(&rt, &handle, &owner()).await;
-    let resumed = rt
-        .answer_run(&handle.run_ref(), [Answer::approve(q.id)], &owner())
+    let resumed = handle
+        .answer([Answer::approve(q.id)], &owner())
         .await
         .unwrap();
     assert_eq!(resumed.wait().await.unwrap().messages.len(), 0);
@@ -416,7 +424,7 @@ async fn a_shared_observer_only_receives_status_for_private_calls() {
     );
     visible.store(false, Ordering::SeqCst);
     assert!(rt.tool_invocation(input.root_id(), &owner()).await.is_err());
-    assert!(rt.run_messages(&handle.run_ref()).await.is_err());
+    assert!(handle.messages().await.is_err());
     assert_eq!(resumed.wait().await.unwrap().messages.len(), 0);
     rt.shutdown().await;
 }
@@ -455,10 +463,7 @@ async fn an_answer_committed_during_visibility_check_reloads_the_view_without_re
     let (view, committed) = Box::pin(tokio::time::timeout(Duration::from_secs(12), async {
         tokio::join!(rt.tool_invocation(request.root_id(), &by), async {
             entered.notified().await;
-            let next = rt
-                .answer_run(&run.run_ref(), [Answer::approve(q.id)], &by)
-                .await
-                .unwrap();
+            let next = run.answer([Answer::approve(q.id)], &by).await.unwrap();
             next.wait().await.unwrap();
             release.notify_one();
             next.run_ref()
@@ -508,7 +513,10 @@ fn local(key: &str) -> ToolInvocation {
 fn builder(store: impl stonetread::IntoStore, tool: Tool) -> stonetread::RuntimeBuilder {
     Runtime::builder()
         .store(store)
-        .flush_interval(Duration::from_millis(3))
+        .worker(stonetread::WorkerSettings {
+            flush_interval: Duration::from_millis(3),
+            ..stonetread::WorkerSettings::default()
+        })
         .agent(
             Agent::builder("worker")
                 .tool_only()
@@ -621,7 +629,10 @@ async fn binding_removal_owner_change_and_policy_recheck_prevent_dispatch() {
         .await
         .unwrap();
         let next = second
-            .answer_run(&handle.run_ref(), [Answer::approve(question.id)], &owner())
+            .run_handle(&handle.run_ref())
+            .await
+            .unwrap()
+            .answer([Answer::approve(question.id)], &owner())
             .await
             .unwrap();
         let _ = next.wait().await.unwrap();
@@ -660,16 +671,16 @@ async fn a_remembered_grant_is_explicit_revocable_and_cannot_bypass_the_gate() {
     let by = requester();
     let first = rt.invoke_tool(local("one")).await.unwrap();
     let question = pending(&rt, &first, &by).await;
-    rt.answer_run(
-        &first.run_ref(),
-        [Answer::approve(question.id).remember(Remember::Always)],
-        &by,
-    )
-    .await
-    .unwrap()
-    .wait()
-    .await
-    .unwrap();
+    first
+        .answer(
+            [Answer::approve(question.id).remember(Remember::Always)],
+            &by,
+        )
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
     let second = local("two");
     rt.invoke_tool(second.clone())
         .await
@@ -685,7 +696,8 @@ async fn a_remembered_grant_is_explicit_revocable_and_cannot_bypass_the_gate() {
         .unwrap();
     let third = rt.invoke_tool(local("three")).await.unwrap();
     let question = pending(&rt, &third, &by).await;
-    rt.answer_run(&third.run_ref(), [Answer::reject(question.id)], &by)
+    third
+        .answer([Answer::reject(question.id)], &by)
         .await
         .unwrap()
         .wait()
@@ -776,7 +788,7 @@ async fn unknown_effect(crash: bool) {
     let original = local("lost");
     let run = rt.invoke_tool(original.clone()).await.unwrap();
     let question = pending(&rt, &run, &requester()).await;
-    rt.answer_run(&run.run_ref(), [Answer::approve(question.id)], &requester())
+    run.answer([Answer::approve(question.id)], &requester())
         .await
         .unwrap()
         .wait()
@@ -815,13 +827,13 @@ async fn visibility_is_required_and_a_permissive_hook_cannot_replace_the_account
     let root = rt.invoke_tool(input.clone()).await.unwrap();
     let q = pending(&rt, &root, &owner()).await;
     assert!(
-        rt.answer_run(&root.run_ref(), [Answer::approve(&q.id)], &requester())
+        root.answer([Answer::approve(&q.id)], &requester())
             .await
             .is_err()
     );
     visible.store(false, Ordering::SeqCst);
     assert!(rt.tool_invocation(input.root_id(), &owner()).await.is_err());
-    assert!(rt.run_messages(&root.run_ref()).await.is_err());
+    assert!(root.messages().await.is_err());
     let reopened = rt
         .run_handle(&root.run_ref())
         .await
@@ -835,14 +847,14 @@ async fn visibility_is_required_and_a_permissive_hook_cannot_replace_the_account
     assert_eq!(reopened.pending_questions.len(), 0);
     assert_eq!(reopened.messages.len(), 0);
     assert!(
-        rt.answer_run(&root.run_ref(), [Answer::approve(&q.id)], &owner())
+        root.answer([Answer::approve(&q.id)], &owner())
             .await
             .is_err()
     );
     visible.store(true, Ordering::SeqCst);
-    rt.cancel(&root.run_ref()).await.unwrap();
+    root.cancel().await.unwrap();
     assert!(
-        rt.answer_run(&root.run_ref(), [Answer::approve(q.id)], &owner())
+        root.answer([Answer::approve(q.id)], &owner())
             .await
             .is_err()
     );
@@ -867,7 +879,7 @@ async fn the_original_absolute_deadline_and_retention_survive_replay() {
     assert_eq!(q.expires_at, Some(deadline));
     clock.advance(Duration::from_secs(16));
     assert!(
-        rt.answer_run(&root.run_ref(), [Answer::approve(q.id)], &requester())
+        root.answer([Answer::approve(q.id)], &requester())
             .await
             .is_err()
     );
@@ -888,7 +900,8 @@ async fn the_original_absolute_deadline_and_retention_survive_replay() {
     let ok = local("purge");
     let handle = rt.invoke_tool(ok.clone()).await.unwrap();
     let ask = pending(&rt, &handle, &requester()).await;
-    rt.answer_run(&handle.run_ref(), [Answer::reject(ask.id)], &requester())
+    handle
+        .answer([Answer::reject(ask.id)], &requester())
         .await
         .unwrap()
         .wait()
@@ -946,7 +959,10 @@ async fn interrupted_dispatch(
     let root = first.invoke_tool(input.clone()).await.unwrap();
     let q = pending(&first, &root, &requester()).await;
     let next = first
-        .answer_run(&root.run_ref(), [Answer::approve(q.id)], &requester())
+        .run_handle(&root.run_ref())
+        .await
+        .unwrap()
+        .answer([Answer::approve(q.id)], &requester())
         .await
         .unwrap();
     issued.notified().await;
@@ -960,9 +976,13 @@ async fn interrupted_dispatch(
         Recovery::RemovedAgent => Runtime::builder()
             .store(interrupt_once(peer, &interrupted))
             .agent(Agent::builder("other").tool_only().build().unwrap()),
-        Recovery::AttemptLimit => {
-            builder(interrupt_once(peer, &interrupted), action()).max_attempts(1)
-        }
+        Recovery::AttemptLimit => builder(interrupt_once(peer, &interrupted), action()).worker(
+            stonetread::WorkerSettings {
+                max_attempts: 1,
+                flush_interval: Duration::from_millis(3),
+                ..stonetread::WorkerSettings::default()
+            },
+        ),
         Recovery::SameAgent => builder(peer, action()),
     };
     let second = next_host.clock(clock).build().await.unwrap();
@@ -1093,7 +1113,7 @@ async fn server_only_cannot_be_forged_from_a_model_message_or_client_tool() {
 
 #[tokio::test]
 async fn resolver_sees_the_same_target_and_edition_without_a_model_call() {
-    use stonetread::{RunStart, ToolTarget, agent_resolver_fn};
+    use stonetread::{RunStart, ToolTarget, callbacks::agent_resolver_fn};
     let count = Arc::new(AtomicUsize::new(0));
     let target = ToolTarget::new("warehouse", "drawers/7").unwrap();
     let input = local("resolver").target(&target).binding("edition-18");
@@ -1120,7 +1140,7 @@ async fn resolver_sees_the_same_target_and_edition_without_a_model_call() {
     let run = rt.invoke_tool(input.clone()).await.unwrap();
     let q = pending(&rt, &run, &requester()).await;
     assert_eq!(q.account.as_deref(), input.account());
-    rt.answer_run(&run.run_ref(), [Answer::approve(q.id)], &requester())
+    run.answer([Answer::approve(q.id)], &requester())
         .await
         .unwrap()
         .wait()
@@ -1137,7 +1157,7 @@ async fn resolver_sees_the_same_target_and_edition_without_a_model_call() {
 
 #[tokio::test]
 async fn model_free_resolvers_are_explicit_and_cannot_return_model_agents() {
-    use stonetread::{RunStart, agent_resolver_fn};
+    use stonetread::{RunStart, callbacks::agent_resolver_fn};
     let calls = Arc::new(AtomicUsize::new(0));
     let executes = Arc::new(AtomicUsize::new(0));
     let resolver = || {
@@ -1217,7 +1237,7 @@ async fn a_grant_from_someone_else_cannot_authorize_the_account() {
     let run = rt.invoke_tool(order("stale-consent")).await.unwrap();
     let _ = pending(&rt, &run, &owner()).await;
     assert_eq!(tools.calls().len(), 0);
-    rt.cancel(&run.run_ref()).await.unwrap();
+    run.cancel().await.unwrap();
     rt.shutdown().await;
 }
 

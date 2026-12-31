@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use stonetread::ToolTarget;
 use stonetread::prelude::*;
 
 use crate::shop::{Effect, Shop};

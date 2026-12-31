@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use stonetread::prelude::*;
 use stonetread::testing::ScriptedProvider;
+use stonetread::{OutputSpeed, RecentRuns, Subscribe};
 
 /// D1. memory.md: "RecentRuns가 볼 thread는 앱이 고른다 ... 프로젝트 사이에 기억이 새지 않는다";
 /// api.md: RecentRuns::in_threads(threads) gives the summaries "그 thread들에서". An app that
@@ -27,7 +28,10 @@ async fn d1_recent_runs_with_no_threads_gives_nothing() -> anyhow::Result<()> {
         .store(MemoryStore::new())
         .model_provider(model.clone())
         .agent(resolver_agent)
-        .flush_interval(Duration::from_millis(1))
+        .worker(stonetread::WorkerSettings {
+            flush_interval: Duration::from_millis(1),
+            ..stonetread::WorkerSettings::default()
+        })
         .build()
         .await?;
     let (a, b) = (ThreadId::generate(), ThreadId::generate());
@@ -85,7 +89,10 @@ async fn d6_stop_while_the_last_words_go_out_before_an_approval() -> anyhow::Res
                 .build()?,
         )
         .output_speed(OutputSpeed::chars_per_sec(20))
-        .flush_interval(Duration::from_millis(10))
+        .worker(stonetread::WorkerSettings {
+            flush_interval: Duration::from_millis(10),
+            ..stonetread::WorkerSettings::default()
+        })
         .build()
         .await?;
     let t = ThreadId::generate();
@@ -147,8 +154,11 @@ async fn d6b_stop_from_the_other_process_while_the_last_words_go_out() -> anyhow
                     .expect("agent"),
             )
             .output_speed(OutputSpeed::chars_per_sec(20))
-            .flush_interval(Duration::from_millis(10))
-            .worker_name(name)
+            .worker(stonetread::WorkerSettings {
+                flush_interval: Duration::from_millis(10),
+                name: name.to_owned(),
+                ..stonetread::WorkerSettings::default()
+            })
             .build()
     };
     let (one, two) = (build("one").await?, build("two").await?);
@@ -199,6 +209,7 @@ mod d7 {
     use serde_json::json;
     use stonetread::prelude::*;
     use stonetread::testing::ScriptedProvider;
+    use stonetread::{AgentResolver, ResolveError, RunStart, callbacks::BoxFuture};
     use stonetread::{ToolsetCall, ToolsetCallError, ToolsetListing, ToolsetOutput, ToolsetTool};
 
     /// A carrier toolset on one account. The first call hangs (the server is slow), so the
@@ -299,9 +310,12 @@ mod d7 {
                 .store(store.clone())
                 .model_provider(model.clone())
                 .agent_resolver(resolver.clone())
-                .lease_duration(Duration::from_millis(600))
-                .flush_interval(Duration::from_millis(20))
-                .worker_name(name)
+                .worker(stonetread::WorkerSettings {
+                    lease_duration: Duration::from_millis(600),
+                    flush_interval: Duration::from_millis(20),
+                    name: name.to_owned(),
+                    ..stonetread::WorkerSettings::default()
+                })
                 .build()
         };
         let (one, two) = (build("one").await?, build("two").await?);
@@ -349,6 +363,7 @@ mod d10 {
     use serde_json::json;
     use stonetread::prelude::*;
     use stonetread::testing::ScriptedProvider;
+    use stonetread::{AgentResolver, Outcome, ResolveError, RunStart, callbacks::BoxFuture};
 
     static REFUNDS: AtomicUsize = AtomicUsize::new(0);
 
@@ -399,7 +414,10 @@ mod d10 {
             .agent_resolver(Flaky {
                 broken: broken.clone(),
             })
-            .flush_interval(Duration::from_millis(1))
+            .worker(stonetread::WorkerSettings {
+                flush_interval: Duration::from_millis(1),
+                ..stonetread::WorkerSettings::default()
+            })
             .build()
             .await?;
         let t = ThreadId::generate();
@@ -490,7 +508,10 @@ async fn d28_default_tool_result_limit_is_128_kib() -> anyhow::Result<()> {
                 .tool(big_text)
                 .build()?,
         )
-        .flush_interval(Duration::from_millis(1))
+        .worker(stonetread::WorkerSettings {
+            flush_interval: Duration::from_millis(1),
+            ..stonetread::WorkerSettings::default()
+        })
         .build()
         .await?;
     let t = ThreadId::generate();
@@ -519,6 +540,7 @@ mod r2_unknown {
     use serde_json::json;
     use stonetread::prelude::*;
     use stonetread::testing::ScriptedProvider;
+    use stonetread::{Outcome, QuestionKind};
 
     static PINGS: AtomicUsize = AtomicUsize::new(0);
     static WIRES: AtomicUsize = AtomicUsize::new(0);
@@ -559,7 +581,10 @@ mod r2_unknown {
                     .tools([charge(), ping(), wire()])
                     .build()?,
             )
-            .flush_interval(Duration::from_millis(1))
+            .worker(stonetread::WorkerSettings {
+                flush_interval: Duration::from_millis(1),
+                ..stonetread::WorkerSettings::default()
+            })
             .build()
             .await?)
     }

@@ -1,6 +1,7 @@
 //! Run the entire example on a temporary loopback port, without model credentials.
 use anyhow::{Result, ensure};
 use serde_json::json;
+use stonetread::MessageId;
 use stonetread::prelude::*;
 use team_interop::{Client, Grant, demo, router};
 use tokio::net::TcpListener;

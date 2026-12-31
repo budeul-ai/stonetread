@@ -1,9 +1,10 @@
 //! One entry per call, including calls that never reached the tool body.
 
+use crate::body::StoreReads;
 use serde::{Deserialize, Serialize};
 use stonetread_core::{
     Author, CallOrigin, ExecutionScope, MessageQuery, QuestionId, QuestionKind, QuestionQuery,
-    Result, Role, RunId, RunRef, Store, TeamLink, ToolCallId, ToolCallQuery, ToolCallRecord,
+    Result, Role, RunId, RunRef, TeamLink, ToolCallId, ToolCallQuery, ToolCallRecord,
     ToolCallStatus, ToolEffect,
 };
 
@@ -97,7 +98,7 @@ impl TaskHandle {
         if outcome.status != ToolCallStatus::Succeeded || outcome.reason.is_some() {
             return Ok(None);
         }
-        crate::handle::task_result(self.inner.store.as_ref(), &link, by, outcome).await
+        crate::handle::task_result(&self.inner.reads(), &link, by, outcome).await
     }
 
     /// Inspect a server-side dispatch, even when its reply was lost. Use a
@@ -117,9 +118,9 @@ impl TaskHandle {
             .outcome_link(by, outcome)
             .await?
             .ok_or_else(|| invalid("unknown task tool call"))?;
-        let store = self.inner.store.as_ref();
+        let store = &self.inner.reads();
         let result = crate::handle::task_dispatch(store, &link, by, outcome).await;
-        crate::visibility::ensure_thread(store, &self.thread).await?;
+        store.ensure_thread(&self.thread).await?;
         result
     }
 
@@ -160,17 +161,17 @@ impl TaskHandle {
     /// Arguments, output, account details and free-form reasons stay private.
     pub async fn tool_outcomes(&self, by: &Author) -> Result<Vec<TaskToolOutcome>> {
         let team = self.outcome_team(by).await?;
-        let store = self.inner.store.as_ref();
-        crate::visibility::ensure_thread(store, &self.thread).await?;
+        let store = &self.inner.reads();
+        store.ensure_thread(&self.thread).await?;
         // Purging a journal during the read can look like an unknown task.
         // Check the retained tombstone before returning either answer.
         let result = self.read_outcomes(&team, by).await;
-        crate::visibility::ensure_thread(store, &self.thread).await?;
+        store.ensure_thread(&self.thread).await?;
         result
     }
 
     async fn read_outcomes(&self, team: &Team, by: &Author) -> Result<Vec<TaskToolOutcome>> {
-        let store = self.inner.store.as_ref();
+        let store = &self.inner.reads();
         let mut entries = Vec::new();
         let mut pending = vec![self.id.clone()];
         while let Some(id) = pending.pop() {
@@ -224,7 +225,7 @@ impl TaskHandle {
 }
 
 pub(crate) async fn reason_for(
-    store: &dyn Store,
+    store: &StoreReads,
     call: &ToolCallRecord,
 ) -> Result<Option<ToolOutcomeReason>> {
     use ToolCallStatus::{
@@ -299,7 +300,7 @@ mod tests {
 
     #[tokio::test]
     async fn historical_denials_and_expired_retries_are_not_inferred_from_text() {
-        let store = MemoryStore::new();
+        let store = StoreReads::new(std::sync::Arc::new(MemoryStore::new()));
         let now = UtcDateTime::now();
         let mut call = ToolCallRecord {
             scope: "work".into(),

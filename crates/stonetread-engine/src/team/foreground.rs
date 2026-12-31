@@ -66,16 +66,14 @@ pub(super) async fn execute(live: &Live, exec: &Exec) -> Result<String> {
         "start_task" => {
             let task = engine
                 .start_task_from(
-                    thread,
-                    lead.clone(),
-                    owner,
-                    super::conversation::TaskInput::Instruction {
-                        request_id: &key,
-                        launcher: Some(&record.agent),
-                        text: exec.args["instruction"].as_str().unwrap_or_default(),
-                    },
-                    super::TaskOptions::default(),
-                    origin,
+                    super::TaskRequest::new(
+                        thread,
+                        lead.clone(),
+                        owner,
+                        &key,
+                        exec.args["instruction"].as_str().unwrap_or_default(),
+                    ),
+                    Some((&reference, record.attempt, &record.agent)),
                 )
                 .await?;
             json!({"task_id":task.id(),"accepted":true})

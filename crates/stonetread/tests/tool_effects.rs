@@ -8,6 +8,7 @@ use std::time::Duration;
 use stonetread::prelude::*;
 use stonetread::testing::{Reply, ScriptedProvider, ScriptedToolset};
 use stonetread::{AgentSnapshot, RunsOn, Store, ToolCallStatus, ToolsetTool};
+use stonetread::{TaskStatus, ToolEffect, ToolOutcomeReason, task::TaskToolOutcome};
 use stonetread_store::testing::TestDatabase;
 
 fn agent() -> stonetread::AgentBuilder {
@@ -26,7 +27,10 @@ fn host(store: Arc<dyn Store>, model: &ScriptedProvider) -> stonetread::RuntimeB
     Runtime::builder()
         .model_provider(model.clone())
         .store(store)
-        .flush_interval(Duration::from_millis(3))
+        .worker(stonetread::WorkerSettings {
+            flush_interval: Duration::from_millis(3),
+            ..stonetread::WorkerSettings::default()
+        })
 }
 
 fn no_wire_injection() {
@@ -130,7 +134,9 @@ async fn declarations(store: Arc<dyn Store>, peer: Arc<dyn Store>) {
         .await
         .unwrap();
     let task = rt
-        .start_task(&thread, "lead", &user, "one", "Check")
+        .start_task(stonetread::TaskRequest::new(
+            &thread, "lead", &user, "one", "Check",
+        ))
         .await
         .unwrap();
     assert_eq!(task.wait().await.unwrap().status, TaskStatus::Completed);
@@ -228,7 +234,9 @@ async fn changed_approval(store: Arc<dyn Store>, peer: Arc<dyn Store>, remote: b
     let (old, first_set) = build(store, ToolEffect::ReadOnly);
     let rt = old.build().await.unwrap();
     let task = rt
-        .start_task(&thread, "lead", &user, "question", "One call")
+        .start_task(stonetread::TaskRequest::new(
+            &thread, "lead", &user, "question", "One call",
+        ))
         .await
         .unwrap();
     let pending = task
@@ -293,13 +301,13 @@ async fn unconfirmed(store: Arc<dyn Store>) {
         .await
         .unwrap();
     let task = rt
-        .start_task(
+        .start_task(stonetread::TaskRequest::new(
             &ThreadId::generate(),
             "lead",
             &user,
             "unknown",
             "One change",
-        )
+        ))
         .await
         .unwrap();
     task.wait().await.unwrap();
@@ -340,7 +348,13 @@ async fn skill_reads(store: Arc<dyn Store>, peer: Arc<dyn Store>) {
         .await
         .unwrap();
     let task = runtime
-        .start_task(&thread, "lead", &reader, "minutes", "Use the template")
+        .start_task(stonetread::TaskRequest::new(
+            &thread,
+            "lead",
+            &reader,
+            "minutes",
+            "Use the template",
+        ))
         .await
         .unwrap();
     assert_eq!(task.wait().await.unwrap().status, TaskStatus::Completed);

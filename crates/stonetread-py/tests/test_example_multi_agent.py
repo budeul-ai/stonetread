@@ -10,20 +10,21 @@ from typing import Any
 import pytest
 
 from stonetread import (
+    WorkerSettings,
     Agent,
     Answer,
     Author,
     FinishedRun,
-    InvalidArgumentError,
     MemoryStore,
     Message,
-    MysqlStore,
     RunHandle,
     RunStart,
     Runtime,
     Tool,
     qwen_cloud,
 )
+from stonetread.errors import InvalidArgumentError
+from stonetread.store import MysqlStore
 from stonetread.testing import Call, Pause, Reply, ScriptedProvider, Text, observers_delivered, run_start
 
 from app.db import Db, Instance
@@ -114,7 +115,7 @@ async def runtime(db: Db, model: ScriptedProvider, seen: Seen | None = None) -> 
         agent_resolver=Instances(db),
         observers={"feed": Feed(db), "handoff": Handoff(db), "seen": seen or Seen()},
         data={"db": db},
-        flush_interval=0.001,
+        worker=WorkerSettings(flush_interval=0.001),
     ) as rt:
         yield rt
     assert model.remaining == 0
@@ -319,7 +320,7 @@ async def test_starts_after_lets_the_summary_wait_for_the_search_and_its_approva
             Agent("instance:search", name="검색봇", model="scripted:search", tools=[approval_tool("publish")]),
             Agent("instance:summary", name="정리봇", model="scripted:summary"),
         ],
-        flush_interval=0.001,
+        worker=WorkerSettings(flush_interval=0.001),
     ) as rt:
         me = User("user:jiyoung", "지영")
         await multi_agent_block_5(rt, THREAD, me)

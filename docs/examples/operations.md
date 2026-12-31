@@ -4,35 +4,47 @@ Agent Navigator 서버를 여러 Kubernetes pod에서 실행한다. 각 pod는 �
 
 ## 설정
 
+[빠른 시작](quickstart.md)의 Rust와 Python 예제는 `MemoryStore`를 쓰며 워커 설정과 실행 한도를 생략한다. 운영 환경에서는 `WorkerSettings`로 프로세스가 맡을 일을, `ExecutionLimits`로 각 작업의 허용량을 조정한다.
+
 배포할 때는 모든 pod에 같은 MySQL 데이터베이스를 연결하고 `POD_NAME`으로 워커를 구분한다. 아래 예제는 같은 설정으로 워커 하나를 시작하고 짧은 run이 성공하면 종료한다. 기본값으로 실행하면 `local → 배포 준비를 마쳤습니다.`가 출력된다. 전체 코드는 고정 Agent와 ScriptedProvider를 사용한다. 앱 DB에서 Agent를 조회하고 완료 알림을 피드에 기록하는 예제는 [앱의 기억 정책](memory.md)에 있다.
 
 | 설정 | 이 예제의 값 | 하는 일 |
 | --- | --- | --- |
 | `store` | 로컬은 MemoryStore, 배포 시 예제 전용 MySQL | 모든 pod가 같은 DB를 쓰도록 연결한다 |
-| `worker_name` | pod 이름 | run을 맡은 pod로 적히는 이름. 어느 pod가 어떤 run을 돌리는지 볼 때 쓴다 |
-| `lease_duration` | 15초 | 담당 기한의 길이. 맡은 pod가 이 시간 안에 기한을 뒤로 미루지 않으면 다른 pod가 run을 인계받는다. 5초마다 미룬다 |
-| `flush_interval` | 100ms | 쓰기 주기. 모아 둔 이벤트를 DB에 쓰고 다른 pod의 기록을 따라 읽는 주기다 |
-| `store_retry_for` | 기본값 사용 | 기본은 펜스 쓰기 실패 후 50·200·800ms 간격으로 세 번 재시도한다. 예를 들어 Rust에서 `.store_retry_for(Duration::from_secs(5))`, Python에서 `store_retry_for=5`로 설정하면 첫 일시 오류 후 5초 동안 같은 내용을 같은 순번으로 재시도할 수 있다. `worker_status()`의 `write_retries`와 `write_timeouts`로 해당 워커에서 일어난 재시도를 확인한다. |
-| `max_concurrent_runs` | 200 | 이 pod가 한 번에 돌리는 run의 수. 인계 때 한 pod에 몰리지 않게 한다. 기본은 64이고, 이 예제는 큰 pod라 200을 준다 |
-| `max_attempts` | 5 | 한 run을 시작하고 인계받는 횟수의 한도. 넘으면 `TOO_MANY_ATTEMPTS`로 실패하고 `RUN_ERROR`가 나간다 |
-| `shutdown_timeout` | 20초 | `shutdown`이 도는 run마다 다음 단계가 저장되기를 기다리는 시간. 실행 중인 도구도 여기에 든다 |
-| `client_tool_timeout` | 60초 | 화면이 Client Tool의 결과를 보내기를 기다리는 시간. 지나면 화면이 제때 결과를 보내지 않았다(실행됐는지는 모른다)는 결과가 된다. 그 Agent의 다음 run이 적는다 |
-| `observer_retry_for` | 24시간(기본) | 실패하는 RunObserver를 run이 끝난 때부터 다시 부르는 기간. 지나면 그만두고 ERROR 로그 한 줄을 남긴다 |
+| `worker.name` | pod 이름 | run을 맡은 pod로 적히는 이름. 어느 pod가 어떤 run을 돌리는지 볼 때 쓴다 |
+| `worker.lease_duration` | 15초 | 담당 기한의 길이. 맡은 pod가 이 시간 안에 기한을 뒤로 미루지 않으면 다른 pod가 run을 인계받는다. 5초마다 미룬다 |
+| `worker.flush_interval` | 100ms | 쓰기 주기. 모아 둔 이벤트를 DB에 쓰고 다른 pod의 기록을 따라 읽는 주기다 |
+| `worker.store_retry_for` | 기본값 사용 | 기본은 펜스 쓰기 실패 후 50·200·800ms 간격으로 세 번 재시도한다. 예를 들어 Rust에서 `WorkerSettings { store_retry_for: Some(Duration::from_secs(5)), ..WorkerSettings::default() }`, Python에서 `WorkerSettings(store_retry_for=5)`로 설정하면 첫 일시 오류 후 5초 동안 같은 내용을 같은 순번으로 재시도할 수 있다. `worker_status()`의 `write_retries`와 `write_timeouts`로 해당 워커에서 일어난 재시도를 확인한다. |
+| `worker.max_concurrent_runs` | 200 | 이 pod가 한 번에 돌리는 run의 수. 인계 때 한 pod에 몰리지 않게 한다. 기본은 64이고, 이 예제는 큰 pod라 200을 준다 |
+| `worker.max_attempts` | 5 | 한 run을 시작하고 인계받는 횟수의 한도. 넘으면 `TOO_MANY_ATTEMPTS`로 실패하고 `RUN_ERROR`가 나간다 |
+| `worker.shutdown_timeout` | 20초 | `shutdown`이 도는 run마다 다음 단계가 저장되기를 기다리는 시간. 실행 중인 도구도 여기에 든다 |
+| `limits.operation_max_model_calls` | 12 | 한 작업과 후속 실행에서 허용할 모델 호출 수다. 기본값은 제한 없음이다. |
+| `limits.operation_timeout` | 180초 | 실행 중인 시간만 더한다. 기본값은 제한 없음이다. |
+| `limits.client_tool_timeout` | 60초 | 화면이 Client Tool의 결과를 보내기를 기다리는 시간. 지나면 화면이 제때 결과를 보내지 않았다(실행됐는지는 모른다)는 결과가 된다. 그 Agent의 다음 run이 적는다 |
+| `worker.observer_retry_for` | 24시간(기본) | 실패하는 RunObserver를 run이 끝난 때부터 다시 부르는 기간. 지나면 그만두고 ERROR 로그 한 줄을 남긴다 |
 | `handle_signals` (Python) | 켬 | `SIGTERM`이나 `SIGINT`를 받으면 바로 `shutdown`을 시작하고, 마친 뒤 신호대로 끝난다. 서버가 자기 처리기를 두었든 아니든 같다 |
 
 **Rust**
 
 ```rust
-let worker_settings = Runtime::builder()
+let runtime = Runtime::builder()
     .store(store)
-    .worker_name(&worker)
-    .lease_duration(Duration::from_secs(15))
-    .flush_interval(Duration::from_millis(100))
-    .max_concurrent_runs(200)
-    .max_attempts(5)
-    .shutdown_timeout(Duration::from_secs(20))
-    .client_tool_timeout(Duration::from_secs(60))
-    .observer_retry_for(Duration::from_secs(24 * 3600));
+    .worker(stonetread::WorkerSettings {
+        name: worker.clone(),
+        max_concurrent_runs: 200,
+        ..stonetread::WorkerSettings::default()
+    })
+    .limits(stonetread::ExecutionLimits {
+        operation_max_model_calls: Some(12),
+        operation_timeout: Some(Duration::from_secs(180)),
+        ..stonetread::ExecutionLimits::default()
+    })
+    .model_provider(model)
+    .output_speed(OutputSpeed::Unlimited)
+    .context_policy(policy)
+    .agent(Agent::builder("writer").model("scripted").build()?)
+    .build()
+    .await?;
 ```
 
 [전체 코드](../../examples/handbook/src/bin/operations-worker.rs)
@@ -41,11 +53,9 @@ let worker_settings = Runtime::builder()
 
 ```python
 runtime = Runtime(
-    store=store, worker_name=worker,
-    lease_duration=15.0, flush_interval=0.1,
-    max_concurrent_runs=200, max_attempts=5,
-    shutdown_timeout=20.0, client_tool_timeout=60.0,
-    observer_retry_for=24 * 3600.0, handle_signals=True,
+    store=store,
+    worker=WorkerSettings(name=worker, max_concurrent_runs=200),
+    limits=ExecutionLimits(operation_max_model_calls=12, operation_timeout=180),
     model_providers=[model], agents=[Agent("writer", model="scripted")],
     output_speed=OutputSpeed.unlimited(), context_policy=policy,
 )
@@ -60,9 +70,9 @@ runtime = Runtime(
 - 앱의 코드는 pod의 메모리에 둔 상태에 기대면 안 된다. AgentResolver, `ContextSource`, RunObserver는 어느
   pod에서든 불린다. RunObserver는 run을 끝낸 pod가 맡아 부르고, 그 pod가 죽으면 맡은 시간이 지난 뒤 다른
   pod가 부른다. 계속 실패하는 RunObserver는 기다림을 늘려 가며(1초, 2초, 4초, … 많아야 5분 간격) run이 끝난 때부터
-  24시간(`observer_retry_for`) 다시 부르고, 그 뒤에 그만둔다. ERROR 로그 한 줄(RunObserver, run, 시도 횟수, 마지막
+  24시간(`worker.observer_retry_for`) 다시 부르고, 그 뒤에 그만둔다. ERROR 로그 한 줄(RunObserver, run, 시도 횟수, 마지막
   오류)이 남고 그 행에 `abandoned_at`이 적힌다. RunObserver가 전달 기한인 30초 안에 반환하지 않아도 실패한 시도로 기록한다.
-- `max_concurrent_runs`는 pod마다의 한도다. 줄 선 run을 시작하거나 담당 기한이 지난 run을 인계받는 것도 이 안에서다.
+- `worker.max_concurrent_runs`는 pod마다의 한도다. 줄 선 run을 시작하거나 담당 기한이 지난 run을 인계받는 것도 이 안에서다.
 - 스키마는 `migrate`가 올린다(`MysqlStore::connect`는 올리지 않는다). 여러 pod가 함께 뜨며 부르면 잠금을 잡은
   pod 하나가 올리고, 나머지는 기다린다. 이미 올라가 있으면 아무것도 하지 않는다.
 - **연결 풀.** `MysqlStore::connect`는 연결을 16개까지 연다. Engine은 프로세스마다 11개까지 쓴다(쓰기 일
@@ -153,7 +163,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
 - **HTTP 연결부터 닫는다.** 일반 실행 응답은 thread가 한가해질 때까지, `/events`는 화면이 떠날 때까지 열려 있다. HTTP 서버가 이 스트림들을 기다리기 전에 `Runtime.shutdown`을 시작하면 이 pod의 구독이 닫힌다. Rust는 `with_graceful_shutdown`에서 호출한다. Python은 `handle_signals=True`일 때 Runtime이 신호를 받아 종료한 뒤 기존 신호 처리기에 넘긴다. [HTTP 서버 연결](server.md)
 - **Python 워커에서 초기화한다.** fork를 사용하는 서버에서는 패키지를 미리 import해도 된다. Store·ModelProvider·Runtime 객체는 자식 프로세스의 시작 함수 또는 FastAPI lifespan 안에서 만든다. 부모에서 네이티브 실행 환경을 초기화한 뒤 fork하면 자식에서 StoneTread API를 사용할 때 `RuntimeError`가 발생한다. 종료되지 않은 동기 `def` 도구는 daemon 스레드에서 실행되므로 프로세스 종료를 붙잡지 않는다. 완료 여부를 확인할 수 없는 호출은 `unknown`으로 처리한다.
-- **진행 중인 결과를 저장한다.** 종료 중인 pod는 새 run을 시작하지 않는다. 실행 중인 모든 run은 `shutdown_timeout`을 공유한다. 기한 안에 모델 답변이나 도구 결과가 저장되면 그 경계에서 담당을 넘기고, 마지막 단계였다면 현재 pod가 run의 종료까지 기록한다. 기한이 지나도 결과가 없는 도구에는 인계 시 복구 규칙을 적용한다.
+- **진행 중인 결과를 저장한다.** 종료 중인 pod는 새 run을 시작하지 않는다. 실행 중인 모든 run은 `worker.shutdown_timeout`을 공유한다. 기한 안에 모델 답변이나 도구 결과가 저장되면 그 경계에서 담당을 넘기고, 마지막 단계였다면 현재 pod가 run의 종료까지 기록한다. 기한이 지나도 결과가 없는 도구에는 인계 시 복구 규칙을 적용한다.
 - **다른 pod가 이어받는다.** 정상 반납한 run은 1초 유예 뒤 다른 pod의 다음 점검에서 인계할 수 있다. 이 예제의 주기라면 인계까지 통상 약 3초이며, Agent 조립과 외부 서비스 연결 시간은 별도다. 이미 준비된 run의 지침·정책은 AgentSnapshot에서 읽는다. 새 pod에도 정상 반납한 run은 즉시 인계 자격이 생긴다. 담당 기한이 만료된 run에는 별도의 DB 연결 안정성 조건이 적용된다. [담당과 인계](../design/runtime.md#담당과-인계)
 - **배포 유예 시간을 맞춘다.** Kubernetes의 프로세스 종료 유예 시간에 모델·도구의 저장 기한과 서버 종료 시간을 포함한다. `shutdown()`을 호출하지 않고 마지막 Rust `Runtime`을 해제하면 경고를 남기고 대기 없이 담당을 반납한다.
 - **종료 뒤의 호출.** Engine이 필요한 새 요청은 `SHUT_DOWN`으로 끝난다. `run_handle`로 이미 완료된 run을 다시 읽을 수 있고, 미완료 run을 더 기다리려면 같은 Store에 연결한 다른 워커를 사용한다. 이 예제의 HTTP 서버는 실행할 수 없는 요청에 503을 반환한다. [서버 오류 매핑](server.md#오류를-http-상태로)
@@ -192,7 +202,7 @@ pod 2가 갑자기 죽었다. 그때 thread t1에서는 AA가 답을 쓰고 있�
 
 run이 끝난 직후에 죽었다면 run과 run 요약은 이미 저장되어 있다. RunObserver에게 알릴 행은 끝낸 pod가 맡아
 두었으므로, 맡은 시간이 지나면 다른 pod가 가져가 부른다. 그래서 RunObserver는 두 번 불릴 수 있다
-([앱의 기억 정책](memory.md)). 같은 run 때문에 pod가 거듭 죽으면, `max_attempts`를 넘긴 그
+([앱의 기억 정책](memory.md)). 같은 run 때문에 pod가 거듭 죽으면, `worker.max_attempts`를 넘긴 그
 run은 `TOO_MANY_ATTEMPTS`로 실패하고 `RUN_ERROR`가 나간다.
 
 직접 인계를 확인하려면 [Store 실습](../components/store.mdx#mysql-스키마-준비하기)의 예제 전용 MySQL을 시작하고 `STONETREAD_HANDBOOK_MYSQL_URL`을 설정한다. 같은 DB의 다른 워커도 인계에 참여하므로 예제 전용 DB에서 한 언어씩 실행한다. 전체 프로그램은 워커를 별도 프로세스로 실행하고, 첫 글 조각이 저장되면 그 프로세스를 종료한다. 두 번째 워커가 같은 run을 열어 마무리한다. 실습에서는 담당 기한을 3초로 줄였다. 저장 기록에는 `작성`이 미완성 메시지로 남고, 출력은 `두 번째 워커가 회의록을 마쳤습니다.`다.
@@ -211,7 +221,7 @@ let result = tokio::time::timeout(Duration::from_secs(40), run.wait()).await??;
 
 ```python
 async with await worker("handbook-second", model) as runtime:
-    run = await runtime.run_handle(thread, "minutes")
+    run = await runtime.run_handle(RunRef(thread, "minutes"))
     result = await asyncio.wait_for(run.wait(), 40)
     assert result.outcome == "succeeded", result.error
     stored = await runtime.stored_messages(thread)
@@ -469,7 +479,7 @@ thread의 run을 상태, attempt, 담당 pod와 함께 보려면 Store를 읽는
 
 | 증상 | 먼저 확인할 항목 |
 | --- | --- |
-| 작업이 대기열에 머문다 | 워커별 `max_concurrent_runs`와 아직 답하지 않은 질문 |
-| 배포 뒤 인계 횟수가 증가한다 | HTTP 서버 종료 전 `shutdown` 호출 여부와 `shutdown_timeout`. 정상 인계는 `max_attempts`의 실패 횟수에 포함되지 않는다. |
+| 작업이 대기열에 머문다 | 워커별 `worker.max_concurrent_runs`와 아직 답하지 않은 질문 |
+| 배포 뒤 인계 횟수가 증가한다 | HTTP 서버 종료 전 `shutdown` 호출 여부와 `worker.shutdown_timeout`. 정상 인계는 `worker.max_attempts`의 실패 횟수에 포함되지 않는다. |
 | 재시도에서 외부 효과가 중복된다 | 외부 시스템이 `tool_call_id`로 중복을 제거하는지 확인한 뒤 `idempotent`를 사용한다. |
 | 예전 대화의 이벤트를 읽을 수 없다 | [이벤트 보존 기간](#오래된-이벤트)과 메시지 스냅숏 |

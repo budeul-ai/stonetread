@@ -65,7 +65,7 @@ impl TaskOptions {
         self
     }
 
-    pub(super) fn validate_subtrees(&self) -> Result<()> {
+    pub(super) fn validate(&self) -> Result<()> {
         for (agent, limits) in &self.subtree_limits {
             agent.validate()?;
             limits.validate()?;
@@ -77,6 +77,11 @@ impl TaskOptions {
                     "subtree limits only support task count, depth and model steps",
                 ));
             }
+        }
+        if let Some(timeout) = self.task_timeout
+            && !(Duration::from_millis(1)..=Duration::from_hours(366 * 24)).contains(&timeout)
+        {
+            return Err(invalid("task_timeout must be between 1 ms and 366 days"));
         }
         Ok(())
     }
@@ -332,22 +337,32 @@ pub(super) fn completed_text(task: &TaskSnapshot) -> Result<&str> {
         .ok_or_else(|| invalid("task has no completed result"))
 }
 
-pub(super) enum TaskInput<'a> {
-    Instruction {
-        request_id: &'a str,
-        text: &'a str,
-        launcher: Option<&'a stonetread_core::AgentKey>,
-    },
-    Question(&'a Message),
+#[derive(Clone)]
+pub(super) enum TaskInput {
+    Instruction(String, String),
+    Question(Box<Message>),
 }
 
-impl<'a> TaskInput<'a> {
-    pub fn parts(&self) -> (&'a str, &'a str, Option<&'a Message>) {
+impl TaskInput {
+    pub fn parts(
+        &mut self,
+        by: &stonetread_core::Author,
+        options: &TaskOptions,
+    ) -> Result<(&str, &str, Option<&Message>)> {
         match self {
-            Self::Instruction {
-                request_id, text, ..
-            } => (request_id, text, None),
-            Self::Question(message) => (message.id.as_str(), message.text(), Some(message)),
+            Self::Instruction(request_id, text) => Ok((request_id, text, None)),
+            Self::Question(message) => {
+                if options.reply_to.is_some()
+                    || message.author.as_ref().is_some_and(|a| a.id() != by.id())
+                {
+                    return Err(invalid(
+                        "a new question must belong to the requester and cannot set reply_to",
+                    ));
+                }
+                message.author = Some(by.clone());
+                crate::engine::validate_messages(std::slice::from_ref(message.as_ref()))?;
+                Ok((message.id.as_str(), message.text(), Some(message)))
+            }
         }
     }
 }

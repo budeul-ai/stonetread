@@ -95,7 +95,7 @@ impl Write {
                     reply,
                     input,
                     |input| store.prepare_run(run, fence, input),
-                    recovery::prepared(store, run, hidden),
+                    recovery::prepared(&jobs.reads, run, hidden),
                 )
                 .await
             }
@@ -105,7 +105,7 @@ impl Write {
                     reply,
                     step,
                     |step| store.begin_step(run, fence, step),
-                    recovery::step_input(store, run, fence, number),
+                    recovery::step_input(&jobs.reads, run, fence, number),
                 )
                 .await
             }
@@ -130,7 +130,7 @@ impl Write {
                     reply,
                     step,
                     |step| store.write_step(run, fence, step),
-                    recovery::step_written(store, run, ids),
+                    recovery::step_written(&jobs.reads, run, ids),
                 )
                 .await
             }
@@ -140,7 +140,7 @@ impl Write {
                     reply,
                     calls,
                     |calls| store.start_tool_calls(run, fence, calls),
-                    recovery::started(store, run, ids),
+                    recovery::started(&jobs.reads, run, ids),
                 )
                 .await
             }
@@ -154,7 +154,7 @@ impl Write {
                     reply,
                     (updates, events),
                     |(updates, events)| store.update_tool_calls(run, fence, updates, events),
-                    recovery::updated(store, run, wanted),
+                    recovery::updated(&jobs.reads, run, wanted),
                 )
                 .await
             }
@@ -192,7 +192,7 @@ impl Write {
                 .await
             }
             Self::StartModelCall(start, reply) => {
-                let read = recovery::model_call(store, run, fence, start.purpose, start.step);
+                let read = recovery::model_call(&jobs.reads, run, fence, start.purpose, start.step);
                 jobs.commit(
                     reply,
                     start,
@@ -226,7 +226,7 @@ impl Write {
                     reply,
                     finish,
                     |finish| store.finish_run(run, fence, finish, &*plan),
-                    recovery::finished(store, run),
+                    recovery::finished(&jobs.reads, run),
                 )
                 .await
             }

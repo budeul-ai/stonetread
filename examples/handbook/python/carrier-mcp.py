@@ -37,7 +37,7 @@ async def main() -> None:
         first = await run.wait()
         assert first.outcome == "interrupted", "배송 데모 서버와 연결 후 수거 승인을 기다려야 합니다."
         [question] = first.interrupts
-        resumed = await runtime.answer(run, [Answer.approve(question.id)], by="user:sam")
+        resumed = await run.answer([Answer.approve(question.id)], by="user:sam")
         result = await resumed.wait()
     assert any("Springfield depot" in m.text for m in model.requests[1].messages)
     assert any("Pickup booked for O-123" in m.text for m in model.requests[2].messages)

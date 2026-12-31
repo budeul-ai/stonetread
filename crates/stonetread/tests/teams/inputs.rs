@@ -4,6 +4,10 @@ use super::{
     TestDatabase, author, host, model_input, spawn, start, support, wait, waiting,
 };
 use stonetread::prelude::*;
+use stonetread::{
+    ErrorCode, ExecutionScope, RunStatus, StoredMessage, Subscribe,
+    task::{TaskEvent, TaskInputKey, TaskInputStatus},
+};
 
 fn event(reference: &str) -> TaskEvent {
     TaskEvent::new("checks", "e1", reference).unwrap()
@@ -94,7 +98,7 @@ async fn concurrent_delivery(first: Shared, second: Shared, clock: ClockOffset) 
         saved
     );
     assert!(b.deliver_event(&by, event("conflict")).await.is_err());
-    let usage = one.task_usage(&thread, a.id(), &by).await.unwrap();
+    let usage = a.usage(&by).await.unwrap();
     assert_eq!(usage.run_ids.len(), 2);
     assert_eq!(saved.run_id.as_ref(), usage.run_ids.get(1));
     let control = b
@@ -280,7 +284,7 @@ async fn reserved_input_survives_takeover(store: Shared, clock: ClockOffset) {
     assert_eq!(observed.receipt, scheduled);
     assert_eq!(observed.run_status, Some(RunStatus::Succeeded));
     assert!(observed.has_output);
-    let usage = other.task_usage(&thread, &id, &by).await.unwrap();
+    let usage = task.usage(&by).await.unwrap();
     assert_eq!(usage.run_ids.len(), 2);
     assert_eq!(usage.run_ids.get(1), scheduled.run_id.as_ref());
     for i in [1, 2] {
@@ -363,7 +367,10 @@ async fn waiting_for_an_event_releases_the_only_slot(store: Shared, clock: Clock
     let rt = Runtime::builder()
         .store(store)
         .clock(clock)
-        .max_concurrent_runs(1)
+        .worker(stonetread::WorkerSettings {
+            max_concurrent_runs: 1,
+            ..stonetread::WorkerSettings::default()
+        })
         .model_provider(model.clone())
         .agent(
             Agent::builder("lead")
@@ -380,7 +387,13 @@ async fn waiting_for_an_event_releases_the_only_slot(store: Shared, clock: Clock
     let original = start(&rt, &thread).await;
     waiting(&original).await;
     let other = rt
-        .start_task(&thread, "lead", &by, "independent", "Check status")
+        .start_task(stonetread::TaskRequest::new(
+            &thread,
+            "lead",
+            &by,
+            "independent",
+            "Check status",
+        ))
         .await
         .unwrap();
     assert_eq!(

@@ -10,7 +10,20 @@ from typing import Any
 import pytest
 from pydantic import BaseModel, HttpUrl, SecretBytes, SecretStr, field_validator
 
-from stonetread import Agent, Answer, PermissionDecision, MemoryStore, Runtime, Tool, ToolCall, ToolContext, ToolOutcomeUnknown, tool
+from stonetread import (
+    Agent,
+    Answer,
+    PermissionDecision,
+    MemoryStore,
+    Runtime,
+    Tool,
+    ToolCall,
+    ToolContext,
+    tool,
+    ExecutionLimits,
+    WorkerSettings,
+)
+from stonetread.errors import ToolOutcomeUnknown
 from stonetread.testing import Call, ScriptedProvider, Text
 
 
@@ -20,7 +33,7 @@ def runtime(
     return Runtime(
         store=store, model_providers=[provider],
         agents=[Agent("assistant", model="scripted", tools=[action])],
-        flush_interval=0.001, handle_signals=False, hook_timeout=hook_timeout,
+        worker=WorkerSettings(flush_interval=0.001), limits=ExecutionLimits(hook_timeout=hook_timeout), handle_signals=False,
     )
 
 
@@ -42,7 +55,7 @@ async def test_runtime_gate_sees_only_valid_calls_and_keeps_the_model_input() ->
     provider = ScriptedProvider([Call("report", {"days": "bad"}), Call("report", {}), Text("done")])
     async with Runtime(
         store=MemoryStore(), model_providers=[provider], gate=gate,
-        agents=[Agent("assistant", model="scripted", tools=[report])], flush_interval=0.001,
+        agents=[Agent("assistant", model="scripted", tools=[report])], worker=WorkerSettings(flush_interval=0.001),
     ) as rt:
         result = await (await rt.run("thread", "assistant", requested_by="user:1")).wait()
         assert result.outcome == "interrupted"
@@ -94,7 +107,7 @@ async def test_reassigning_a_gate_argument_cannot_change_the_approved_default() 
         [question] = (await run.wait()).interrupts
         assert "days=30 (default)" in question.message
         assert not executed
-        resumed = await rt.answer(run, [Answer.approve(question.id)], by="user:1")
+        resumed = await run.answer([Answer.approve(question.id)], by="user:1")
         assert (await resumed.wait()).outcome == "succeeded"
     assert checked == [30, 30]
     assert executed == [30]
@@ -116,7 +129,7 @@ async def test_long_published_default_keeps_the_action_and_target_visible() -> N
         assert "Archive reports" in question.message
         assert "team-a" in question.message
         assert "note=" in question.message
-        rejected = await rt.answer(run, [Answer.reject(question.id)], by="user:1")
+        rejected = await run.answer([Answer.reject(question.id)], by="user:1")
         assert (await rejected.wait()).outcome == "succeeded"
     provider.assert_done()
 
@@ -136,12 +149,12 @@ async def test_retry_after_an_unknown_outcome_still_shows_the_published_default(
         run = await rt.run("thread", "assistant", requested_by="user:1")
         [question] = (await run.wait()).interrupts
         assert question.kind == "approval" and "days=30 (default)" in question.message
-        approved = await rt.answer(run, [Answer.approve(question.id)], by="user:1")
+        approved = await run.answer([Answer.approve(question.id)], by="user:1")
         [retry] = (await approved.wait()).interrupts
         assert retry.kind == "retry"
         assert retry.message.count("days=30 (default)") == 1
         assert retry.arguments == question.arguments
-        rejected = await rt.answer(approved, [Answer.reject(retry.id)], by="user:1")
+        rejected = await approved.answer([Answer.reject(retry.id)], by="user:1")
         assert (await rejected.wait()).outcome == "succeeded"
     assert executed == [30]
     provider.assert_done()
@@ -389,7 +402,7 @@ async def test_offset_datetime_survives_approval_and_a_fresh_validation() -> Non
         run = await rt.run("thread", "assistant", requested_by="user:demo")
         first = await run.wait()
         assert first.outcome == "interrupted"
-        answered = await rt.answer(run, [Answer.approve(first.interrupts[0].id)], by="user:demo")
+        answered = await run.answer([Answer.approve(first.interrupts[0].id)], by="user:demo")
         assert (await answered.wait()).text == "done"
     assert [value.isoformat() for value in started] == ["2026-11-21T09:00:00+09:00"]
 
@@ -436,7 +449,8 @@ async def test_private_defaults_and_invalid_key_values_ask_without_an_offer() ->
 
 @pytest.mark.asyncio
 async def test_declarative_approval_defaults_to_this_thread_and_reuses_only_here() -> None:
-    from stonetread import Approval, RememberNotOfferedError
+    from stonetread import Approval
+    from stonetread.errors import RememberNotOfferedError
 
     calls: list[str] = []
 
@@ -455,9 +469,9 @@ async def test_declarative_approval_defaults_to_this_thread_and_reuses_only_here
         assert question.remember is not None
         assert (question.remember.key, question.remember.upto) == ("export", "thread")
         with pytest.raises(RememberNotOfferedError):
-            await rt.answer(run, [Answer.approve(question.id, remember="always")], by=by)
+            await run.answer([Answer.approve(question.id, remember="always")], by=by)
         assert not await rt.grants() and not calls
-        await (await rt.answer(run, [Answer.approve(question.id, remember="thread")], by=by)).wait()
+        await (await run.answer([Answer.approve(question.id, remember="thread")], by=by)).wait()
         assert (await (await rt.run("t", "assistant", requested_by=by)).wait()).outcome == "succeeded"
         assert (await (await rt.run("t2", "assistant", requested_by=by)).wait()).outcome == "interrupted"
         assert calls == [by, by]

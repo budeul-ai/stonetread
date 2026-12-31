@@ -27,6 +27,7 @@ use serde_json::json;
 use stonetread::agui::RunAgentInput;
 use stonetread::prelude::*;
 use stonetread::testing::ScriptedProvider;
+use stonetread::{ErrorCode, Outcome, PermissionMode, PermissionSource, Remember};
 use support::request_text;
 
 use app::{ConnectorRow, Db, Instance, Instances, SkillRow, User};
@@ -64,6 +65,7 @@ mod tests_of_the_page {
     use serde_json::json;
     use std::time::Duration;
     use stonetread::prelude::*;
+    use stonetread::{ErrorCode, Outcome};
     use stonetread::testing::{ScriptedToolset, ScriptedProvider};
 
     #[tokio::test]
@@ -81,7 +83,10 @@ mod tests_of_the_page {
             .store(MemoryStore::new())
             .model_provider(provider.clone())
             .agent(Agent::builder("notes").model("scripted").toolset(notion.clone()).build()?)
-            .flush_interval(Duration::from_millis(1))
+            .worker(stonetread::WorkerSettings {
+                flush_interval: Duration::from_millis(1),
+                ..stonetread::WorkerSettings::default()
+            })
             .build()
             .await?;
         let thread = ThreadId::generate();
@@ -124,7 +129,10 @@ mod tests_of_the_page {
             .store(MemoryStore::new())
             .model_provider(provider.clone())
             .agent(Agent::builder("notes").model("scripted").skill(skill).build()?)
-            .flush_interval(Duration::from_millis(1))
+            .worker(stonetread::WorkerSettings {
+                flush_interval: Duration::from_millis(1),
+                ..stonetread::WorkerSettings::default()
+            })
             .build()
             .await?;
 
@@ -195,7 +203,10 @@ async fn runtime(agent: Agent, model: &ScriptedProvider) -> Runtime {
         .store(MemoryStore::new())
         .model_provider(model.clone())
         .agent(agent)
-        .flush_interval(Duration::from_millis(1))
+        .worker(stonetread::WorkerSettings {
+            flush_interval: Duration::from_millis(1),
+            ..stonetread::WorkerSettings::default()
+        })
         .build()
         .await
         .unwrap()

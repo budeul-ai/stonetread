@@ -18,6 +18,7 @@ use serde_json::json;
 use stonetread::ToolCallStatus;
 use stonetread::prelude::*;
 use stonetread::testing::{Reply, ScriptedProvider};
+use stonetread::{ClientToolResult, ErrorCode, Outcome, RunStatus, Subscribe};
 use stonetread::{ClockOffset, ToolCallId};
 use support::{approval_tool, calls, client_tool, request, request_text, runs, wait_idle, within};
 
@@ -363,7 +364,7 @@ async fn cancel_closes_a_waiting_client_tool_call() -> stonetread::Result<()> {
     let s = Setup::new(ScriptedProvider::new().then(opens()), false).await;
     let thread = ThreadId::generate();
     let (run, call) = s.opened(&thread).await;
-    s.runtime.cancel(&run.run_ref()).await?;
+    run.cancel().await?;
     assert_eq!(
         calls(&s.store, &thread).await[0].status,
         ToolCallStatus::Cancelled

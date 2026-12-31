@@ -4,9 +4,18 @@ from __future__ import annotations
 import pytest
 
 from stonetread import (
-    Agent, Answer, InvalidArgumentError, MemoryStore, Message, Runtime,
-    ToolConnection, ToolContext, ToolTarget, tool,
+    WorkerSettings,
+    Agent,
+    Answer,
+    MemoryStore,
+    Message,
+    Runtime,
+    ToolConnection,
+    ToolContext,
+    ToolTarget,
+    tool,
 )
+from stonetread.errors import InvalidArgumentError
 from stonetread.mcp import McpToolset
 from stonetread.testing import Call, Reply, ScriptedProvider, Text
 
@@ -53,7 +62,7 @@ async def test_connection_and_destination_survive_approval() -> None:
     model = ScriptedProvider([Reply(Call("inspect_entry", {})), Text("Done")])
     async with Runtime(
         store=MemoryStore(), agents=[Agent("lead", model="scripted", tools=[bound])],
-        model_providers=[model], flush_interval=0.002,
+        model_providers=[model], worker=WorkerSettings(flush_interval=0.002),
     ) as rt:
         result = await rt.run("room", "lead", messages=[Message.user("Check", author=user)], requested_by=user)
         assert not calls

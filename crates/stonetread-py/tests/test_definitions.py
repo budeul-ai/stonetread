@@ -5,31 +5,35 @@ from typing import Any
 import pytest
 from stonetread import (
     AgentSpec,
-    CandidateRef,
-    RunDefinition,
-    AgentSpecError,
-    AgentRevision,
-    AgentRevisionConflictError,
-    AgentAlreadyExistsError,
-    AgentSetupFailedError,
     Author,
-    AgentLayer,
-    AgentDir,
-    StoredAgent,
-    ToolsetRequest,
     Instruction,
     AgentCatalog,
     Collaboration,
-    InvalidArgumentError,
     Runtime,
     RunStart,
     Skill,
     MemoryStore,
     Message,
-    MysqlStore,
     Answer,
     a2ui,
 )
+from stonetread.definition import (
+    CandidateRef,
+    RunDefinition,
+    AgentSpecError,
+    AgentRevision,
+    AgentLayer,
+    AgentDir,
+    StoredAgent,
+    ToolsetRequest,
+)
+from stonetread.errors import (
+    AgentRevisionConflictError,
+    AgentAlreadyExistsError,
+    AgentSetupFailedError,
+    InvalidArgumentError,
+)
+from stonetread.store import MysqlStore
 from stonetread.testing import ScriptedProvider, ScriptedToolset, Text, Call
 
 BASE = "key: devops\nmodel: balanced\ninstructions: original\n"
@@ -37,6 +41,40 @@ BASE = "key: devops\nmodel: balanced\ninstructions: original\n"
 
 def catalog() -> AgentCatalog:
     return AgentCatalog(models={"balanced": ("scripted", "local")})
+
+
+@pytest.mark.asyncio
+async def test_preflight_shares_runtime_definition_settings_without_starting_a_worker() -> None:
+    from stonetread import ExecutionLimits, WorkerSettings, _native
+
+    model = ScriptedProvider()
+    spec = AgentSpec.from_yaml(BASE)
+    before = _native._live_runtimes()
+    runtime = Runtime(
+        catalog=catalog(), model_providers=[model],
+        worker=WorkerSettings(max_attempts=0), limits=ExecutionLimits(hook_timeout=5),
+    )
+    checked = await runtime.check_agent(spec)
+    assert checked.spec.to_dict() == spec.to_dict()
+    assert checked.resources()["model"] == {"provider": "scripted", "name": "local"}
+    assert _native._live_runtimes() == before and not model.requests
+    with pytest.raises(RuntimeError, match="not started"):
+        await runtime.lookup_agent("devops")
+    with pytest.raises(AgentSpecError):
+        await runtime.check_agent(AgentSpec.from_yaml(BASE + "tools: [missing]"))
+    invalid = Runtime(
+        catalog=catalog(), model_providers=[model], limits=ExecutionLimits(tool_timeout=0),
+    )
+    with pytest.raises(InvalidArgumentError, match=r"limits\.tool_timeout"):
+        await invalid.check_agent(spec)
+    assert _native._live_runtimes() == before
+
+    store = MemoryStore()
+    reusable = Runtime(store=store, catalog=catalog(), model_providers=[model], agent_source=store.agents())
+    initial = await reusable.check_agent(spec)
+    async with reusable:
+        assert (await reusable.check_agent(spec)).resources() == initial.resources()
+    assert _native._live_runtimes() == before and not model.requests
 
 
 def test_strict_input_and_errors() -> None:
@@ -58,6 +96,35 @@ def test_strict_input_and_errors() -> None:
     assert [i["path"] for i in caught.value.issues] == ["tools[0]", "skills[0]"]
 
 
+def test_declared_selectors_and_tool_origins_need_no_connection() -> None:
+    def unexpected(_: ToolsetRequest) -> ScriptedToolset:
+        raise AssertionError("A resource preview opened a connection")
+
+    catalog = AgentCatalog(
+        models={"balanced": ("scripted", "guide")},
+        skills=[Skill("tour", "Plan a tour", "Route", tool_refs=["routes__map", "routes__bus"])],
+        toolset_providers={name: unexpected for name in ["full", "empty", "routes"]},
+    )
+    spec = AgentSpec.from_yaml(
+        BASE + "toolsets: [full, {use: empty, tools: []}, "
+        "{use: routes, account: branch, tools: [map]}]\nskills: [tour]"
+    )
+    declared = spec.declared_resources()
+    assert declared["model"] == "balanced"
+    assert declared["selectors"] == {"routes": "branch"}
+    assert declared["connections"] == {}
+    assert "absent" not in declared["members"]
+    assert declared["members"]["full"] == {"kind": "all"}
+    assert declared["members"]["empty"] == {"kind": "selected", "members": []}
+    plan = catalog.tool_requirements(spec)
+    assert plan["resources"] == catalog.check(spec)
+    assert plan["resources"]["model"] == {"provider": "scripted", "name": "guide"}
+    assert plan["resources"]["connections"] == {}
+    assert plan["defaults"]["tools"] == ["routes__map"]
+    assert plan["by_skill"]["tour"]["tools"] == ["routes__bus", "routes__map"]
+    assert plan["resources"]["members"]["routes"] == {"kind": "selected", "members": ["bus", "map"]}
+
+
 async def lifecycle(store: MemoryStore | MysqlStore) -> None:
     agents = store.agents()
     model = ScriptedProvider([Text("one"), Text("two")])
@@ -71,11 +138,12 @@ async def lifecycle(store: MemoryStore | MysqlStore) -> None:
         catalog=catalog(),
         model_providers=[model],
         agent_source=agents,
-        agent_layer=project,
+        source_layer=project,
     ) as rt:
-        assert rt.agent_source is agents
+        assert not hasattr(rt, "agent_source")
         checked = await rt.check_agent(AgentSpec.from_yaml(BASE))
-        assert checked.uses()["model"]["name"] == "local"
+        assert checked.resources()["model"] == {"provider": "scripted", "name": "local"}
+        assert checked.tool_requirements() == catalog().tool_requirements(checked.spec)
         assert await rt.lookup_agent("devops") is None
         one = await agents.create(checked, by="editor")
         published = await rt.lookup_agent("devops")
@@ -141,10 +209,10 @@ async def test_published_agent_accepts_tasks_by_opt_in_and_retains_reply_links()
 
     async with host() as rt:
         await agents.create(await rt.check_agent(AgentSpec.from_yaml(BASE)), by="editor")
-        a = await rt.start_task_for_message("room", "devops", Message.user("A", id="first"),
+        a = await rt.start_task("room", "devops", Message.user("A", id="first"),
                                             by="user:sam", inherit_context=True)
         assert (await a.wait()).result == "North"
-        b = await rt.start_task_for_message("room", "devops", Message.user("B", id="second"),
+        b = await rt.start_task("room", "devops", Message.user("B", id="second"),
                                             by="user:lee", inherit_context=True)
         assert (await b.wait()).result == "South"
         await b.publish_result(by="user:lee")
@@ -152,7 +220,7 @@ async def test_published_agent_accepts_tasks_by_opt_in_and_retains_reply_links()
         edit = await rt.check_agent(AgentSpec.from_yaml(BASE.replace("original", "updated")))
         await agents.update(edit, expected="1", by="editor")
     async with host() as rt:
-        c = await rt.start_task_for_message("room", "devops", Message.user("Combine", id="third"),
+        c = await rt.start_task("room", "devops", Message.user("Combine", id="third"),
                                             by="user:sam", inherit_context=True)
         assert (await c.wait()).result == "Summary"
         assert "updated" in model.requests[2].instructions
@@ -175,8 +243,8 @@ async def test_a_task_selects_skill_members_with_optional_defaults(base: bool) -
         "calendar", account="team", account_owner="sam",
         tools={"free": "Find a room", "book": "Reserve one", "remove": "Cancel"},
     )
-    lookup = Skill("lookup", "Lookup", "LOOKUP RULES", tools=["calendar__free"])
-    book = Skill("booking", "Bookings", "BOOKING RULES", tools=[*lookup.tools, "calendar__book"])
+    lookup = Skill("lookup", "Lookup", "LOOKUP RULES", tool_refs=["calendar__free"])
+    book = Skill("booking", "Bookings", "BOOKING RULES", tool_refs=[*lookup.tool_refs, "calendar__book"])
     providers: list[str] = []
 
     def connect(req: ToolsetRequest) -> ScriptedToolset:
@@ -203,15 +271,15 @@ async def test_a_task_selects_skill_members_with_optional_defaults(base: bool) -
         with pytest.raises(InvalidArgumentError):
             await rt.start_task("room", "devops", "Find", request_id="lookup", by="sam")
         q = Message.user("Book", id="booking")
-        task = await rt.start_task_for_message(
+        task = await rt.start_task(
             "room", "devops", q, by="sam", skills=["lookup", "booking", "lookup"],
         )
         qs = await task.wait_for_questions(by="sam")
         assert qs and len(qs) == 1 and not service.calls
-        same = await rt.start_task_for_message("room", "devops", q, by="sam", skills=["lookup", "booking"])
+        same = await rt.start_task("room", "devops", q, by="sam", skills=["lookup", "booking"])
         assert task.id == same.id
         with pytest.raises(InvalidArgumentError):
-            await rt.start_task_for_message("room", "devops", q, by="sam", skills=["booking"])
+            await rt.start_task("room", "devops", q, by="sam", skills=["booking"])
         await rt.answer("room", [Answer.approve(qs[0].id)], by="sam")
         assert (await task.wait()).result == "done"
         assert len(service.calls) == 1
@@ -242,19 +310,19 @@ async def test_task_lead_policy_checks_definitions_published_after_startup() -> 
     ) as rt:
         question = Message.user("Read", id="one")
         with pytest.raises(InvalidArgumentError):
-            await rt.start_task_for_message("room", "devops", question, by="user:sam")
+            await rt.start_task("room", "devops", question, by="user:sam")
         assert await rt.stored_messages("room") == []
         await agents.create(await rt.check_agent(AgentSpec.from_yaml(BASE)), by="editor")
-        task = await rt.start_task_for_message("room", "devops", question, by="user:sam")
+        task = await rt.start_task("room", "devops", question, by="user:sam")
         assert (await task.wait()).result == "Done"
-        retry = await rt.start_task_for_message("room", "devops", question, by="user:sam")
+        retry = await rt.start_task("room", "devops", question, by="user:sam")
         assert retry.id == task.id
         for thread, author in [("room", "user:lee"), ("other", "user:sam")]:
             with pytest.raises(InvalidArgumentError):
                 await rt.start_task(thread, "devops", "Read", by=author, request_id="next")
         await agents.delete("devops", "1", by="editor")
         with pytest.raises(InvalidArgumentError):
-            await rt.start_task_for_message("room", "devops", question, by="user:sam")
+            await rt.start_task("room", "devops", question, by="user:sam")
         assert len(await rt.tasks("room")) == 1
     model.assert_done()
 
@@ -398,7 +466,8 @@ async def test_toolset_providers_and_custom_source() -> None:
         assert calls == ["github", "github"]
 
     # A custom resolver can also assemble the catalog outside a running Runtime.
-    from stonetread import Author, RunRef, SubagentParent, TeamLink
+    from stonetread import Author, RunRef, SubagentParent
+    from stonetread.task import TeamLink
 
     parent = SubagentParent(RunRef("t", "parent"), "c1", "c1", "task")
     start = RunStart(
@@ -420,7 +489,7 @@ async def test_toolset_providers_and_custom_source() -> None:
     custom = AgentCatalog(
         models={"balanced": ("scripted", "local")}, toolset_providers={"github": sync_connect}
     )
-    assembled = await custom.assemble(
+    assembled = await custom.assemble_for_resolver(
         AgentSpec.from_yaml(BASE + "toolsets: [github]"),
         start,
         layer=AgentLayer(instructions=[Instruction("project", "extra")]),
@@ -432,7 +501,7 @@ async def test_toolset_providers_and_custom_source() -> None:
     assert seen[0].team is None
     team = TeamLink("room", "root", "root.1", "root.1")
     linked = RunStart(None, "turn", "devops", Author("me"), 1, root_run_id="root.1", team=team)
-    await custom.assemble(AgentSpec.from_yaml(BASE + "toolsets: [github]"), linked)
+    await custom.assemble_for_resolver(AgentSpec.from_yaml(BASE + "toolsets: [github]"), linked)
     assert seen[-1].team == team and seen[-1].subagent_parent is None
 
 

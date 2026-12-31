@@ -9,9 +9,9 @@ from typing import Any
 import pytest
 
 from stonetread import (
+    WorkerSettings,
     Agent,
     Answer,
-    AnswerNotAllowedError,
     FinishedRun,
     PermissionDecision,
     MemoryStore,
@@ -20,6 +20,7 @@ from stonetread import (
     ToolContext,
     ToolError,
 )
+from stonetread.errors import AnswerNotAllowedError
 from stonetread.mcp import ToolsetTool
 from stonetread.testing import (
     Call,
@@ -44,7 +45,7 @@ def notion(**options: Any) -> ScriptedToolset:
 
 def runtime(model: ScriptedProvider, toolset: ScriptedToolset) -> Runtime:
     agent = Agent("assistant", model="scripted", toolsets=[toolset])
-    return Runtime(store=MemoryStore(), model_providers=[model], agents=[agent], flush_interval=0.001)
+    return Runtime(store=MemoryStore(), model_providers=[model], agents=[agent], worker=WorkerSettings(flush_interval=0.001))
 
 
 async def ask(rt: Runtime) -> Any:
@@ -154,7 +155,7 @@ async def test_observers_delivered_waits_for_a_held_observer() -> None:
     model = ScriptedProvider([Text("끝")])
     rt = Runtime(
         store=MemoryStore(), model_providers=[model], agents=[Agent("a", model="scripted")],
-        observers={"held": held}, flush_interval=0.001,
+        observers={"held": held}, worker=WorkerSettings(flush_interval=0.001),
     )
     async with rt:
         await (await rt.run("t-1", "a", messages=[Message.user("해 줘", author="user:1")])).wait()
@@ -173,7 +174,7 @@ async def test_observers_delivered_waits_for_a_held_observer() -> None:
 async def test_a_per_model_script_reaches_only_its_agent() -> None:
     model = ScriptedProvider().script("a", [Text("에이")]).script("b", [Text("비"), Text("비2")])
     agents = [Agent("a", model="scripted:a"), Agent("b", model="scripted:b")]
-    async with Runtime(store=MemoryStore(), model_providers=[model], agents=agents, flush_interval=0.001) as rt:
+    async with Runtime(store=MemoryStore(), model_providers=[model], agents=agents, worker=WorkerSettings(flush_interval=0.001)) as rt:
         b = await (await rt.run("t-b", "b", messages=[Message.user("하나", author="user:1")])).wait()
         a = await (await rt.run("t-a", "a", messages=[Message.user("둘", author="user:1")])).wait()
         b2 = await (await rt.run("t-b", "b", messages=[Message.user("셋", author="user:1")])).wait()
@@ -188,7 +189,7 @@ async def test_a_per_model_script_reaches_only_its_agent() -> None:
 async def test_a_reply_queued_after_start_is_the_next_one_taken() -> None:
     model = ScriptedProvider([Text("첫째")])
     agents = [Agent("a", model="scripted"), Agent("b", model="scripted:b")]
-    async with Runtime(store=MemoryStore(), model_providers=[model], agents=agents, flush_interval=0.001) as rt:
+    async with Runtime(store=MemoryStore(), model_providers=[model], agents=agents, worker=WorkerSettings(flush_interval=0.001)) as rt:
         assert (await (await rt.run("t-1", "a", messages=[Message.user("1", author="user:1")])).wait()).text == "첫째"
         model.queue(Reply(Text("둘째"), reasoning="생각"))
         model.queue_for("b", Text("비"))
@@ -209,7 +210,7 @@ def test_remaining_counts_every_script() -> None:
 async def test_overdrawn_counts_requests_that_found_their_script_empty() -> None:
     model = ScriptedProvider()
     async with Runtime(
-        store=MemoryStore(), model_providers=[model], agents=[Agent("a", model="scripted")], flush_interval=0.001
+        store=MemoryStore(), model_providers=[model], agents=[Agent("a", model="scripted")], worker=WorkerSettings(flush_interval=0.001)
     ) as rt:
         result = await (await rt.run("t-1", "a", messages=[Message.user("안녕", author="user:1")])).wait()
     assert result.outcome == "failed"
@@ -239,7 +240,7 @@ def test_assert_done_lists_left_over_replies_empty_scripts_and_unoffered_tools()
 async def test_assert_done_names_an_empty_script_and_a_tool_that_was_not_offered() -> None:
     model = ScriptedProvider([Call("no_such_tool", {})])
     async with Runtime(
-        store=MemoryStore(), model_providers=[model], agents=[Agent("a", model="scripted")], flush_interval=0.001
+        store=MemoryStore(), model_providers=[model], agents=[Agent("a", model="scripted")], worker=WorkerSettings(flush_interval=0.001)
     ) as rt:
         await (await rt.run("t-1", "a", messages=[Message.user("해 줘", author="user:1")])).wait()
     with pytest.raises(AssertionError) as caught:
@@ -255,7 +256,7 @@ async def test_a_call_of_a_tool_the_request_did_not_offer_fails_assert_done_unle
     for allowed in (False, True):
         model = ScriptedProvider([Call("no_such_tool", {}, allow_unoffered=allowed), Text("끝")])
         async with Runtime(
-            store=MemoryStore(), model_providers=[model], agents=[Agent("a", model="scripted")], flush_interval=0.001
+            store=MemoryStore(), model_providers=[model], agents=[Agent("a", model="scripted")], worker=WorkerSettings(flush_interval=0.001)
         ) as rt:
             await (await rt.run("t-1", "a", messages=[Message.user("해 줘", author="user:1")])).wait()
         if allowed:

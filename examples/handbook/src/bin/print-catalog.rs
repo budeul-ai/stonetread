@@ -1,5 +1,7 @@
 //! A community print shop checks a catalog draft before publishing it to its workers.
 use anyhow::{Result, ensure};
+use stonetread::definition::AgentStore;
+use stonetread::definition::{CandidateRef, MemoryAgents};
 use stonetread::{prelude::*, testing::ScriptedProvider};
 
 #[tokio::main]
@@ -30,7 +32,7 @@ async fn main() -> Result<()> {
         "key: desk\nmodel: studio\ninstructions: Plan a print run\nsubagents: [{key: press}]",
     )?;
     let checked = validator.check_with_candidates(spec, direct).await?;
-    ensure!(checked.uses().subagents.len() == 1);
+    ensure!(checked.resources().subagents.len() == 1);
     let batch = vec![press, checked];
     let saved = store.install(batch.clone(), &editor).await?;
     // A second worker reuses the same immutable release, in the same order.

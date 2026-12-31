@@ -45,7 +45,7 @@ async def main() -> None:
         assert first.outcome == "interrupted"
         [question] = first.interrupts
         answer = Answer.approve(question.id, remember="thread")
-        continued = await runtime.answer(run, [answer], by=by)
+        continued = await run.answer([answer], by=by)
         assert (await continued.wait()).text == "공유했습니다."
         assert any("팀 검토 일정" in m.text for m in model.requests[1].messages)
 
@@ -53,7 +53,7 @@ async def main() -> None:
         assert (await next_run.wait()).text == "다시 공유했습니다."
         other = await request(runtime, "other-chat", by)
         assert (await other.wait()).outcome == "interrupted"
-        await runtime.cancel(other)
+        await other.cancel()
         assert (await runtime.snapshot("other-chat"))["pendingQuestions"] == []
     model.assert_done()
     print("팀 목록 공유 완료. 같은 대화에서 승인을 재사용했고 다른 대화의 요청은 취소했습니다.")

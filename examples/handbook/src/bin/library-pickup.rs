@@ -7,6 +7,7 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 use stonetread::prelude::*;
 use stonetread::testing::{Reply, ScriptedProvider};
+use stonetread::{ClientToolResult, QuestionKind, TaskStatus, ToolEffect, ToolResultRef};
 use stonetread::{RunsOn, ToolCallStatus};
 
 type Shelf = Arc<Mutex<BTreeSet<String>>>;
@@ -65,13 +66,13 @@ async fn main() -> anyhow::Result<()> {
         .then_text("Shelf request processed");
     let first = open(store.clone(), shelf.clone(), model.clone()).await?;
     let batch = first
-        .start_task(
+        .start_task(TaskRequest::new(
             &thread,
             "shelf",
             &staff,
             "hold-32",
             "Prepare the reserved copies",
-        )
+        ))
         .await?;
     let questions = batch
         .wait_for_questions(&staff)

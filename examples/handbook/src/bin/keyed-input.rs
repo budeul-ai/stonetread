@@ -1,6 +1,7 @@
 //! A ticket desk retries an approval after losing its web response.
 use anyhow::{Context, ensure};
 use serde_json::json;
+use stonetread::PendingQuestion;
 use stonetread::prelude::*;
 use stonetread::testing::ScriptedProvider;
 
@@ -39,11 +40,23 @@ async fn main() -> anyhow::Result<()> {
     let visitor = Author::user("sam");
     let room = ThreadId::generate();
     let first = runtime
-        .start_task(&room, "desk", &visitor, "visit-1", "Reserve A1")
+        .start_task(TaskRequest::new(
+            &room,
+            "desk",
+            &visitor,
+            "visit-1",
+            "Reserve A1",
+        ))
         .await?;
     let one = waiting(&first, &visitor).await?;
     let next = runtime
-        .start_task(&room, "desk", &visitor, "visit-2", "Reserve C3")
+        .start_task(TaskRequest::new(
+            &room,
+            "desk",
+            &visitor,
+            "visit-2",
+            "Reserve C3",
+        ))
         .await?;
     let two = waiting(&next, &visitor).await?;
 

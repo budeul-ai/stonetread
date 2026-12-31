@@ -44,7 +44,13 @@ async fn request(
         .queue(Reply::call("register__receive", json!({"loan":PRIVATE})));
     let agent = if child { "lead" } else { "desk" };
     let root = rt
-        .start_task(&app.thread, agent, reader, "ask", "Check the loan")
+        .start_task(stonetread::TaskRequest::new(
+            &app.thread,
+            agent,
+            reader,
+            "ask",
+            "Check the loan",
+        ))
         .await?;
     let approval = timeout(WAIT, root.wait_for_questions(owner))
         .await??
@@ -208,7 +214,13 @@ async fn an_ordinary_cross_owner_retry_can_also_be_checked_without_resending() -
     app.model
         .queue(Reply::call("kiosk__receive", json!({"loan":PRIVATE})));
     let task = runtime
-        .start_task(&app.thread, "desk", &reader, "audit", "Check")
+        .start_task(stonetread::TaskRequest::new(
+            &app.thread,
+            "desk",
+            &reader,
+            "audit",
+            "Check",
+        ))
         .await?;
     let q = app.question(&task, QuestionKind::Approval).await?;
     runtime

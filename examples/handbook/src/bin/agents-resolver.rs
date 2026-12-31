@@ -1,5 +1,6 @@
 use stonetread::prelude::*;
 use stonetread::testing::ScriptedProvider;
+use stonetread::{AgentResolver, ErrorCode, Outcome, ResolveError, RunStart, callbacks::BoxFuture};
 
 struct Writers;
 

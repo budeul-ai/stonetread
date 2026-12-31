@@ -76,7 +76,7 @@ async fn another_agents_run_queues_behind_the_running_run() {
 #[tokio::test]
 async fn dropping_a_start_in_flight_leaves_room_for_the_stored_request() {
     let h = Setup::new(1)
-        .settings(|settings| settings.max_concurrent_runs = 1)
+        .settings(|settings| settings.worker.max_concurrent_runs = 1)
         .memory()
         .await;
     let store_call = h.a().store.hold_next("start_run");
@@ -585,7 +585,7 @@ async fn begin_step_without_merging_leaves_the_boundary_without_input() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_engine_starts_at_most_max_concurrent_runs() {
     let h = Setup::new(2)
-        .engine_settings(0, |settings| settings.max_concurrent_runs = 1)
+        .engine_settings(0, |settings| settings.worker.max_concurrent_runs = 1)
         .memory()
         .await;
     let (t1, t2) = (thread("t1"), thread("t2"));

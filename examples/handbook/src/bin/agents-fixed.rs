@@ -1,5 +1,6 @@
 use stonetread::prelude::*;
 use stonetread::testing::ScriptedProvider;
+use stonetread::{Outcome, PermissionMode};
 
 /// 팀별로 회의록을 공개한다.
 #[tool(approval(remember = "publish:{team}"))]

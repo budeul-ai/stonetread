@@ -18,6 +18,7 @@ use crate::settings::{WRITE_JOBS, WRITE_RETRY_WAITS};
 #[derive(Clone)]
 pub(crate) struct Jobs {
     pub(super) store: Arc<dyn Store>,
+    pub(super) reads: crate::body::StoreReads,
     pub(super) translator: Arc<dyn EventTranslator>,
     health: Arc<Health>,
     freeze: Freeze,
@@ -40,13 +41,14 @@ impl Jobs {
         settings: &crate::settings::EngineSettings,
     ) -> Self {
         Self {
+            reads: crate::body::StoreReads::new(store.clone()),
             store,
             translator,
             health,
             freeze,
             permits: Arc::new(Semaphore::new(WRITE_JOBS)),
-            write_timeout: settings.store_write_timeout,
-            retry_for: settings.store_retry_for,
+            write_timeout: settings.worker.store_write_timeout,
+            retry_for: settings.worker.store_retry_for,
             unresponsive: CancellationToken::new(),
             activity: Arc::default(),
             stop: CancellationToken::new(),

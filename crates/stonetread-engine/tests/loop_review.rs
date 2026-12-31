@@ -187,7 +187,7 @@ async fn an_idempotent_retry_is_refused_when_the_schema_changed() {
         .then_call("t", json!({}))
         .then_text("바뀌었네요");
     let h = Setup::new(2)
-        .settings(|settings| settings.max_attempts = 1)
+        .settings(|settings| settings.worker.max_attempts = 1)
         .agents(Parts::new(&model).resolver(resolver.clone()))
         .memory()
         .await;
@@ -572,7 +572,7 @@ async fn tool_tasks_end_with_their_body() {
     let model = ScriptedProvider::new().then_call("t", json!({}));
     let h = Setup::new(1)
         .agents(Parts::new(&model).agent(agent("a").tool(tool).build().unwrap()))
-        .settings(|settings| settings.shutdown_timeout = Duration::from_millis(50))
+        .settings(|settings| settings.worker.shutdown_timeout = Duration::from_millis(50))
         .memory()
         .await;
     let t = thread("t");
@@ -1186,7 +1186,7 @@ async fn a_carried_calls_question_names_the_calls_requester() {
         .then_call("plan", json!({}))
         .then_text("물었습니다");
     let h = Setup::new(2)
-        .settings(|settings| settings.max_attempts = 1)
+        .settings(|settings| settings.worker.max_attempts = 1)
         .agents(Parts::new(&model).agent(agent("a").tool(tool.idempotent()).build().unwrap()))
         .memory()
         .await;
@@ -1688,7 +1688,7 @@ async fn an_interrupt_and_its_card_carry_the_requesters_name(backend: Backend) {
     let (tool, _) = held("t", &hold);
     let model = ScriptedProvider::new().then_call("t", json!({}));
     let Some(h) = Setup::new(2)
-        .settings(|settings| settings.max_attempts = 1)
+        .settings(|settings| settings.worker.max_attempts = 1)
         .agents(Parts::new(&model).agent(agent("a").tool(tool.approval()).build().unwrap()))
         .on(backend)
         .await

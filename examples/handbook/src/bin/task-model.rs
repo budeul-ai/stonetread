@@ -5,6 +5,7 @@ use stonetread::ModelProvider;
 use stonetread::model::{ModelError, ModelRequest, ModelStream, ModelToolContext};
 use stonetread::prelude::*;
 use stonetread::testing::ScriptedProvider;
+use stonetread::{Outcome, callbacks::BoxFuture};
 
 struct Inventory {
     ordinary: ScriptedProvider,
@@ -58,7 +59,13 @@ async fn main() -> anyhow::Result<()> {
         .await?;
     ensure!(run.wait().await?.outcome == Outcome::Succeeded);
     let task = runtime
-        .start_task(&room, "desk", &owner, "inventory-1", question)
+        .start_task(TaskRequest::new(
+            &room,
+            "desk",
+            &owner,
+            "inventory-1",
+            question,
+        ))
         .await?;
     ensure!(task.wait().await?.result.as_deref() == Some("Stock checked"));
     runtime.shutdown().await;

@@ -1,5 +1,6 @@
 use super::{
-    AgentIssue, AgentResources, AgentSpec, AgentSpecError, ModelRef, SpecResult, narrow::Narrowed,
+    AgentIssue, AgentResources, AgentSpec, AgentSpecError, ModelRef, SpecResult, ToolsetSelection,
+    narrow::Narrowed,
 };
 use crate::{
     Agent, AgentBuilder, Author, ContextSource, DataMap, Instruction, IntoTool, ModelParams,
@@ -21,20 +22,20 @@ type ToolsetProvider = Arc<
 >;
 
 /// A set of tools declared by one source in the definition.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub struct ToolSelection {
     /// Exact names, including expanded tool groups and explicit `set__member` names.
     pub tools: BTreeSet<String>,
-    /// `None` selects the full registered set. `Some(empty)` selects no members.
-    pub members: BTreeMap<String, Option<BTreeSet<String>>>,
+    /// A missing entry is distinct from selecting zero members.
+    pub members: BTreeMap<String, ToolsetSelection>,
 }
 
 /// The union and origins of the tools selected by an agent definition.
 /// This describes requirements before runtime layers and authorization.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub struct ToolRequirements {
     /// The same resolved resources as [`AgentCatalog::check`].
-    pub uses: AgentResources,
+    pub resources: AgentResources,
     /// Tools declared directly by the agent.
     pub defaults: ToolSelection,
     /// Contributions by registered skill name, including preloaded skills.
@@ -138,8 +139,7 @@ struct Entries {
     tools: BTreeMap<String, Vec<Tool>>,
     sets: BTreeMap<String, Connection>,
     skills: BTreeMap<String, SkillToolset>,
-    candidates: BTreeMap<String, Tool>,
-    sources: BTreeMap<String, Set>,
+    skill_only: BTreeSet<String>,
     models: BTreeMap<String, ModelRef>,
 }
 /// Implementations that an agent definition can select by name.
@@ -180,34 +180,21 @@ impl AgentCatalogBuilder {
     pub fn tool_group(self, group: ToolGroup) -> Self {
         self.register_tools(group.namespace().to_owned(), group.into_tools())
     }
-    pub fn skill_tool(mut self, t: impl IntoTool) -> Self {
-        let t = t.into_tool();
-        let name = t.name().to_owned();
-        let duplicate = self.entries.candidates.insert(name.clone(), t).is_some();
-        self.registered(name, duplicate);
+    /// Reject drafts selecting this tool, group or toolset as a default.
+    /// A Skill may still reference its exact model-facing names.
+    pub fn skill_only(mut self, name: impl Into<String>) -> Self {
+        self.entries.skill_only.insert(name.into());
         self
     }
-    pub fn skill_toolset_source(mut self, s: impl Toolset) -> Self {
-        let name = s.name().to_owned();
-        let duplicate = self
-            .entries
-            .sources
-            .insert(name.clone(), Arc::new(s))
-            .is_some();
-        self.registered(name, duplicate);
-        self
-    }
-    pub fn skill(self, s: Skill) -> Self {
-        self.skill_toolset(SkillToolset::new(s))
-    }
-    pub fn skills(self, ss: impl IntoIterator<Item = Skill>) -> Self {
-        ss.into_iter().fold(self, Self::skill)
-    }
-    pub fn skill_toolset(mut self, s: SkillToolset) -> Self {
-        let key = s.skill().name().to_owned();
-        let duplicate = self.entries.skills.insert(key.clone(), s).is_some();
+    pub fn skill(mut self, skill: impl Into<SkillToolset>) -> Self {
+        let binding = skill.into();
+        let key = binding.skill().name().to_owned();
+        let duplicate = self.entries.skills.insert(key.clone(), binding).is_some();
         self.registered(key, duplicate);
         self
+    }
+    pub fn skills<T: Into<SkillToolset>>(self, skills: impl IntoIterator<Item = T>) -> Self {
+        skills.into_iter().fold(self, Self::skill)
     }
     fn set(mut self, key: String, set: Connection) -> Self {
         let duplicate = self.entries.sets.insert(key.clone(), set).is_some();
@@ -258,25 +245,31 @@ impl AgentCatalogBuilder {
         self
     }
     pub fn build(mut self) -> SpecResult<AgentCatalog> {
-        for key in self.entries.sets.keys().chain(self.entries.sources.keys()) {
-            if crate::check_toolset_name(key).is_err()
-                || self.entries.sets.contains_key(key) && self.entries.sources.contains_key(key)
-            {
+        for key in &self.entries.skill_only {
+            if self.entries.tools.contains_key(key) == self.entries.sets.contains_key(key) {
+                self.errors.push(AgentIssue {
+                    path: key.clone(),
+                    code: "INVALID_REGISTRATION".into(),
+                    message: "unknown or ambiguous skill-only registration".into(),
+                });
+            }
+        }
+        for key in self.entries.sets.keys() {
+            if crate::check_toolset_name(key).is_err() {
                 self.errors.push(AgentIssue {
                     path: key.clone(),
                     code: "INVALID_TOOLSET".into(),
-                    message: "invalid or conflicting toolset name".into(),
+                    message: "invalid toolset name".into(),
                 });
             }
         }
         let mut names = BTreeSet::new();
         for t in self.entries.tools.values().flatten() {
-            if self.entries.candidates.contains_key(t.name()) || !names.insert(t.name()) {
+            if !names.insert(t.name()) {
                 self.errors.push(AgentIssue {
                     path: t.name().into(),
                     code: "DUPLICATE_TOOL".into(),
-                    message: "member appears in multiple registrations or in the skill-only pool"
-                        .into(),
+                    message: "member appears in multiple registrations".into(),
                 });
             }
         }
@@ -310,7 +303,8 @@ impl AgentCatalog {
     }
     /// List registered names without calling providers or revealing endpoints or secrets.
     /// A `toolsets` entry has `connector: true` for a per-run provider and `false` for a
-    /// shared toolset. The app filters this list before publication.
+    /// shared toolset. Entries with `skill_only: true` are unavailable as defaults.
+    /// The app filters this list before publication.
     #[must_use]
     pub fn inventory(&self) -> Value {
         let entries = &self.0;
@@ -331,7 +325,7 @@ impl AgentCatalog {
                         })
                     })
                     .collect::<Vec<_>>();
-                json!({"name": name, "members": members})
+                json!({"name": name, "members": members, "skill_only": entries.skill_only.contains(name)})
             })
             .collect::<Vec<_>>();
         let skills = entries
@@ -351,11 +345,12 @@ impl AgentCatalog {
         let sets = entries
             .sets
             .iter()
-            .map(|(name, connection)| match connection {
-                Connection::Shared(set) => {
-                    json!({"name":name,"connector":false,"policy":set.declared_policy()})
+            .map(|(name, connection)| {
+                let restricted = entries.skill_only.contains(name);
+                match connection {
+                    Connection::Shared(set) => json!({"name":name,"connector":false,"skill_only":restricted,"policy":set.declared_policy()}),
+                    Connection::Dynamic(_) => json!({"name":name,"connector":true,"skill_only":restricted}),
                 }
-                Connection::Dynamic(_) => json!({"name":name,"connector":true}),
             })
             .collect::<Vec<_>>();
         json!({"tools": tools, "skills": skills, "toolsets": sets, "models": entries.models})
@@ -374,7 +369,7 @@ impl AgentCatalog {
         };
         for (i, r) in s.tools.iter().enumerate() {
             check(
-                self.0.tools.contains_key(r.name()),
+                self.0.tools.contains_key(r.name()) && !self.0.skill_only.contains(r.name()),
                 format!("tools[{i}]"),
                 "UNKNOWN_TOOL",
                 r.name(),
@@ -392,7 +387,7 @@ impl AgentCatalog {
         for (i, r) in s.toolsets.iter().enumerate() {
             let set = self.0.sets.get(r.name());
             check(
-                set.is_some(),
+                set.is_some() && !self.0.skill_only.contains(r.name()),
                 format!("toolsets[{i}]"),
                 "UNKNOWN_TOOLSET",
                 r.name(),
@@ -451,7 +446,7 @@ impl AgentCatalog {
         Ok((
             builder,
             ToolRequirements {
-                uses,
+                resources: uses,
                 defaults: origins.defaults,
                 by_skill: origins.by_skill,
             },
@@ -478,12 +473,12 @@ impl AgentCatalog {
         let ModelRef::Named { provider, name } = &model else {
             return Err(AgentSpecError::invalid("unknown alias"));
         };
-        let mut uses = s.uses();
+        let mut uses = s.declared_resources();
         let mut b = Agent::builder(s.key.clone())
             .instructions(&s.instructions)
             .model(format!("{provider}:{name}"))
             .params((&s.params).into());
-        uses.model = model;
+        uses.model = Some(model);
         uses.tools.clear();
         if let Some(n) = &s.name {
             b = b.name(n);
@@ -497,12 +492,60 @@ impl AgentCatalog {
         for (name, n) in &s.tool_call_limits {
             b = b.tool_call_limit(name, *n);
         }
-        b = self.bind_tools(s, b, &mut uses, runtime)?;
+        b = self.bind_tools(s, b, &mut uses)?;
         if let Some(sources) = &mut origins {
             sources.defaults.tools.clone_from(&uses.tools);
             sources.defaults.members.clone_from(&uses.members);
         }
         b = self.bind_skills(s, b, &mut uses, origins.as_deref_mut());
+        b = self.bind_toolsets(s, b, &mut uses, origins)?;
+        validate_limits(s, &uses)?;
+        for r in &s.subagents {
+            let mut child = Subagent::new(r.key.clone())
+                .description(r.description.as_deref().unwrap_or(r.key.as_str()))
+                .context(r.context);
+            if let Some(duration) = r.duration()? {
+                child = child.timeout(duration);
+            }
+            b = b.subagent(child);
+        }
+        let agent = b.clone().build().map_err(AgentSpecError::invalid)?;
+        for set in agent.toolsets() {
+            if b.skill_sources().contains_key(set.name())
+                && agent
+                    .skill_toolsets()
+                    .iter()
+                    .any(|binding| binding.toolset_names().any(|name| name == set.name()))
+            {
+                // A whole toolset bound to a skill must not supply a second
+                // implementation for another skill's dynamic member.
+                return Err(AgentSpecError::one(
+                    "skills",
+                    "DUPLICATE_TOOLSET",
+                    set.name(),
+                ));
+            }
+            if let Some(account) = set.account() {
+                uses.connections.insert(set.name().into(), account.into());
+            }
+            if set.requires_approval() {
+                uses.approval_required.insert(format!("{}__*", set.name()));
+            }
+        }
+        for t in agent.tools() {
+            check_local(t, runtime)?;
+            uses.include_local(t);
+        }
+        Ok((b, uses))
+    }
+
+    fn bind_toolsets(
+        &self,
+        s: &AgentSpec,
+        mut b: AgentBuilder,
+        uses: &mut AgentResources,
+        mut origins: Option<&mut Origins>,
+    ) -> SpecResult<AgentBuilder> {
         for (i, r) in s.toolsets.iter().enumerate() {
             let mixed = b.skill_sources().contains_key(r.name());
             let members = r.options().and_then(|v| v.tools.as_ref());
@@ -539,39 +582,11 @@ impl AgentCatalog {
                 }
             }
             if let Connection::Shared(set) = &self.0.sets[r.name()] {
-                b = b.toolset(narrow(set.clone(), r));
+                let bound = narrow(set.clone(), r, &b);
+                b = b.toolset(bound);
             }
         }
-        validate_limits(s, &uses)?;
-        for r in &s.subagents {
-            let mut child = Subagent::new(r.key.clone())
-                .description(r.description.as_deref().unwrap_or(r.key.as_str()))
-                .context(r.context);
-            if let Some(duration) = r.duration()? {
-                child = child.timeout(duration);
-            }
-            b = b.subagent(child);
-        }
-        let agent = b.clone().build().map_err(AgentSpecError::invalid)?;
-        for set in agent.toolsets() {
-            if b.skill_sources().contains_key(set.name()) && self.0.sets.contains_key(set.name()) {
-                // A whole toolset bound to a skill must not supply a second
-                // implementation for another skill's dynamic member.
-                return Err(AgentSpecError::one(
-                    "skills",
-                    "DUPLICATE_TOOLSET",
-                    set.name(),
-                ));
-            }
-            if let Some(account) = set.account() {
-                uses.accounts.insert(account.into());
-                uses.connections.insert(set.name().into(), account.into());
-            }
-        }
-        for t in agent.tools() {
-            check_local(t, runtime)?;
-        }
-        Ok((b, uses))
+        Ok(b)
     }
 
     fn bind_tools(
@@ -579,7 +594,6 @@ impl AgentCatalog {
         s: &AgentSpec,
         mut b: AgentBuilder,
         uses: &mut AgentResources,
-        runtime: Option<(&DataMap, bool)>,
     ) -> SpecResult<AgentBuilder> {
         for (i, r) in s.tools.iter().enumerate() {
             let approval = r.options().is_some_and(|o| o.approval);
@@ -594,7 +608,6 @@ impl AgentCatalog {
                         t.name(),
                     ));
                 }
-                check_local(t, runtime)?;
                 b = b.tool(if approval {
                     uses.approval_required.insert(t.name().into());
                     t.clone().require_approval()
@@ -613,7 +626,7 @@ impl AgentCatalog {
         uses: &mut AgentResources,
         mut origins: Option<&mut Origins>,
     ) -> AgentBuilder {
-        let mut candidates = BTreeSet::new();
+        let mut selected = uses.tools.clone();
         for r in &s.skills {
             let mut binding = self.0.skills[r.name()].clone();
             if r.options().is_some_and(|o| o.preload) {
@@ -627,54 +640,57 @@ impl AgentCatalog {
                 selected
                     .tools
                     .extend(binding.tool_names().map(str::to_owned));
-                selected
-                    .members
-                    .extend(binding.toolset_names().map(|n| (n.into(), None)));
+                selected.members.extend(
+                    binding
+                        .toolset_names()
+                        .map(|n| (n.into(), ToolsetSelection::All)),
+                );
                 selected
             });
             for name in binding.toolset_names() {
-                uses.members.insert(name.into(), None);
+                uses.members.insert(name.into(), ToolsetSelection::All);
             }
             uses.tools.extend(binding.tool_names().map(str::to_owned));
-            uses.toolsets
-                .extend(binding.toolset_names().map(str::to_owned));
             for name in binding.skill().tool_refs() {
-                if let Some(t) = self.0.candidates.get(name) {
-                    if candidates.insert(name.clone()) {
-                        b = b.skill_tool(t.clone());
+                if let Some(t) = self
+                    .0
+                    .tools
+                    .values()
+                    .flatten()
+                    .find(|tool| tool.name() == name)
+                {
+                    if selected.insert(name.clone()) {
+                        b = b.tool(t.clone()).skill_only(name);
                     }
                 } else if let Some((prefix, member)) = crate::split_toolset_tool(name)
-                    && (self.0.sources.contains_key(prefix)
-                        || matches!(self.0.sets.get(prefix), Some(Connection::Dynamic(_))))
+                    && let Some(set) = self.0.sets.get(prefix)
                 {
-                    uses.toolsets.insert(prefix.into());
                     // Record a member only after resolving it to a source. A local
                     // candidate may itself have a double underscore in its name.
                     for members in std::iter::once(&mut uses.members)
                         .chain(source.as_mut().map(|s| &mut s.members))
                     {
-                        if let Some(names) = members
+                        members
                             .entry(prefix.into())
-                            .or_insert_with(|| Some(BTreeSet::new()))
-                        {
-                            names.insert(member.into());
-                        }
+                            .or_insert_with(|| ToolsetSelection::Selected(BTreeSet::new()))
+                            .select(member);
                     }
-                    if let Some(src) = self.0.sources.get(prefix) {
-                        if !b.skill_sources().contains_key(prefix) {
-                            b = b.skill_toolset_source(src.clone());
-                        }
-                    } else {
-                        b.reserve_skill_source(prefix).insert(member.to_owned());
+                    if let Connection::Shared(source) = set
+                        && !b.skill_sources().contains_key(prefix)
+                        && !s.toolsets.iter().any(|r| r.name() == prefix)
+                    {
+                        b = b.toolset(source.clone());
                     }
+                    b.reserve_skill_source(prefix).insert(member.to_owned());
                 }
             }
-            b = b.skill_toolset(binding);
+            b = b.skill(binding);
         }
         b
     }
 
-    pub async fn assemble(
+    /// Advanced assembly for custom resolvers that manage their own pre-connection checks.
+    pub async fn assemble_for_resolver(
         &self,
         s: &AgentSpec,
         start: &RunStart,
@@ -736,28 +752,28 @@ impl AgentCatalog {
             })
         });
         for (set, reference) in try_join_all(pending).await?.into_iter().flatten() {
-            b = match reference {
-                Some(r) => {
-                    let mut bound = narrow(set, r);
-                    if let Some(members) = b.skill_sources().get(r.name()) {
-                        bound.additional.clone_from(members);
-                    }
-                    b.toolset(bound)
-                }
-                None => b.toolset(set),
-            };
+            if let Some(reference) = reference {
+                let bound = narrow(set, reference, &b);
+                b = b.toolset(bound);
+            } else {
+                b = b.toolset(set);
+            }
         }
         Ok(b)
     }
 }
-fn narrow(inner: Set, r: &super::Reference<super::ToolsetRef>) -> Narrowed {
+fn narrow(inner: Set, r: &super::Reference<super::ToolsetRef>, builder: &AgentBuilder) -> Narrowed {
     Narrowed {
         inner,
         members: r
             .options()
             .and_then(|o| o.tools.as_ref())
             .map(|ts| ts.iter().cloned().collect()),
-        additional: BTreeSet::new(),
+        additional: builder
+            .skill_sources()
+            .get(r.name())
+            .cloned()
+            .unwrap_or_default(),
         approval: r.options().is_some_and(|o| o.approval),
     }
 }
@@ -783,8 +799,9 @@ fn check_local(t: &Tool, runtime: Option<(&DataMap, bool)>) -> SpecResult<()> {
 
 fn validate_limits(s: &AgentSpec, uses: &AgentResources) -> SpecResult<()> {
     for name in s.tool_call_limits.keys() {
-        let remote = crate::split_toolset_tool(name)
-            .is_some_and(|(prefix, _)| matches!(uses.members.get(prefix), Some(None)));
+        let remote = crate::split_toolset_tool(name).is_some_and(|(prefix, _)| {
+            matches!(uses.members.get(prefix), Some(ToolsetSelection::All))
+        });
         let builtin = (matches!(name.as_str(), "read_skill" | "read_skill_file")
             && !s.skills.is_empty())
             || (name == "delegate_task" && !s.subagents.is_empty());

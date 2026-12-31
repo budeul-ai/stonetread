@@ -14,6 +14,7 @@ use stonetread::{
     Ask, RememberOffer, ToolCallStatus, Toolset, ToolsetCall, ToolsetCallError, ToolsetListing,
     ToolsetOutput, ToolsetTool,
 };
+use stonetread::{GrantQuery, Remember, RunStart, TaskStatus, callbacks::BoxFuture};
 use tokio::sync::Notify;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -142,13 +143,9 @@ async fn read(revoke: Revoke) -> anyhow::Result<()> {
         .await?;
     let options = TaskOptions::new().reuse_resource_grants(true);
     let first = runtime
-        .start_task_with(
-            &thread,
-            "guide",
-            &reader,
-            "visit-1",
-            "Show the map",
-            options.clone(),
+        .start_task(
+            TaskRequest::new(&thread, "guide", &reader, "visit-1", "Show the map")
+                .options(options.clone()),
         )
         .await?;
     let questions = first
@@ -172,13 +169,9 @@ async fn read(revoke: Revoke) -> anyhow::Result<()> {
     };
 
     let second = runtime
-        .start_task_with(
-            &thread,
-            "guide",
-            &reader,
-            "visit-2",
-            "Show the same map",
-            options,
+        .start_task(
+            TaskRequest::new(&thread, "guide", &reader, "visit-2", "Show the same map")
+                .options(options),
         )
         .await?;
     if revoke != Revoke::Never {

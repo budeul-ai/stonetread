@@ -39,19 +39,19 @@ fn tokens(usage: Usage) -> u64 {
 impl Budget {
     pub(crate) async fn load(owned: &OwnedRun) -> Result<Self, Exit> {
         let settings = &owned.settings;
-        if settings.operation_max_model_calls.is_none()
-            && settings.operation_max_tokens.is_none()
-            && settings.operation_timeout.is_none()
+        if settings.limits.operation_max_model_calls.is_none()
+            && settings.limits.operation_max_tokens.is_none()
+            && settings.limits.operation_timeout.is_none()
         {
             return Ok(Self::default());
         }
         let mut budget = Self {
-            calls_left: settings.operation_max_model_calls,
-            token_limit: settings.operation_max_tokens,
+            calls_left: settings.limits.operation_max_model_calls,
+            token_limit: settings.limits.operation_max_tokens,
             ..Self::default()
         };
         let records = history::runs(owned).await?;
-        if let Some(limit) = settings.operation_timeout {
+        if let Some(limit) = settings.limits.operation_timeout {
             let checking_at = Instant::now();
             let active = active_time(owned, &records).await?;
             budget.deadline = Some(checking_at + limit.saturating_sub(active));

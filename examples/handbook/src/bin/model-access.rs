@@ -9,6 +9,7 @@ use stonetread::ModelProvider;
 use stonetread::model::{ModelError, ModelRequest, ModelStream, ModelToolContext};
 use stonetread::prelude::*;
 use stonetread::testing::ScriptedProvider;
+use stonetread::{ErrorCode, Outcome, callbacks::BoxFuture};
 
 struct LoanDesk {
     reader: Author,

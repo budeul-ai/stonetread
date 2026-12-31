@@ -11,9 +11,13 @@ use stonetread::prelude::*;
 use stonetread::store::{MessageQuery, QuestionQuery, ToolCallQuery};
 use stonetread::testing::{Reply, ScriptedProvider};
 use stonetread::{
-    AllowedBy, ClockOffset, QuestionStatus, RetryTarget, Role, RuntimeBuilder, Store,
-    ToolCallStatus, ToolObservation, Toolset, ToolsetCall, ToolsetCallError, ToolsetListing,
-    ToolsetOutput, ToolsetTool, VerifiedToolObservation,
+    AllowedBy, ClockOffset, QuestionStatus, Role, RuntimeBuilder, Store, ToolCallStatus, Toolset,
+    ToolsetCall, ToolsetCallError, ToolsetListing, ToolsetOutput, ToolsetTool, store::RetryTarget,
+    store::ToolObservation, store::VerifiedToolObservation,
+};
+use stonetread::{
+    GrantQuery, PendingQuestion, QuestionKind, Remember, RunStart, TaskSnapshot, TaskStatus,
+    ToolCallId, ToolEffect, ToolOutcomeReason, callbacks::BoxFuture,
 };
 use tokio::time::timeout;
 
@@ -80,9 +84,15 @@ impl Fixture {
             .store(self.store.clone())
             .clock(self.clock.clone())
             .model_provider(self.model.clone())
-            .flush_interval(Duration::from_millis(2))
-            .operation_timeout(Duration::from_secs(300))
-            .question_timeout(Duration::from_secs(60))
+            .worker(stonetread::WorkerSettings {
+                flush_interval: Duration::from_millis(2),
+                ..stonetread::WorkerSettings::default()
+            })
+            .limits(stonetread::ExecutionLimits {
+                operation_timeout: Some(Duration::from_secs(300)),
+                question_timeout: Some(Duration::from_secs(60)),
+                ..stonetread::ExecutionLimits::default()
+            })
             .delegated_approvals(true)
             .agent(
                 Agent::builder("desk")
@@ -123,7 +133,13 @@ impl Fixture {
     ) -> Result<(TaskHandle, RetryTarget)> {
         self.model.queue(Reply::call(tool, json!({"loan":PRIVATE})));
         let task = rt
-            .start_task(&self.thread, "desk", &self.owner, key, "Check in")
+            .start_task(TaskRequest::new(
+                &self.thread,
+                "desk",
+                &self.owner,
+                key,
+                "Check in",
+            ))
             .await?;
         let approval = self.question(&task, QuestionKind::Approval).await?;
         assert!(task.retry_target(&self.owner, &approval).await?.is_none());
@@ -356,7 +372,7 @@ async fn a_pending_retry_survives_restart_and_yields_one_private_observation() -
             .await
             .is_err()
     );
-    let usage = next.task_usage(&app.thread, &id, owner).await?;
+    let usage = task.usage(owner).await?;
     let [made, attempt, report] = usage.run_ids.as_slice() else {
         anyhow::bail!("expected three turns")
     };
@@ -403,10 +419,7 @@ async fn a_pending_retry_survives_restart_and_yields_one_private_observation() -
     };
     assert_eq!(row.id, message);
     assert_eq!(row.content, FINAL);
-    assert_eq!(
-        reopened.task_usage(&app.thread, &id, owner).await?.run_ids,
-        usage.run_ids
-    );
+    assert_eq!(task.usage(owner).await?.run_ids, usage.run_ids);
     assert_eq!(app.calls.load(Ordering::SeqCst), 1);
     reopened.shutdown().await;
     app.model.assert_done();
@@ -644,13 +657,9 @@ async fn a_remembered_grant_is_not_a_one_time_owner_decision() -> Result<()> {
         app.model
             .queue(Reply::call("check_in", json!({"loan":PRIVATE})));
         let task = rt
-            .start_task_with(
-                &app.thread,
-                "desk",
-                &app.owner,
-                key,
-                "Return",
-                TaskOptions::new().reuse_thread_grants(true),
+            .start_task(
+                TaskRequest::new(&app.thread, "desk", &app.owner, key, "Return")
+                    .options(TaskOptions::new().reuse_thread_grants(true)),
             )
             .await?;
         if key == "remember" {
@@ -712,7 +721,13 @@ async fn closing_one_retry_in_a_batch_does_not_answer_or_resume_its_sibling() ->
         Reply::call("check_in", json!({"loan":"A"})).and_call("check_in", json!({"loan":"B"})),
     );
     let task = rt
-        .start_task(&app.thread, "desk", owner, "two", "Two returns")
+        .start_task(TaskRequest::new(
+            &app.thread,
+            "desk",
+            owner,
+            "two",
+            "Two returns",
+        ))
         .await?;
     let approvals = timeout(WAIT, task.wait_for_questions(owner))
         .await??
@@ -835,9 +850,8 @@ async fn a_followup_on_the_same_instance_cannot_read_the_previous_toolset_observ
     app.model.queue_for("lead", wait());
     app.model
         .queue(Reply::call("kiosk__receive", json!({"loan":PRIVATE})));
-    let root = rt
-        .start_task(&app.thread, "lead", owner, "visit", "Check the desk")
-        .await?;
+    let request = TaskRequest::new(&app.thread, "lead", owner, "visit", "Check the desk");
+    let root = rt.start_task(request).await?;
     let approval = timeout(WAIT, root.wait_for_questions(owner))
         .await??
         .context("child approval")?

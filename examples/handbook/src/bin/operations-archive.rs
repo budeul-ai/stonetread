@@ -1,3 +1,4 @@
+use stonetread::ErrorCode;
 use stonetread::prelude::*;
 use stonetread::testing::{Pause, Reply, ScriptedProvider};
 

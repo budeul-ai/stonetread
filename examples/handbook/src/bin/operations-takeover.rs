@@ -3,6 +3,7 @@ use std::{env, process, time::Duration};
 use stonetread::agui::Event;
 use stonetread::prelude::*;
 use stonetread::testing::{Pause, Reply, ScriptedProvider};
+use stonetread::{Outcome, Subscribe, store::MysqlStore};
 
 async fn worker(name: &str, model: ScriptedProvider) -> anyhow::Result<Runtime> {
     let url =
@@ -11,9 +12,12 @@ async fn worker(name: &str, model: ScriptedProvider) -> anyhow::Result<Runtime> 
     store.migrate().await?;
     Ok(Runtime::builder()
         .store(store)
-        .worker_name(name)
-        .lease_duration(Duration::from_secs(3))
-        .flush_interval(Duration::from_millis(50))
+        .worker(stonetread::WorkerSettings {
+            name: name.to_owned(),
+            lease_duration: Duration::from_secs(3),
+            flush_interval: Duration::from_millis(50),
+            ..stonetread::WorkerSettings::default()
+        })
         .agent(Agent::builder("writer").model("scripted").build()?)
         .model_provider(model)
         .build()

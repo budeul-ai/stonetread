@@ -1,5 +1,6 @@
 use stonetread::prelude::*;
 use stonetread::testing::ScriptedProvider;
+use stonetread::{Instruction, Outcome, RecentRuns};
 
 #[tokio::main]
 async fn main() -> stonetread::Result<()> {

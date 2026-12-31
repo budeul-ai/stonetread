@@ -11,7 +11,8 @@ from typing import Literal
 from fastapi import HTTPException
 from pydantic import BaseModel
 
-from stonetread import Answer, AnswerNotAllowedError
+from stonetread import Answer
+from stonetread.errors import AnswerNotAllowedError
 
 
 class AnswerBody(BaseModel):

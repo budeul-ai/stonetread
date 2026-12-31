@@ -1,4 +1,5 @@
 use serde_json::json;
+use stonetread::Outcome;
 use stonetread::prelude::*;
 use stonetread::testing::{Pause, Reply, ScriptedProvider};
 

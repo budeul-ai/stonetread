@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use serde_json::{Value, json};
 use stonetread::prelude::*;
 use stonetread::testing::tool_context;
+use stonetread::{ErrorCode, Remember};
 
 /// Counts the calls that reached a tool's body.
 #[derive(Default)]

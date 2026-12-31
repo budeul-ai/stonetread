@@ -1,6 +1,7 @@
 import asyncio
 
-from stonetread import Agent, DispatchPlan, MemoryStore, Message, Runtime
+from stonetread import Agent, MemoryStore, Message, Runtime
+from stonetread.dispatch import DispatchPlan
 from stonetread.testing import ScriptedProvider, Text
 
 

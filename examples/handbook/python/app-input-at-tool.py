@@ -1,6 +1,7 @@
 import asyncio
 
 from stonetread import (
+    WorkerSettings,
     Agent,
     Answer,
     MemoryStore,
@@ -56,7 +57,7 @@ async def main():
         model_providers=[provider],
         agents=[Agent("deployer", model="scripted", tools=[build, deploy, tools.ask_user()])],
         data={"building": building},
-        flush_interval=0.001,
+        worker=WorkerSettings(flush_interval=0.001),
     ) as runtime:
         run = await runtime.run(
             "t-1", "deployer", messages=[Message.user("릴리스 준비해서 배포해 줘", author="user:1")]

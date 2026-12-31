@@ -970,6 +970,10 @@ impl Tool {
         self
     }
 
+    pub(crate) fn requires_approval(&self) -> bool {
+        self.inner.approval.is_some()
+    }
+
     fn override_inherited(&mut self) {
         if self.inner.approval.as_ref().is_some_and(|a| a.inherited) {
             Arc::make_mut(&mut self.inner).approval = None;

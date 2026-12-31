@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use pyo3::prelude::*;
-use stonetread::{MemoryStore, MysqlStore};
+use stonetread::{MemoryStore, store::MysqlStore};
 use tokio::sync::OnceCell;
 
 use crate::errors::{self, Failure};
@@ -37,7 +37,7 @@ impl PyMemoryStore {
 
 /// The store on MySQL. It connects when the Runtime starts (or at `migrate()`), and keeps that
 /// pool for the Runtime: a constructor cannot await.
-#[pyclass(frozen, module = "stonetread", name = "MysqlStore")]
+#[pyclass(frozen, module = "stonetread.store", name = "MysqlStore")]
 pub(crate) struct PyMysqlStore {
     url: String,
     connected: Arc<OnceCell<MysqlStore>>,

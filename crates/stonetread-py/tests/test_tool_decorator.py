@@ -10,7 +10,7 @@ from typing import Any, Literal, Optional, TypedDict
 
 import pytest
 
-from stonetread import Agent, Answer, PermissionDecision, MemoryStore, Message, Runtime, Tool, ToolContext, ToolError, tool
+from stonetread import Agent, Answer, PermissionDecision, MemoryStore, Message, Runtime, Tool, ToolContext, ToolError, tool, WorkerSettings
 from stonetread.testing import Call, ScriptedProvider, Text, tool_context
 
 
@@ -74,7 +74,7 @@ async def decide(t: Tool, arguments: dict[str, Any]) -> tuple[str, str | None]:
         model_providers=[model],
         agents=[Agent("assistant", model="scripted", tools=[t])],
         data={"calls": []},
-        flush_interval=0.001,
+        worker=WorkerSettings(flush_interval=0.001),
     ) as runtime:
         result = await (await runtime.run("t-1", "assistant", messages=[Message.user("해 줘", author="user:1")])).wait()
         if result.outcome == "interrupted":
@@ -394,7 +394,7 @@ async def test_approval_shows_public_defaults_and_retains_raw_arguments(args: di
     model = ScriptedProvider([Call("archive", args), Text("done")])
     async with Runtime(
         store=MemoryStore(), model_providers=[model],
-        agents=[Agent("a", model="scripted", tools=[archive])], flush_interval=0.001,
+        agents=[Agent("a", model="scripted", tools=[archive])], worker=WorkerSettings(flush_interval=0.001),
     ) as rt:
         result = await (await rt.run("t", "a", requested_by="user:1")).wait()
         assert result.outcome == "interrupted" and not calls
@@ -728,7 +728,8 @@ async def test_approval_templates_use_published_values_and_preserve_the_prompt()
 
 
 def test_open_cannot_erase_an_approval_or_a_gate() -> None:
-    from stonetread import Approval, InvalidArgumentError
+    from stonetread import Approval
+    from stonetread.errors import InvalidArgumentError
 
     def share(team: str) -> str:
         """Create a report."""

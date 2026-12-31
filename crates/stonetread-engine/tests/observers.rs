@@ -121,7 +121,7 @@ async fn an_observer_is_given_up_after_its_retry_time() {
     let (log, _guard) = capture();
     let h = Setup::new(1)
         .observer("feed")
-        .settings(|settings| settings.observer_retry_for = Duration::from_mins(10))
+        .settings(|settings| settings.worker.observer_retry_for = Duration::from_mins(10))
         .memory()
         .await;
     let t = thread("t");

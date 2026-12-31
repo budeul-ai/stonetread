@@ -3,6 +3,7 @@
 use anyhow::{Context, Result, ensure};
 use std::sync::Arc;
 use stonetread::{Store, model::ChatMessage, prelude::*, testing::ScriptedProvider};
+use stonetread::{TaskStatus, definition::AgentStore, store::MysqlStore};
 
 struct Desk {
     store: Arc<dyn Store>,
@@ -62,37 +63,51 @@ impl Desk {
         let question = Message::user("Find the index").id("first");
         let options = || TaskOptions::new().skill("catalog").publish_result(true);
         let first = rt
-            .start_task_for_message(&east, "guide", &sam, question.clone(), options())
+            .start_task(
+                TaskRequest::for_message(&east, "guide", &sam, question.clone()).options(options()),
+            )
             .await?;
         ensure!(first.wait().await?.status == TaskStatus::Completed);
         let replay = rt
-            .start_task_for_message(&east, "guide", &sam, question.clone(), options())
+            .start_task(
+                TaskRequest::for_message(&east, "guide", &sam, question.clone()).options(options()),
+            )
             .await?;
         ensure!(first.id() == replay.id());
         ensure!(
-            rt.start_task_for_message(
-                &east,
-                "guide",
-                &sam,
-                Message::user("Different").id("first"),
-                options()
+            rt.start_task(
+                TaskRequest::for_message(
+                    &east,
+                    "guide",
+                    &sam,
+                    Message::user("Different").id("first")
+                )
+                .options(options())
             )
             .await
             .is_err()
         );
         let draft = rt
-            .start_task(&east, "guide", &sam, "internal", "Private note")
+            .start_task(TaskRequest::new(
+                &east,
+                "guide",
+                &sam,
+                "internal",
+                "Private note",
+            ))
             .await?;
         ensure!(draft.wait().await?.status == TaskStatus::Completed);
 
         let lee = Author::user("lee");
         ensure!(
-            rt.start_task_for_message(&east, "guide", &lee, question.clone(), options())
-                .await
-                .is_err()
+            rt.start_task(
+                TaskRequest::for_message(&east, "guide", &lee, question.clone()).options(options())
+            )
+            .await
+            .is_err()
         );
         let other = rt
-            .start_task_for_message(&west, "guide", &lee, question, options())
+            .start_task(TaskRequest::for_message(&west, "guide", &lee, question).options(options()))
             .await?;
         ensure!(other.wait().await?.status == TaskStatus::Completed);
         ensure!(first.id() != other.id());
@@ -112,13 +127,9 @@ impl Desk {
             .context("initial revision")?;
         ensure!(edition.spec == Some(original.spec) && edition.changed_by == editor.id());
         let second = rt
-            .start_task_with(
-                &east,
-                "guide",
-                &sam,
-                "second",
-                "Summarize",
-                TaskOptions::new().inherit_context(true).skill("summary"),
+            .start_task(
+                TaskRequest::new(&east, "guide", &sam, "second", "Summarize")
+                    .options(TaskOptions::new().inherit_context(true).skill("summary")),
             )
             .await?;
         ensure!(second.id() != first.id());
@@ -168,13 +179,9 @@ impl Desk {
             .context("original task")?;
         ensure!(old.wait().await?.result.as_deref() == Some("East: 101"));
         let ticket = rt
-            .start_task_with(
-                &east,
-                "guide",
-                &sam,
-                "ticket",
-                "Make a ticket",
-                TaskOptions::new().inherit_context(true).skill("ticket"),
+            .start_task(
+                TaskRequest::new(&east, "guide", &sam, "ticket", "Make a ticket")
+                    .options(TaskOptions::new().inherit_context(true).skill("ticket")),
             )
             .await?;
         ensure!(ticket.wait().await?.status == TaskStatus::Completed);

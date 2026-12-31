@@ -1,3 +1,4 @@
+use stonetread::definition::AgentDir;
 use stonetread::{prelude::*, testing::ScriptedProvider};
 
 /// 테스트용 서비스의 현재 상태를 확인한다.

@@ -126,7 +126,7 @@ let api = OpenAiCompatible::new("museum", url, "fixture")?.chat_options(options)
 - `json_model`로 지정한 정확한 모델만 `stream: false`를 보낸다. 이때 `Content-Type`이 없거나 비어 있어도 완전한 JSON 응답은 읽는다. 다른 형식을 명시한 응답은 거절한다.
 - `chat_options`에서 재시도를 사용하지 않으면 SSE 헤더를 확인한 시점에 스트림을 받는다. 첫 조각이 오기 전에도 취소할 수 있고 읽기 시간 제한이 적용된다. SSE에는 종료 사유가 필요하다. `[DONE]` 표시만 있거나 응답이 도중에 끊기면 호출을 완료하지 않는다. 두 형식 모두 `index`가 0인 선택지와 전체 사용량을 같은 `ModelEvent`로 전달한다.
 - 설정한 전송 경로에서는 재시도할 수 없는 HTTP 오류의 본문을 기다리지 않는다. `stop`과 도구 호출을 함께 받으면 오류로 처리한다. 입력·출력 토큰 수가 모두 명시된 경우에만 `Usage`를 전달한다. 명시적인 0은 유효하며 뒤에서 비어 있는 필드가 와도 앞의 보고를 유지한다.
-- 크기는 바이트 단위다. 첨부가 포함된 요청 JSON, 완성형 응답 JSON, 주석과 빈 줄을 합한 전체 SSE를 각각 제한한다. 세 한도의 기본값은 각각 `MAX_PAYLOAD_BYTES`이다. 연결은 기본 10초, 다음 읽기와 JSON 응답 전체는 각각 120초다. 긴 스트림의 전체 실행 시간은 `Runtime::builder().operation_timeout(...)`으로 제한한다.
+- 크기는 바이트 단위다. 첨부가 포함된 요청 JSON, 완성형 응답 JSON, 주석과 빈 줄을 합한 전체 SSE를 각각 제한한다. 세 한도의 기본값은 각각 `MAX_PAYLOAD_BYTES`이다. 연결은 기본 10초, 다음 읽기와 JSON 응답 전체는 각각 120초다. 긴 스트림의 전체 실행 시간은 `limits.operation_timeout`으로 제한한다.
 
 첨부 파일은 앱이 열람 권한을 확인한 뒤 전송할 때만 준비한다. `ChatContent::new(index)`의 위치는 도구 이력 필터링 전 원본 메시지 목록의 0부터 시작하는 순번이다. 일반 사용자 메시지만 선택할 수 있고, 기존 본문을 대체하므로 함께 보낼 설명도 `text`로 추가한다.
 
@@ -263,6 +263,7 @@ let agent = Agent::builder("converter")
 
 ```rust
 use stonetread::prelude::*;
+use stonetread::openai_responses;
 use stonetread::{ToolCapabilities, ToolLoading, ToolPolicy};
 
 let model_id = "gpt-5.4";

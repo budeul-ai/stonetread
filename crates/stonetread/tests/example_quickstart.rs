@@ -7,6 +7,7 @@ mod support;
 use serde_json::json;
 use support::within;
 
+use stonetread::Subscribe;
 use stonetread::prelude::*;
 use stonetread::testing::ScriptedProvider;
 

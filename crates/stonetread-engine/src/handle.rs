@@ -4,11 +4,11 @@
 use std::fmt;
 use std::sync::Arc;
 
+use crate::body::StoreReads;
 use stonetread_core::{
     Error, ExecutionScope, FinishedRun, Message, MessageQuery, Outcome, QuestionKind,
     QuestionQuery, QuestionRecord, QuestionStatus, Result, RunId, RunRecord, RunRef, RunResult,
-    RunStatus, RunsOn, Store, ToolCall, ToolCallQuery, ToolCallRecord, ToolCallStatus,
-    split_toolset_tool,
+    RunStatus, RunsOn, ToolCall, ToolCallQuery, ToolCallRecord, ToolCallStatus, split_toolset_tool,
 };
 
 use crate::engine::Inner;
@@ -52,6 +52,108 @@ impl RunHandle {
         }
     }
 
+    fn engine(&self) -> crate::Engine {
+        crate::Engine {
+            inner: self.inner.clone(),
+        }
+    }
+
+    /// Stop this run and close its open questions and waiting calls. A merged
+    /// handle stops the run it merged into, including its continuations.
+    pub async fn cancel(&self) -> Result<()> {
+        self.engine().cancel(&self.run_ref()).await
+    }
+
+    /// Answer only questions asked by this exact run. An answer to a
+    /// subagent may return its waiting parent. Authenticate the caller first.
+    pub async fn answer(
+        &self,
+        answers: impl IntoIterator<Item = stonetread_core::Answer>,
+        by: &stonetread_core::Author,
+    ) -> Result<Self> {
+        self.engine()
+            .answer_run(&self.run_ref(), answers.into_iter().collect(), by)
+            .await
+    }
+
+    /// Answer this exact run once per request key. Retry on the original
+    /// handle with the same request key, answers and authenticated caller.
+    /// Conversation runs share their thread's keys. Independent continuations
+    /// share keys only with their own standalone root.
+    pub async fn answer_once(
+        &self,
+        request_id: &str,
+        answers: impl IntoIterator<Item = stonetread_core::Answer>,
+        by: &stonetread_core::Author,
+    ) -> Result<()> {
+        self.engine()
+            .answer_run_once(
+                &self.run_ref(),
+                request_id,
+                answers.into_iter().collect(),
+                by,
+            )
+            .await
+    }
+
+    /// Withdraw this run's unstarted approval when host policy changes.
+    /// Use the original server-side question after checking host authority.
+    /// Returns true for an exact withdrawal or replay. A decision that won
+    /// the race still requires a fresh access check at tool dispatch.
+    pub async fn withdraw_approval(
+        &self,
+        expected: &stonetread_core::PendingQuestion,
+    ) -> Result<bool> {
+        self.engine()
+            .withdraw_approval(&self.run_ref(), expected)
+            .await
+    }
+
+    /// Read the plan that owns this conversation run, including a blocking continuation.
+    pub async fn dispatch(&self) -> Result<Option<crate::DispatchHandle>> {
+        let Some(thread) = self.conversation_id() else {
+            return Ok(None);
+        };
+        let row = crate::visibility::read_run(&self.inner.reads(), &self.run_ref()).await?;
+        let Some(id) = row.request.dispatch_id else {
+            return Ok(None);
+        };
+        self.engine().dispatch_handle(thread, id).await.map(Some)
+    }
+
+    /// Stored messages of a standalone root with their sequence numbers.
+    /// For conversations use the thread's history. Private host invocations
+    /// require an authenticated invocation lookup instead.
+    pub async fn messages(&self) -> Result<Vec<stonetread_core::StoredMessage>> {
+        let store = &self.inner.reads();
+        let run = &self.run_ref();
+        run.scope.validate()?;
+        run.run_id.validate()?;
+        // No authenticated viewer accompanies this API. Keep both the source
+        // and the continuation of a host invocation behind its owner view.
+        if run
+            .scope
+            .standalone_root()
+            .is_some_and(stonetread_core::ToolInvocation::is_root)
+        {
+            return Err(Error::run_not_found(&run.scope, &run.run_id));
+        }
+        if run.scope.standalone_root() != Some(&run.run_id) {
+            return Err(Error::invalid_argument(
+                "`RunHandle::messages` reads a standalone run's own messages; a conversation's are read with `stored_messages`",
+            ));
+        }
+        let record = store
+            .run(run)
+            .await?
+            .ok_or_else(|| Error::run_not_found(&run.scope, &run.run_id))?;
+        let messages = store
+            .messages(&MessageQuery::new(run.scope.clone()))
+            .await?;
+        store.ensure_visible(&record).await?;
+        Ok(messages)
+    }
+
     /// The conversation ID, or `None` for an independent execution.
     #[must_use]
     pub fn conversation_id(&self) -> Option<&stonetread_core::ThreadId> {
@@ -85,7 +187,7 @@ impl RunHandle {
     /// shut down.
     pub async fn current_status(&self) -> Result<RunStatus> {
         Ok(
-            crate::visibility::read_run(&*self.inner.store, &self.run_ref())
+            crate::visibility::read_run(&self.inner.reads(), &self.run_ref())
                 .await?
                 .status,
         )
@@ -120,17 +222,17 @@ impl RunHandle {
 }
 
 async fn observe(inner: &Inner, current: &RunRef) -> Result<Read> {
-    let store = inner.store.as_ref();
+    let store = &inner.reads();
     let record = store
         .run(current)
         .await?
         .ok_or_else(|| Error::run_not_found(&current.scope, &current.run_id))?;
     let state = follow(store, &record, inner.delegated_approvals).await?;
-    crate::visibility::ensure_run(store, &record).await?;
+    store.ensure_visible(&record).await?;
     Ok(state)
 }
 
-async fn follow(store: &dyn Store, record: &RunRecord, delegated_approvals: bool) -> Result<Read> {
+async fn follow(store: &StoreReads, record: &RunRecord, delegated_approvals: bool) -> Result<Read> {
     if crate::invocation::private_scope(&record.scope) {
         // A handle can be reopened with just a run ID. Never assemble a
         // private question, call, result or free-form error for this reader.
@@ -206,7 +308,7 @@ enum Read {
 /// The result of a finished run, as the store has it. A parked `delegate_task` call's question is
 /// the engine's to close, not something the application answers: it is not listed.
 async fn run_result(
-    store: &dyn Store,
+    store: &StoreReads,
     record: &RunRecord,
     mut pending: Vec<QuestionRecord>,
 ) -> Result<RunResult> {
@@ -249,7 +351,7 @@ enum Followed {
 /// an approval, an input), else wait while a sub-agent works, then the run that carries it on.
 /// Any other run is its own result.
 async fn carried_on_by(
-    store: &dyn Store,
+    store: &StoreReads,
     record: &RunRecord,
     questions: &[QuestionRecord],
 ) -> Result<Followed> {
@@ -305,7 +407,7 @@ async fn carried_on_by(
 
 /// A queued run has not produced any messages of its own. Only forward
 /// questions blocking the same agent and the same authenticated requester.
-async fn queued_interrupt(store: &dyn Store, record: &RunRecord) -> Result<Option<RunResult>> {
+async fn queued_interrupt(store: &StoreReads, record: &RunRecord) -> Result<Option<RunResult>> {
     let query = QuestionQuery::new(&record.scope)
         .agent(record.agent.clone())
         .kind(QuestionKind::Subagent)
@@ -329,7 +431,7 @@ async fn queued_interrupt(store: &dyn Store, record: &RunRecord) -> Result<Optio
 /// Return one answerable batch at a time. A child's complete chain shares
 /// its first run's scope. The ID of the current asking run can change.
 async fn child_questions(
-    store: &dyn Store,
+    store: &StoreReads,
     scope: &ExecutionScope,
     parked: Vec<&QuestionRecord>,
 ) -> Result<Option<Vec<stonetread_core::PendingQuestion>>> {
@@ -377,7 +479,7 @@ async fn child_questions(
 
 /// What an observer is given about a finished run.
 pub(crate) async fn finished_run(
-    store: &dyn Store,
+    store: &StoreReads,
     record: &RunRecord,
     stopped: bool,
 ) -> Result<FinishedRun> {
@@ -427,7 +529,7 @@ fn invocation_outcome(record: &RunRecord) -> Outcome {
 }
 
 /// Every pending question the run asked, blocking or not.
-async fn pending_questions(store: &dyn Store, record: &RunRecord) -> Result<Vec<QuestionRecord>> {
+async fn pending_questions(store: &StoreReads, record: &RunRecord) -> Result<Vec<QuestionRecord>> {
     store
         .questions(
             &QuestionQuery::new(&record.scope)
@@ -438,7 +540,7 @@ async fn pending_questions(store: &dyn Store, record: &RunRecord) -> Result<Vec<
         .await
 }
 
-async fn run_messages(store: &dyn Store, record: &RunRecord) -> Result<Vec<Message>> {
+async fn run_messages(store: &StoreReads, record: &RunRecord) -> Result<Vec<Message>> {
     Ok(store
         .messages(&MessageQuery::new(&record.scope).run(record.run_id.clone()))
         .await?

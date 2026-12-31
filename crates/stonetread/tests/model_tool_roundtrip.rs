@@ -7,6 +7,7 @@ use axum::{Json, Router, extract::State, http::header, routing::post};
 use serde_json::{Value, json};
 use stonetread::OpenAiCompatible;
 use stonetread::prelude::*;
+use stonetread::{ErrorCode, Outcome, Subscribe};
 use tokio::sync::mpsc;
 
 /// Returns the scheduled day for a synthetic issue.
@@ -208,7 +209,13 @@ async fn scheduler_addresses_are_absent_from_the_model_wire() -> anyhow::Result<
     let (runtime, server) = fixture(app).await?;
     let room = ThreadId::from("host-private-room");
     let task = runtime
-        .start_task(&room, "assistant", &Author::user("visitor"), "key", "Hi")
+        .start_task(stonetread::TaskRequest::new(
+            &room,
+            "assistant",
+            &Author::user("visitor"),
+            "key",
+            "Hi",
+        ))
         .await?;
     let done = support::within("single model response", task.wait()).await?;
     assert_eq!(done.result.as_deref(), Some("ok"));

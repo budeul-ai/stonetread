@@ -80,7 +80,7 @@ async def main():
         assert not await rt.grants()
         run = await rt.run("room", "writer", requested_by=by)
         [again] = (await run.wait()).interrupts
-        rejected = await rt.answer(run, [st.Answer.reject(again.id)], by=by)
+        rejected = await run.answer([st.Answer.reject(again.id)], by=by)
         assert (await rejected.wait()).text == "declined"
         assert saved == ["spring", "spring"]
     model.assert_done()

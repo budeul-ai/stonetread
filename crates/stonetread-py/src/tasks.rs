@@ -3,7 +3,8 @@
 use pyo3::prelude::*;
 use pyo3::types::{PyList, PyTuple};
 use stonetread::{
-    Collaboration, TaskEvent, TaskHandle, TaskInputKey, TaskInputReceipt, TaskSnapshot,
+    Collaboration, TaskHandle, TaskSnapshot, task::TaskEvent, task::TaskInputKey,
+    task::TaskInputReceipt,
 };
 
 use crate::convert::{self, Record};
@@ -108,6 +109,18 @@ impl PyTaskHandle {
     fn wait<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let task = self.inner.clone();
         errors::coroutine(py, async move { Ok(task.wait().await?) }, snapshot_to_py)
+    }
+
+    /// Return this requester's task and subtree totals after checking thread access.
+    #[pyo3(signature = (*, by))]
+    fn usage<'py>(&self, py: Python<'py>, by: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+        let task = self.inner.clone();
+        let by = convert::author(by, "by")?;
+        errors::coroutine(
+            py,
+            async move { Ok(task.usage(&by).await?) },
+            convert::task_usage_to_py,
+        )
     }
 
     /// Wait for visible questions in this task tree, or None when it finishes.

@@ -1,3 +1,4 @@
+use stonetread::Outcome;
 use stonetread::RunSummaryQuery;
 use stonetread::prelude::*;
 use stonetread::testing::ScriptedProvider;
@@ -69,7 +70,7 @@ async fn latest_decision_skips_a_deleted_meeting_before_purge() -> stonetread::R
     // 실제 앱에서는 Runtime::delete_thread가 표시와 정리를 연이어 수행한다.
     // 여기서는 두 단계 사이에 프로세스가 종료된 상황을 만든다.
     store
-        .delete_thread(&ExecutionScope::from(&removed), &|_| vec![])
+        .delete_thread(&stonetread::ExecutionScope::from(&removed), &|_| vec![])
         .await?;
     let visible = runtime.run_summaries(latest.clone()).await?;
     assert_eq!(visible.len(), 1);

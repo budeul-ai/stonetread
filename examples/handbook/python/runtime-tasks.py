@@ -1,7 +1,7 @@
 """두 질문을 나란히 처리하고, 공개한 최종 답을 세 번째 질문에서 확인한다."""
 import asyncio
 
-from stonetread import Agent, Collaboration, MemoryStore, Message, Runtime
+from stonetread import Agent, Collaboration, MemoryStore, Message, Runtime, WorkerSettings
 from stonetread.testing import Pause, Reply, ScriptedProvider, Text
 
 
@@ -18,15 +18,15 @@ async def main() -> None:
     ])
     agent = Agent("office", model="scripted", collaboration=Collaboration())
     async with asyncio.timeout(15), Runtime(
-        store=MemoryStore(), agents=[agent], model_providers=[model], max_concurrent_runs=2,
+        store=MemoryStore(), agents=[agent], model_providers=[model], worker=WorkerSettings(max_concurrent_runs=2),
     ) as rt:
         await rt.append(thread, [Message.user("팀 회의 준비", author=owner)])
-        a = await rt.start_task_for_message(
+        a = await rt.start_task(
             thread, "office", pine, by=owner, inherit_context=True, publish_result=True,
         )
         try:
             await pause.entered()
-            b = await rt.start_task_for_message(
+            b = await rt.start_task(
                 thread, "office", maple, by=owner, inherit_context=True,
             )
             # B의 답은 검토 후 공유한다. 그동안 A에만 추가 지시를 보낸다.
@@ -47,8 +47,8 @@ async def main() -> None:
         first, second = await rt.wait_tasks(thread, [a, b], by=owner)
         assert first.instance_id != second.instance_id
         assert [first.id, second.id] == [a.id, b.id]
-        a_runs = len((await rt.task_usage(thread, a.id, by=owner)).run_ids)
-        b_runs = len((await rt.task_usage(thread, b.id, by=owner)).run_ids)
+        a_runs = len((await a.usage(by=owner)).run_ids)
+        b_runs = len((await b.usage(by=owner)).run_ids)
         assert (a_runs, b_runs) == (2, 1)
         assert "팀 회의 준비" in model.requests[0].messages[0].text
         assert any("장비 두 자리 제외" in m.text for m in model.requests[2].messages)

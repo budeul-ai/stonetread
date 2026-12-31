@@ -1,0 +1,138 @@
+constructible_struct_adds_field field EngineSettings.limits
+constructible_struct_adds_field field EngineSettings.worker
+enum_missing enum stonetread::TaskAction
+enum_missing enum stonetread::prelude::TaskAction
+function_missing function stonetread::agent_resolver_fn
+function_missing function stonetread::context_source_fn
+function_missing function stonetread::prelude::agent_resolver_fn
+function_missing function stonetread::prelude::context_source_fn
+function_missing function stonetread::prelude::run_observer_fn
+function_missing function stonetread::prelude::shutdown_signal
+function_missing function stonetread::run_observer_fn
+inherent_method_missing stonetread::Runtime::agent_source
+inherent_method_missing stonetread::Runtime::answer_run
+inherent_method_missing stonetread::Runtime::answer_run_once
+inherent_method_missing stonetread::Runtime::cancel
+inherent_method_missing stonetread::Runtime::dispatch_for_run
+inherent_method_missing stonetread::Runtime::run_messages
+inherent_method_missing stonetread::Runtime::run_progress
+inherent_method_missing stonetread::Runtime::start_task_for_message
+inherent_method_missing stonetread::Runtime::start_task_with
+inherent_method_missing stonetread::Runtime::task_usage
+inherent_method_missing stonetread::Runtime::withdraw_approval
+inherent_method_missing stonetread::RuntimeBuilder::agent_layer
+inherent_method_missing stonetread::RuntimeBuilder::client_tool_timeout
+inherent_method_missing stonetread::RuntimeBuilder::flush_interval
+inherent_method_missing stonetread::RuntimeBuilder::hook_timeout
+inherent_method_missing stonetread::RuntimeBuilder::lease_duration
+inherent_method_missing stonetread::RuntimeBuilder::max_attempts
+inherent_method_missing stonetread::RuntimeBuilder::max_concurrent_runs
+inherent_method_missing stonetread::RuntimeBuilder::max_parallel_tools
+inherent_method_missing stonetread::RuntimeBuilder::max_subagents_per_step
+inherent_method_missing stonetread::RuntimeBuilder::observer_retry_for
+inherent_method_missing stonetread::RuntimeBuilder::operation_max_model_calls
+inherent_method_missing stonetread::RuntimeBuilder::operation_max_tokens
+inherent_method_missing stonetread::RuntimeBuilder::operation_timeout
+inherent_method_missing stonetread::RuntimeBuilder::question_timeout
+inherent_method_missing stonetread::RuntimeBuilder::shutdown_timeout
+inherent_method_missing stonetread::RuntimeBuilder::store_retry_for
+inherent_method_missing stonetread::RuntimeBuilder::store_write_timeout
+inherent_method_missing stonetread::RuntimeBuilder::subagent_timeout
+inherent_method_missing stonetread::RuntimeBuilder::tool_timeout
+inherent_method_missing stonetread::RuntimeBuilder::worker_name
+inherent_method_missing stonetread::prelude::Runtime::agent_source
+inherent_method_missing stonetread::prelude::Runtime::answer_run
+inherent_method_missing stonetread::prelude::Runtime::answer_run_once
+inherent_method_missing stonetread::prelude::Runtime::cancel
+inherent_method_missing stonetread::prelude::Runtime::dispatch_for_run
+inherent_method_missing stonetread::prelude::Runtime::run_messages
+inherent_method_missing stonetread::prelude::Runtime::run_progress
+inherent_method_missing stonetread::prelude::Runtime::start_task_for_message
+inherent_method_missing stonetread::prelude::Runtime::start_task_with
+inherent_method_missing stonetread::prelude::Runtime::task_usage
+inherent_method_missing stonetread::prelude::Runtime::withdraw_approval
+inherent_method_missing stonetread_core::AgentBuilder::skill_tool
+inherent_method_missing stonetread_core::AgentBuilder::skill_toolset
+inherent_method_missing stonetread_core::AgentBuilder::skill_toolset_source
+inherent_method_missing stonetread_core::AgentBuilder::skill_toolsets
+inherent_method_missing stonetread_core::agent::AgentBuilder::skill_tool
+inherent_method_missing stonetread_core::agent::AgentBuilder::skill_toolset
+inherent_method_missing stonetread_core::agent::AgentBuilder::skill_toolset_source
+inherent_method_missing stonetread_core::agent::AgentBuilder::skill_toolsets
+inherent_method_missing stonetread_core::definition::AgentCatalog::assemble
+inherent_method_missing stonetread_core::definition::AgentCatalogBuilder::skill_tool
+inherent_method_missing stonetread_core::definition::AgentCatalogBuilder::skill_toolset
+inherent_method_missing stonetread_core::definition::AgentCatalogBuilder::skill_toolset_source
+inherent_method_missing stonetread_core::definition::AgentSpec::uses
+inherent_method_missing stonetread_core::definition::CheckedAgent::uses
+inherent_method_missing stonetread_engine::Engine::answer_run
+inherent_method_missing stonetread_engine::Engine::answer_run_once
+inherent_method_missing stonetread_engine::Engine::run_progress
+inherent_method_missing stonetread_engine::Engine::start_task_for_message
+inherent_method_missing stonetread_engine::Engine::start_task_with
+inherent_method_missing stonetread_engine::Engine::store
+inherent_method_missing stonetread_engine::Engine::withdraw_approval
+method_parameter_count_changed stonetread::Runtime::start_task takes 5 parameters, but now takes 1 parameters
+method_parameter_count_changed stonetread::prelude::Runtime::start_task takes 5 parameters, but now takes 1 parameters
+method_parameter_count_changed stonetread_engine::Engine::start_task takes 5 parameters, but now takes 1 parameters
+method_requires_different_generic_type_params stonetread_core::definition::AgentCatalogBuilder::skills takes 1 generic types instead of 0,
+pub_module_level_const_missing MAX_OUTPUT_PAGE_SCAN
+pub_module_level_const_missing MAX_OUTPUT_PAGE_SCAN
+struct_missing struct stonetread::AgentDir
+struct_missing struct stonetread::JobContext
+struct_missing struct stonetread::JobError
+struct_missing struct stonetread::JobId
+struct_missing struct stonetread::JobQueue
+struct_missing struct stonetread::Jobs
+struct_missing struct stonetread::MessageCursor
+struct_missing struct stonetread::MessagePage
+struct_missing struct stonetread::OutputCursor
+struct_missing struct stonetread::OutputMessage
+struct_missing struct stonetread::OutputPage
+struct_missing struct stonetread::TaskDecision
+struct_missing struct stonetread::TaskGraph
+struct_missing struct stonetread::TaskNode
+struct_missing struct stonetread::TaskObservation
+struct_missing struct stonetread::TaskPlan
+struct_missing struct stonetread::TaskWatch
+struct_missing struct stonetread::prelude::AgentDir
+struct_missing struct stonetread::prelude::JobContext
+struct_missing struct stonetread::prelude::JobError
+struct_missing struct stonetread::prelude::JobId
+struct_missing struct stonetread::prelude::JobQueue
+struct_missing struct stonetread::prelude::Jobs
+struct_missing struct stonetread::prelude::MessageCursor
+struct_missing struct stonetread::prelude::MessagePage
+struct_missing struct stonetread::prelude::OutputCursor
+struct_missing struct stonetread::prelude::OutputMessage
+struct_missing struct stonetread::prelude::OutputPage
+struct_missing struct stonetread::prelude::SubagentRun
+struct_missing struct stonetread::prelude::TaskDecision
+struct_missing struct stonetread::prelude::TaskGraph
+struct_missing struct stonetread::prelude::TaskNode
+struct_missing struct stonetread::prelude::TaskObservation
+struct_missing struct stonetread::prelude::TaskPlan
+struct_missing struct stonetread::prelude::TaskWatch
+struct_missing struct stonetread_core::definition::AgentUses
+struct_pub_field_missing field client_tool_timeout of struct EngineSettings
+struct_pub_field_missing field flush_interval of struct EngineSettings
+struct_pub_field_missing field hook_timeout of struct EngineSettings
+struct_pub_field_missing field lease_duration of struct EngineSettings
+struct_pub_field_missing field max_attempts of struct EngineSettings
+struct_pub_field_missing field max_concurrent_runs of struct EngineSettings
+struct_pub_field_missing field max_parallel_tools of struct EngineSettings
+struct_pub_field_missing field max_subagents_per_step of struct EngineSettings
+struct_pub_field_missing field observer_retry_for of struct EngineSettings
+struct_pub_field_missing field operation_max_model_calls of struct EngineSettings
+struct_pub_field_missing field operation_max_tokens of struct EngineSettings
+struct_pub_field_missing field operation_timeout of struct EngineSettings
+struct_pub_field_missing field question_timeout of struct EngineSettings
+struct_pub_field_missing field shutdown_timeout of struct EngineSettings
+struct_pub_field_missing field store_retry_for of struct EngineSettings
+struct_pub_field_missing field store_write_timeout of struct EngineSettings
+struct_pub_field_missing field subagent_timeout of struct EngineSettings
+struct_pub_field_missing field tool_timeout of struct EngineSettings
+struct_pub_field_missing field worker_name of struct EngineSettings
+trait_method_missing method writable_store of trait AgentSource
+trait_missing trait stonetread::prelude::RunObserver
+trait_missing trait stonetread::prelude::TaskObserver

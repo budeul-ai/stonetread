@@ -10,10 +10,25 @@ from typing import Any
 import pytest
 
 from stonetread import (
-    Agent, AguiRunOptions, Author, Collaboration, InvalidArgumentError, InvalidIdError,
-    MemoryStore, Message, MysqlStore, OutputSpeed, RunUsage, Runtime, Skill, Subagent,
-    TaskUsage, ThreadUsage, Usage,
+    WorkerSettings,
+    Agent,
+    Author,
+    Collaboration,
+    MemoryStore,
+    Message,
+    OutputSpeed,
+    RunUsage,
+    RunRef,
+    Runtime,
+    Skill,
+    Subagent,
+    TaskUsage,
+    ThreadUsage,
+    Usage,
 )
+from stonetread.agui import AguiRunOptions
+from stonetread.errors import InvalidArgumentError, InvalidIdError
+from stonetread.store import MysqlStore
 from stonetread.testing import Call, Pause, Reply, ScriptedProvider, Text
 
 
@@ -34,7 +49,7 @@ async def tracked_admission(store: MemoryStore | MysqlStore) -> None:
     with pytest.raises(TypeError, match="skills"):
         AguiRunOptions(skills="brief")
     async with asyncio.timeout(10), Runtime(
-        store=store, model_providers=[model], agents=[agent], flush_interval=0.002,
+        store=store, model_providers=[model], agents=[agent], worker=WorkerSettings(flush_interval=0.002),
     ) as rt:
         with pytest.raises(InvalidArgumentError):
             await rt.accept_agui_with("other", "lead", request, by=owner, options=options)
@@ -45,7 +60,7 @@ async def tracked_admission(store: MemoryStore | MysqlStore) -> None:
         assert ids == ["client-run"]
         for body in (json.dumps(request), json.dumps(request).encode()):
             assert await rt.accept_agui_with("t", "lead", body, by=owner, options=options) == ids
-        result = await (await rt.run_handle("t", ids[0])).wait()
+        result = await (await rt.run_handle(RunRef("t", ids[0]))).wait()
         assert result.text == "Summary."
         for after, body in ((None, json.dumps(request)), (0, json.dumps(request).encode())):
             stream = await rt.respond_with("t", "lead", body, by=owner, after=after, options=options)
@@ -102,7 +117,7 @@ async def usage_report(store: MemoryStore | MysqlStore) -> None:
     lead = Agent("lead", model="scripted:lead", collaboration=Collaboration(),
                  subagents=[Subagent("worker", "Collect evidence.")])
     async with asyncio.timeout(30), Runtime(
-        store=store, model_providers=[model], flush_interval=0.002,
+        store=store, model_providers=[model], worker=WorkerSettings(flush_interval=0.002),
         agents=[lead, Agent("worker", model="scripted:worker")],
     ) as rt:
         run = await rt.run("t", "lead", messages=[Message.user("Private question", author=owner)])
@@ -124,14 +139,14 @@ async def usage_report(store: MemoryStore | MysqlStore) -> None:
             assert (await rt.thread_usage("t", by="user:lee")) == ThreadUsage("t", Usage(), False, (), ())
             for by, task_id in [("user:lee", root.id), (owner, "missing")]:
                 with pytest.raises(InvalidArgumentError):
-                    await rt.task_usage("t", task_id, by=by)
+                    await (await rt.task_handle("t", task_id)).usage(by=by)
         finally:
             pause.release()
         assert (await root.wait()).status == "completed"
         view = await rt.thread_usage("t", by=owner)
         assert not view.active and "Private" not in repr(view)
         assert view.usage == total([r.usage for r in view.runs if r.usage is not None])
-        report = await rt.task_usage("t", root.id, by=owner)
+        report = await root.usage(by=owner)
         assert isinstance(report, TaskUsage) and report in view.tasks
         [subtask] = [task for task in view.tasks if task.parent_id == root.id]
         assert worker.task_id == subtask.task_id and subtask.root_id == root.id

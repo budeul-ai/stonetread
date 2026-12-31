@@ -9,7 +9,8 @@ from typing import Any
 
 import pytest
 
-from stonetread import Agent, MemoryStore, Message, RunResult, Runtime, SkillNotFoundError
+from stonetread import Agent, MemoryStore, Message, RunResult, Runtime, WorkerSettings
+from stonetread.errors import SkillNotFoundError
 from stonetread import Skill as _Skill
 from stonetread.mcp import McpToolset
 from stonetread.testing import Call, ScriptedProvider, Text, run_start
@@ -39,7 +40,8 @@ async def skills_block_2(runtime: Runtime, thread: str, request: Any, me: User, 
 
 
 import pytest
-from stonetread import Agent, Answer, AnswerNotAllowedError, MemoryStore, Message, Runtime, Skill
+from stonetread import Agent, Answer, MemoryStore, Message, Runtime, Skill
+from stonetread.errors import AnswerNotAllowedError
 from stonetread.testing import Call, ScriptedToolset, ScriptedProvider, Text
 
 
@@ -61,7 +63,7 @@ async def test_toolset_tool_waits_for_approval():
         store=MemoryStore(),
         model_providers=[provider],
         agents=[Agent("notes", model="scripted", toolsets=[notion])],
-        flush_interval=0.001,
+        worker=WorkerSettings(flush_interval=0.001),
     ) as runtime:
         # 1. 승인 질문을 남기고 끝난다. toolset은 아직 불리지 않았다.
         run = await runtime.run("t-1", "notes", messages=[Message.user("회의록을 Notion에 올려 줘", author="user:minsu")])
@@ -92,7 +94,7 @@ async def test_model_reads_a_skill():
         store=MemoryStore(),
         model_providers=[provider],
         agents=[Agent("notes", model="scripted", skills=[skill])],
-        flush_interval=0.001,
+        worker=WorkerSettings(flush_interval=0.001),
     ) as runtime:
         run = await runtime.run("t-1", "notes", messages=[Message.user("방금 회의 정리해 줘", author="user:minsu")])
         await run.wait()
@@ -138,7 +140,7 @@ async def notes_agent(db: Db, inst: Instance) -> Agent:
 
 @asynccontextmanager
 async def notes_runtime(agent: Agent, model: ScriptedProvider) -> AsyncIterator[Runtime]:
-    async with Runtime(store=MemoryStore(), model_providers=[model], agents=[agent], flush_interval=0.001) as rt:
+    async with Runtime(store=MemoryStore(), model_providers=[model], agents=[agent], worker=WorkerSettings(flush_interval=0.001)) as rt:
         yield rt
     assert model.remaining == 0
     assert model.overdrawn == 0

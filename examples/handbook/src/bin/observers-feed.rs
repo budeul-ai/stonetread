@@ -3,6 +3,7 @@ use std::sync::Arc;
 use stonetread::prelude::*;
 use stonetread::testing::ScriptedProvider;
 use stonetread::testing::observers_delivered;
+use stonetread::{FinishedRun, ObserverError, Outcome, RunObserver, callbacks::BoxFuture};
 use tokio::sync::Mutex;
 
 #[derive(Clone, Default)]

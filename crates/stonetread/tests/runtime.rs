@@ -20,7 +20,11 @@ use stonetread::prelude::*;
 use stonetread::testing::{Pause, Reply, ScriptedProvider};
 use stonetread::{
     AllowedBy, ClockOffset, ModelProvider, Role, RunRef, RunSummaryQuery, RuntimeBuilder, Store,
-    ThreadUpdated,
+    agui::ThreadUpdated,
+};
+use stonetread::{
+    ContextPolicy, ErrorCode, ExecutionScope, FinishedRun, GrantQuery, ModelSpec, NewGrant,
+    ObserverError, Outcome, RunObserver, RunStatus, Subscribe,
 };
 use support::{approval_tool, builder, client_tool, request, scripted_agent, wait_until, within};
 
@@ -105,10 +109,13 @@ async fn the_builder_refuses_what_the_store_could_not_hold() {
     let cases: Vec<(&str, RuntimeBuilder)> = vec![
         ("model_provider", base().model_provider(named(65))),
         (
-            "worker_name",
+            "worker.name",
             base()
                 .model_provider(provider.clone())
-                .worker_name("w".repeat(129)),
+                .worker(stonetread::WorkerSettings {
+                    name: "w".repeat(129),
+                    ..stonetread::WorkerSettings::default()
+                }),
         ),
         (
             "observer",
@@ -123,20 +130,31 @@ async fn the_builder_refuses_what_the_store_could_not_hold() {
                 .observer("my feed", Quiet),
         ),
         (
-            "lease_duration",
-            base().model_provider(provider.clone()).lease_duration(over),
-        ),
-        (
-            "client_tool_timeout",
+            "worker.lease_duration",
             base()
                 .model_provider(provider.clone())
-                .client_tool_timeout(over),
+                .worker(stonetread::WorkerSettings {
+                    lease_duration: over,
+                    ..stonetread::WorkerSettings::default()
+                }),
         ),
         (
-            "question_timeout",
+            "limits.client_tool_timeout",
             base()
                 .model_provider(provider.clone())
-                .question_timeout(over),
+                .limits(stonetread::ExecutionLimits {
+                    client_tool_timeout: over,
+                    ..stonetread::ExecutionLimits::default()
+                }),
+        ),
+        (
+            "limits.question_timeout",
+            base()
+                .model_provider(provider.clone())
+                .limits(stonetread::ExecutionLimits {
+                    question_timeout: Some(over),
+                    ..stonetread::ExecutionLimits::default()
+                }),
         ),
     ];
     for (setting, builder) in cases {
@@ -148,10 +166,16 @@ async fn the_builder_refuses_what_the_store_could_not_hold() {
     // At the limit, each builds.
     let runtime = base()
         .model_provider(named(64))
-        .worker_name("w".repeat(128))
+        .worker(stonetread::WorkerSettings {
+            name: "w".repeat(128),
+            ..stonetread::WorkerSettings::default()
+        })
         .observer("o".repeat(64), Quiet)
-        .client_tool_timeout(year)
-        .question_timeout(year)
+        .limits(stonetread::ExecutionLimits {
+            client_tool_timeout: year,
+            question_timeout: Some(year),
+            ..stonetread::ExecutionLimits::default()
+        })
         .build()
         .await
         .unwrap();
@@ -273,7 +297,7 @@ async fn cancel_takes_the_run_ref_of_a_handle() -> stonetread::Result<()> {
         .await?;
     within("the model to be asked", pause.entered()).await;
 
-    runtime.cancel(&run.run_ref()).await?;
+    run.cancel().await?;
     pause.release();
     let result = within("the run to end", run.wait()).await?;
     assert!(
@@ -293,7 +317,10 @@ async fn a_second_shutdown_waits_for_the_first() -> stonetread::Result<()> {
     let provider = ScriptedProvider::new().then(Reply::text("held").pause_after(0, pause.clone()));
     let runtime = builder(&MemoryStore::new(), &provider)
         .agent(scripted_agent("assistant", vec![]))
-        .shutdown_timeout(Duration::from_secs(30))
+        .worker(stonetread::WorkerSettings {
+            shutdown_timeout: Duration::from_secs(30),
+            ..crate::support::test_worker()
+        })
         .build()
         .await?;
     let thread = ThreadId::generate();
@@ -752,7 +779,7 @@ async fn cancel_of_a_merged_runs_handle_stops_the_run_it_merged_into() -> stonet
     })
     .await;
 
-    runtime.cancel(&more.run_ref()).await?;
+    more.cancel().await?;
     step_2.release();
     let result = within("the running run to end", running.wait()).await?;
     assert!(
@@ -826,7 +853,7 @@ async fn cancelling_the_carrier_stops_the_step() -> stonetread::Result<()> {
         .answer(&thread, [Answer::approve(&asks[0].id)], &me)
         .await?;
 
-    runtime.cancel(&carrier.run_ref()).await?;
+    carrier.cancel().await?;
     held.release();
     busy.wait().await?;
     let carrier_result = within("the carrier to end", carrier.wait()).await?;
@@ -882,18 +909,18 @@ async fn a_runtime_builds_on_a_pool_made_from_pool_options() -> stonetread::Resu
         return Ok(());
     };
     // A pool of the application's own size, with the store's session setup.
-    let pool = stonetread::MysqlStore::pool_options()
+    let pool = stonetread::store::MysqlStore::pool_options()
         .max_connections(24)
         .connect(&database.url())
         .await
         .unwrap();
-    let store = stonetread::MysqlStore::from_pool(pool).await?;
+    let store = stonetread::store::MysqlStore::from_pool(pool).await?;
     let provider = ScriptedProvider::new().then_text("MySQL에서 답한다");
     let runtime = Runtime::builder()
         .store(store)
         .model_provider(provider.clone())
         .agent(scripted_agent("assistant", vec![]))
-        .flush_interval(Duration::from_millis(2))
+        .worker(crate::support::test_worker())
         .build()
         .await?;
     let result = runtime
@@ -920,7 +947,9 @@ async fn a_runtime_builds_on_a_pool_made_from_pool_options() -> stonetread::Resu
         .connect(&database.url())
         .await
         .unwrap();
-    let error = stonetread::MysqlStore::from_pool(loose).await.unwrap_err();
+    let error = stonetread::store::MysqlStore::from_pool(loose)
+        .await
+        .unwrap_err();
     assert_eq!(error.code(), ErrorCode::InvalidArgument);
     assert!(
         error.message().contains("not strict"),
@@ -949,17 +978,18 @@ fn every_name_of_the_api_is_at_its_path() {
     use stonetread::{
         Agent, AgentBuilder, AgentKey, AgentResolver, Answer, Author, ClientToolResult,
         ClockOffset, Compaction, ContextAddition, ContextError, ContextPolicy, ContextSource,
-        CustomCompaction, CustomSummary, Error, ErrorCode, FinishedRun, Frame, GateError,
-        GateOutput, Grant, GrantId, GrantQuery, Instruction, Interrupt, IntoTool, MayAnswerOutput,
-        MemoryStore, Message, MessageId, ModelParams, ModelProvider, ModelSpec, MysqlStore,
-        NewGrant, ObserverError, OpenAiCompatible, Outcome, OutputSpeed, PendingQuestion,
-        PermissionDecision, PostedQuestion, Question, QuestionId, QuestionKind, QuestionStatus,
-        Received, RecentRuns, Remember, RememberOffer, ResolveError, Role, RunHandle, RunId,
-        RunObserver, RunRef, RunRequest, RunResult, RunStart, RunStatus, RunSummary,
-        RunSummaryQuery, Runtime, RuntimeBuilder, Skill, Store, StoredMessage, Subscribe,
-        SubscribeStart, Subscription, SummaryPolicy, ThreadId, ThreadSnapshot, ThreadUpdated,
-        ThreadWatch, Tool, ToolCall, ToolCallId, ToolContext, ToolContextParts, ToolError,
-        ToolEvent, ToolResult, Toolset, ToolsetTool, Usage, qwen_cloud, tool,
+        CustomCompaction, CustomSummary, Error, ErrorCode, FinishedRun, GateError, GateOutput,
+        Grant, GrantId, GrantQuery, Instruction, Interrupt, IntoTool, MayAnswerOutput, MemoryStore,
+        Message, MessageId, ModelParams, ModelProvider, ModelSpec, NewGrant, ObserverError,
+        OpenAiCompatible, Outcome, OutputSpeed, PendingQuestion, PermissionDecision,
+        PostedQuestion, Question, QuestionId, QuestionKind, QuestionStatus, Received, RecentRuns,
+        Remember, RememberOffer, ResolveError, Role, RunHandle, RunId, RunObserver, RunRef,
+        RunRequest, RunResult, RunStart, RunStatus, RunSummary, RunSummaryQuery, Runtime,
+        RuntimeBuilder, Skill, Store, StoredMessage, Subscribe, SubscribeStart, Subscription,
+        SummaryPolicy, ThreadId, Tool, ToolCall, ToolCallId, ToolContext, ToolContextParts,
+        ToolError, ToolEvent, ToolResult, Toolset, ToolsetTool, Usage, agui::Frame,
+        agui::ThreadSnapshot, agui::ThreadUpdated, agui::ThreadWatch, qwen_cloud,
+        store::MysqlStore, tool,
     };
 
     fn named<T: ?Sized>() -> &'static str {
@@ -1166,7 +1196,7 @@ async fn a_model_provider_is_written_with_stonetread_alone() -> stonetread::Resu
         .store(MemoryStore::new())
         .model_provider(Echo)
         .agent(Agent::builder("assistant").model("echo").build()?)
-        .flush_interval(Duration::from_millis(2))
+        .worker(crate::support::test_worker())
         .build()
         .await?;
     let result = runtime
@@ -1222,7 +1252,7 @@ async fn a_runtime_on_a_database_without_the_schema_says_to_migrate() -> stonetr
     drop(conn);
     pool.close().await;
 
-    let store = stonetread::MysqlStore::connect(&database.url()).await?;
+    let store = stonetread::store::MysqlStore::connect(&database.url()).await?;
     let runtime = Runtime::builder()
         .store(store)
         .model_provider(ScriptedProvider::new())
@@ -1313,7 +1343,7 @@ async fn a_runtime_builds_on_an_arc_dyn_store() -> stonetread::Result<()> {
         .store(store)
         .model_provider(provider.clone())
         .agent(scripted_agent("assistant", vec![]))
-        .flush_interval(Duration::from_millis(2))
+        .worker(crate::support::test_worker())
         .build()
         .await?;
     let result = runtime
@@ -1482,7 +1512,10 @@ async fn run_handle_works_after_shutdown() -> stonetread::Result<()> {
         .then(Reply::text("못 끝낸다").pause_after(0, held.clone()));
     let runtime = builder(&MemoryStore::new(), &provider)
         .agent(scripted_agent("assistant", vec![]))
-        .shutdown_timeout(Duration::from_millis(50))
+        .worker(stonetread::WorkerSettings {
+            shutdown_timeout: Duration::from_millis(50),
+            ..crate::support::test_worker()
+        })
         .build()
         .await?;
     let finished = runtime
@@ -1598,7 +1631,7 @@ async fn recent_runs_of_no_thread_pass_nothing_on() -> stonetread::Result<()> {
     let agent = |key: &str, threads: Vec<ThreadId>| {
         Agent::builder(key)
             .model("scripted")
-            .context_source(RecentRuns::in_threads(threads))
+            .context_source(stonetread::RecentRuns::in_threads(threads))
             .build()
             .unwrap()
     };
@@ -2002,14 +2035,17 @@ async fn observer_retry_for_out_of_range_is_invalid_argument() {
     let with = |d: Duration| {
         builder(&MemoryStore::new(), &ScriptedProvider::new())
             .agent(scripted_agent("assistant", vec![]))
-            .observer_retry_for(d)
+            .worker(stonetread::WorkerSettings {
+                observer_retry_for: d,
+                ..crate::support::test_worker()
+            })
             .build()
     };
     let days = |n: u64| Duration::from_hours(24 * n);
     for d in [Duration::ZERO, days(366) + Duration::from_secs(1)] {
         let (code, message) = code_of(with(d).await);
         assert_eq!(code, ErrorCode::InvalidArgument, "{d:?}: {message}");
-        assert!(message.contains("observer_retry_for"), "{message}");
+        assert!(message.contains("worker.observer_retry_for"), "{message}");
     }
     for d in [Duration::from_secs(1), days(366)] {
         with(d).await.unwrap().shutdown().await;

@@ -997,7 +997,7 @@ async fn compaction_usage_can_exhaust_the_budget_before_dispatching_the_reserved
         .then(Reply::text("summary").usage(Usage::new(4, 2)));
     let h = Setup::new(1)
         .auto()
-        .settings(|s| s.operation_max_tokens = Some(4))
+        .settings(|s| s.limits.operation_max_tokens = Some(4))
         .agents(
             Parts::new(&model).agent(
                 agent("a")

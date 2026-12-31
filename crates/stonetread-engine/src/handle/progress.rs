@@ -3,13 +3,14 @@
 
 use std::collections::HashSet;
 
+use crate::body::StoreReads;
 use stonetread_core::{
     AgentKey, Author, Error, QuestionKind, QuestionQuery, QuestionStatus, Result, RunId, RunRecord,
-    RunRef, RunStatus, Store, Usage,
+    RunRef, RunStatus, Usage,
 };
 
 use super::{Followed, carried_on_by};
-use crate::{Engine, RunHandle, visibility};
+use crate::{RunHandle, visibility};
 
 /// A view of one request, without waiting for the active run.
 #[derive(Clone, Debug)]
@@ -35,7 +36,7 @@ enum Step {
     Next(RunId),
 }
 
-async fn step(store: &dyn Store, record: &mut RunRecord) -> Result<Step> {
+async fn step(store: &StoreReads, record: &mut RunRecord) -> Result<Step> {
     if !matches!(record.status, RunStatus::Succeeded | RunStatus::Interrupted) {
         return Ok(Step::End);
     }
@@ -87,7 +88,7 @@ async fn step(store: &dyn Store, record: &mut RunRecord) -> Result<Step> {
 
 // Never follow an association into another requester, agent or plan.
 async fn read(
-    store: &dyn Store,
+    store: &StoreReads,
     at: &RunRef,
     by: &Author,
     from: Option<&RunRecord>,
@@ -106,13 +107,14 @@ async fn read(
     Ok(row)
 }
 
-impl Engine {
+impl RunHandle {
     /// Follow one caller's effective run and its blocking continuations.
     /// Reads only committed state. A caller can present a merged ID or any
     /// carrier in the chain. The host authorizes access to the scope.
-    pub async fn run_progress(&self, run: &RunRef, by: &Author) -> Result<RunProgress> {
+    pub async fn progress(&self, by: &Author) -> Result<RunProgress> {
+        let run = &self.run_ref();
         by.validate()?;
-        let store = &*self.inner.store;
+        let store = &self.inner.reads();
         let mut row = read(store, run, by, None).await?;
         let mut seen = HashSet::from([row.run_id.clone()]);
         let mut visit = |id: &RunId| {
@@ -178,7 +180,7 @@ impl Engine {
                 }
             }
         }
-        visibility::ensure_run(store, &row).await?;
+        store.ensure_visible(&row).await?;
         Ok(RunProgress {
             origin,
             agent: row.agent.clone(),

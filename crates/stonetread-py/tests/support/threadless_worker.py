@@ -8,7 +8,8 @@ import signal
 import sys
 from pathlib import Path
 
-from stonetread import Agent, Message, MysqlStore, RunRef, Runtime, ToolContext, tool
+from stonetread import Agent, Message, RunRef, Runtime, ToolContext, tool, WorkerSettings
+from stonetread.store import MysqlStore
 from stonetread.testing import Call, Pause, Reply, ScriptedProvider, Text
 
 
@@ -29,10 +30,10 @@ async def main(mode: str, publications: Path) -> None:
     store = MysqlStore(os.environ["TEST_DATABASE"])
     async with Runtime(
         store=store, agents=[Agent("writer", model="scripted", tools=[publish])], model_providers=[model],
-        worker_name=mode, lease_duration=2.0, flush_interval=0.01, handle_signals=False,
+        worker=WorkerSettings(name=mode, lease_duration=2.0, flush_interval=0.01), handle_signals=False,
     ) as runtime:
         if mode == "successor":
-            attached = await runtime.run_handle(run_id="revision-4")
+            attached = await runtime.run_handle(RunRef(None, "revision-4"))
             assert attached.run_ref == RunRef(None, "revision-4")
         # On the successor, this also retries admission after the caller lost its first receipt.
         run = await runtime.run(agent="writer", threadless=True, messages=[Message.user("review source")],

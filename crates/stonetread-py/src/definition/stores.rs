@@ -3,8 +3,9 @@ use crate::{errors, store::PyMysqlStore};
 use pyo3::{prelude::*, types::PyList};
 use std::sync::Arc;
 use stonetread::{
-    AgentKey, AgentRead, AgentRevision, AgentSource, AgentStore, Author, MemoryAgents, MysqlStore,
-    RunDefinitionRead, RunStart,
+    AgentKey, Author, RunStart, definition::AgentRead, definition::AgentRevision,
+    definition::AgentSource, definition::AgentStore, definition::MemoryAgents,
+    definition::RunDefinitionRead, store::MysqlStore,
 };
 
 fn revision_type(py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
@@ -27,7 +28,7 @@ enum Backend {
     Memory(MemoryAgents),
     Mysql(String, Arc<tokio::sync::OnceCell<MysqlStore>>),
 }
-#[pyclass(frozen, module = "stonetread", name = "AgentStore")]
+#[pyclass(frozen, module = "stonetread.definition", name = "AgentStore")]
 #[derive(Clone)]
 pub(crate) struct PyAgents(Backend);
 

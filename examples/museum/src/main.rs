@@ -110,7 +110,14 @@ async fn main() -> stonetread::Result<()> {
     let handle = first.invoke_tool(order.clone()).await?;
     let status = handle.wait().await?;
     assert!(status.messages.is_empty() && status.pending_questions.is_empty());
-    assert!(first.run_messages(&handle.run_ref()).await.is_err());
+    assert!(
+        first
+            .run_handle(&handle.run_ref())
+            .await?
+            .messages()
+            .await
+            .is_err()
+    );
     assert!(first.tool_invocation(order.root_id(), &by).await.is_err());
     first.shutdown().await;
 
@@ -119,12 +126,16 @@ async fn main() -> stonetread::Result<()> {
     let question = pending.question.expect("curator approval");
     assert!(
         runtime
-            .answer_run(&pending.run, [Answer::approve(&question.id)], &by)
+            .run_handle(&pending.run)
+            .await?
+            .answer([Answer::approve(&question.id)], &by)
             .await
             .is_err()
     );
     runtime
-        .answer_run(&pending.run, [Answer::approve(question.id)], &curator)
+        .run_handle(&pending.run)
+        .await?
+        .answer([Answer::approve(question.id)], &curator)
         .await?
         .wait()
         .await?;
@@ -137,8 +148,9 @@ async fn main() -> stonetread::Result<()> {
     let pending = runtime.tool_invocation(old.root_id(), &curator).await?;
     collection.record.lock().unwrap().0 = 2;
     runtime
-        .answer_run(
-            &pending.run,
+        .run_handle(&pending.run)
+        .await?
+        .answer(
             [Answer::approve(
                 pending.question.expect("pending edition").id,
             )],

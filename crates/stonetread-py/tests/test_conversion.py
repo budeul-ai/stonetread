@@ -11,17 +11,18 @@ from typing import Any
 import pytest
 
 from stonetread import (
+    WorkerSettings,
     Agent,
     Answer,
     Author,
     PermissionDecision,
-    InvalidArgumentError,
     MemoryStore,
     Message,
     OutputSpeed,
     Runtime,
     ToolEvent,
 )
+from stonetread.errors import InvalidArgumentError
 from stonetread.testing import ScriptedProvider, Text, tool_context
 
 
@@ -167,7 +168,7 @@ def test_the_walk_reads_a_container_by_its_items_and_runs_no_python_code() -> No
 @pytest.mark.asyncio
 async def test_times_are_aware_utc() -> None:
     model = ScriptedProvider([Text("끝")])
-    async with Runtime(store=MemoryStore(), model_providers=[model], agents=[Agent("a", model="scripted")], flush_interval=0.001) as rt:
+    async with Runtime(store=MemoryStore(), model_providers=[model], agents=[Agent("a", model="scripted")], worker=WorkerSettings(flush_interval=0.001)) as rt:
         await (await rt.run("t-1", "a", messages=[Message.user("안녕", author="user:1")])).wait()
         stored = await rt.stored_messages("t-1")
     for message in stored:
@@ -178,7 +179,7 @@ async def test_times_are_aware_utc() -> None:
 @pytest.mark.asyncio
 async def test_seconds_and_timedeltas_become_durations() -> None:
     model = ScriptedProvider([Text("끝")])
-    async with Runtime(store=MemoryStore(), model_providers=[model], agents=[Agent("a", model="scripted")], flush_interval=0.001) as rt:
+    async with Runtime(store=MemoryStore(), model_providers=[model], agents=[Agent("a", model="scripted")], worker=WorkerSettings(flush_interval=0.001)) as rt:
         await (await rt.run("t-1", "a", messages=[Message.user("안녕", author="user:1")])).wait()
         grant = await rt.grant(
             "a", "k", granted_by="user:1", requested_by="user:1", thread="t-1", expires_in=datetime.timedelta(days=30)
@@ -231,7 +232,7 @@ async def test_receive_reads_a_body_given_as_bytes() -> None:
         "messages": [{"id": "u-1", "role": "user", "content": "안녕"}],
     }).encode()
     model = ScriptedProvider([])
-    async with Runtime(store=MemoryStore(), model_providers=[model], agents=[Agent("a", model="scripted")], flush_interval=0.001) as rt:
+    async with Runtime(store=MemoryStore(), model_providers=[model], agents=[Agent("a", model="scripted")], worker=WorkerSettings(flush_interval=0.001)) as rt:
         received = await rt.receive("t-1", body, by=Author("user:1", name="지영"))
         as_text = await rt.receive("t-1", body.decode(), by="user:1")
         with pytest.raises(InvalidArgumentError):

@@ -4,6 +4,7 @@ use super::{
     TestDatabase, ThreadId, author, host, model_input,
 };
 use stonetread::prelude::*;
+use stonetread::{Outcome, RunKind, StoredMessage, TaskSnapshot, TaskStatus};
 
 async fn parallel_tasks_keep_their_own_turns(store: Shared, clock: ClockOffset) {
     let pause = Pause::new();
@@ -25,16 +26,14 @@ async fn parallel_tasks_keep_their_own_turns(store: Shared, clock: ClockOffset) 
     let share = TaskOptions::new()
         .inherit_context(true)
         .publish_result(true);
-    let a = rt
-        .start_task_with(&t, "quick", &by, "a", "Private A", share.clone())
-        .await
-        .unwrap();
+    let first = TaskRequest::new(&t, "quick", &by, "a", "Private A").options(share.clone());
+    let a = rt.start_task(first.clone()).await.unwrap();
     pause.entered().await;
     rt.append(&t, [Message::user("Later message").author(&by)])
         .await
         .unwrap();
     let b = rt
-        .start_task_with(&t, "quick", &by, "b", "Private B", share.clone())
+        .start_task(TaskRequest::new(&t, "quick", &by, "b", "Private B").options(share))
         .await
         .unwrap();
     let second = b.wait().await.unwrap();
@@ -80,13 +79,10 @@ async fn parallel_tasks_keep_their_own_turns(store: Shared, clock: ClockOffset) 
     rt.shutdown().await;
 
     let rt = host(store, &clock, &model, Collaboration::new()).await;
-    let replay = rt
-        .start_task_with(&t, "quick", &by, "a", "Private A", share)
-        .await
-        .unwrap();
+    let replay = rt.start_task(first).await.unwrap();
     assert_eq!(replay.id(), a.id());
     assert!(
-        rt.start_task(&t, "quick", &by, "a", "Private A")
+        rt.start_task(TaskRequest::new(&t, "quick", &by, "a", "Private A"))
             .await
             .is_err()
     );
@@ -102,8 +98,8 @@ async fn parallel_tasks_keep_their_own_turns(store: Shared, clock: ClockOffset) 
 }
 
 async fn assert_turns(rt: &Runtime, t: &ThreadId, by: &Author, a: &TaskHandle, b: &TaskHandle) {
-    assert_eq!(rt.task_usage(t, a.id(), by).await.unwrap().run_ids.len(), 2);
-    assert_eq!(rt.task_usage(t, b.id(), by).await.unwrap().run_ids.len(), 1);
+    assert_eq!(a.usage(by).await.unwrap().run_ids.len(), 2);
+    assert_eq!(b.usage(by).await.unwrap().run_ids.len(), 1);
     let usage = rt.thread_usage(t, by).await.unwrap();
     assert_eq!(usage.tasks.len(), 2);
     assert_eq!(usage.runs.len(), 4);
@@ -144,12 +140,14 @@ async fn share_only_selected_results(store: Shared, clock: ClockOffset) {
         .unwrap();
     let options = TaskOptions::new().inherit_context(true).reply_to(seq);
     assert!(
-        rt.start_task_with(&t, "quick", &other, "x", "Question", options.clone())
-            .await
-            .is_err()
+        rt.start_task(
+            TaskRequest::new(&t, "quick", &other, "x", "Question").options(options.clone())
+        )
+        .await
+        .is_err()
     );
     let a = rt
-        .start_task_with(&t, "quick", &by, "a", "Question", options)
+        .start_task(TaskRequest::new(&t, "quick", &by, "a", "Question").options(options))
         .await
         .unwrap();
     assert_eq!(a.wait().await.unwrap().status, TaskStatus::Completed);
@@ -158,7 +156,7 @@ async fn share_only_selected_results(store: Shared, clock: ClockOffset) {
         "[user:other] Allowed\n[user:sam] Question"
     );
     let b = rt
-        .start_task(&t, "quick", &by, "b", "Private task")
+        .start_task(TaskRequest::new(&t, "quick", &by, "b", "Private task"))
         .await
         .unwrap();
     let views = rt.wait_tasks(&t, [b.id(), a.id()], &by).await.unwrap();
@@ -210,13 +208,9 @@ async fn unsuccessful_task_never_admits_dependent_input(store: Shared, clock: Cl
     let t = ThreadId::generate();
     let by = author();
     let a = rt
-        .start_task_with(
-            &t,
-            "quick",
-            &by,
-            "a",
-            "Private A",
-            TaskOptions::new().publish_result(true),
+        .start_task(
+            TaskRequest::new(&t, "quick", &by, "a", "Private A")
+                .options(TaskOptions::new().publish_result(true)),
         )
         .await
         .unwrap();
@@ -286,7 +280,7 @@ async fn task_replies_require_an_original_public_question(store: Shared, clock: 
     for seq in 2..=last {
         let options = TaskOptions::new().reply_to(seq);
         assert!(
-            rt.start_task_with(&t, "quick", &by, "wrong", "Ask", options)
+            rt.start_task(TaskRequest::new(&t, "quick", &by, "wrong", "Ask").options(options))
                 .await
                 .is_err(),
             "sequence {seq} is not a public question"
@@ -294,13 +288,9 @@ async fn task_replies_require_an_original_public_question(store: Shared, clock: 
     }
     assert_eq!(rt.tasks(&t).await.unwrap(), [] as [TaskSnapshot; 0]);
     let task = rt
-        .start_task_with(
-            &t,
-            "quick",
-            &by,
-            "new",
-            "Ask",
-            TaskOptions::new().inherit_context(true),
+        .start_task(
+            TaskRequest::new(&t, "quick", &by, "new", "Ask")
+                .options(TaskOptions::new().inherit_context(true)),
         )
         .await
         .unwrap();
@@ -327,10 +317,12 @@ async fn public_questions_and_reservations_are_atomic(store: Shared, clock: Cloc
         .author(&by)
         .metadata("key", "v1");
     let second = Message::user("Two").id("second").author(&other);
+    let one = TaskRequest::for_message(&t, "quick", &by, first.clone()).options(options.clone());
+    let two = TaskRequest::for_message(&t, "quick", &other, second).options(options.clone());
     let (left, retry, right) = tokio::join!(
-        rt.start_task_for_message(&t, "quick", &by, first.clone(), options.clone()),
-        rt.start_task_for_message(&t, "quick", &by, first.clone(), options.clone()),
-        rt.start_task_for_message(&t, "quick", &other, second, options.clone()),
+        rt.start_task(one.clone()),
+        rt.start_task(one),
+        rt.start_task(two),
     );
     let left = left.unwrap();
     let right = right.unwrap();
@@ -366,12 +358,9 @@ async fn public_questions_and_reservations_are_atomic(store: Shared, clock: Cloc
         }
     }
     assert!(
-        rt.start_task_for_message(
-            &t,
-            "quick",
-            &by,
-            first.metadata("key", "v2"),
-            options.clone()
+        rt.start_task(
+            TaskRequest::for_message(&t, "quick", &by, first.metadata("key", "v2"))
+                .options(options.clone())
         )
         .await
         .is_err()
@@ -380,7 +369,7 @@ async fn public_questions_and_reservations_are_atomic(store: Shared, clock: Cloc
     let old = Message::user("Already present").id("old").author(&by);
     rt.append(&t, [old.clone()]).await.unwrap();
     assert!(
-        rt.start_task_for_message(&t, "quick", &by, old, options)
+        rt.start_task(TaskRequest::for_message(&t, "quick", &by, old).options(options))
             .await
             .is_err()
     );
@@ -411,7 +400,10 @@ async fn failed_and_expired_prerequisites_block_admission() {
         .store(MemoryStore::with_clock(clock.clone()))
         .clock(clock.clone())
         .manual_ticks()
-        .subagent_timeout(Duration::from_secs(5))
+        .limits(stonetread::ExecutionLimits {
+            subagent_timeout: Duration::from_secs(5),
+            ..stonetread::ExecutionLimits::default()
+        })
         .agent(
             Agent::builder("lead")
                 .model("scripted")
@@ -427,12 +419,14 @@ async fn failed_and_expired_prerequisites_block_admission() {
     let by = author();
     let options = TaskOptions::new().publish_result(true);
     let failed = rt
-        .start_task_with(&thread, "lead", &by, "failed", "Fail", options.clone())
+        .start_task(
+            TaskRequest::new(&thread, "lead", &by, "failed", "Fail").options(options.clone()),
+        )
         .await
         .unwrap();
     assert_eq!(failed.wait().await.unwrap().status, TaskStatus::Failed);
     let expired = rt
-        .start_task_with(&thread, "lead", &by, "expired", "Expire", options)
+        .start_task(TaskRequest::new(&thread, "lead", &by, "expired", "Expire").options(options))
         .await
         .unwrap();
     super::support::within("the pending task", pause.entered()).await;

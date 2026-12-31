@@ -25,6 +25,7 @@ use stonetread::ToolCallStatus;
 use stonetread::prelude::*;
 use stonetread::testing::ScriptedProvider;
 use stonetread::{ClockOffset, NewGrant};
+use stonetread::{ErrorCode, Outcome, PendingQuestion, QuestionKind, Remember};
 use support::{calls, questions, request_text, wait_idle, wait_until, within};
 
 // ---- T2, lines 196–200 ----

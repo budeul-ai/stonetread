@@ -14,7 +14,8 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 from unittest.mock import patch
 
-from stonetread import Agent, MemoryStore, Message, Runtime, ShutDownError, _native, tool
+from stonetread import Agent, MemoryStore, Message, Runtime, _native, tool, WorkerSettings
+from stonetread.errors import ShutDownError
 from stonetread.testing import Call, ScriptedProvider, Text, tool_context
 
 
@@ -147,7 +148,7 @@ def abandoned() -> None:
     model = ScriptedProvider([Call("wait", {}), Text("old worker consumed another reply")])
     agent = Agent("a", model="scripted", tools=[wait])
     rt = Runtime(store=store, agents=[agent],
-                 model_providers=[model], handle_signals=False, flush_interval=0.001)
+                 model_providers=[model], handle_signals=False, worker=WorkerSettings(flush_interval=0.001))
 
     async def start() -> Any:
         await rt.start()
@@ -171,8 +172,8 @@ def abandoned() -> None:
         assert len(model.requests) == 1
         successor = ScriptedProvider([Text("taken over")])
         async with Runtime(store=store, agents=[agent], model_providers=[successor],
-                           worker_name="successor", handle_signals=False, flush_interval=0.01) as next_rt:
-            adopted = await next_rt.run_handle("t", handle.run_id)
+                           worker=WorkerSettings(name="successor", flush_interval=0.01), handle_signals=False) as next_rt:
+            adopted = await next_rt.run_handle(handle.run_ref)
             result = await asyncio.wait_for(adopted.wait(), 6)
             assert result.text == "taken over", result
 

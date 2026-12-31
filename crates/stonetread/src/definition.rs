@@ -1,14 +1,12 @@
 //! Per-run assembly from a trusted registry and an application-owned source.
 mod directory;
 pub use directory::AgentDir;
-/// Transitional 0.4.x import. Use [`AgentResources`] before the next breaking release.
-pub use stonetread_core::definition::AgentResources as AgentUses;
 pub use stonetread_core::definition::{
     AgentCatalog, AgentCatalogBuilder, AgentIssue, AgentLayer, AgentRead, AgentResources,
     AgentRevision, AgentSource, AgentSpec, AgentSpecError, AgentStore, CandidateRef, CheckedAgent,
     MAX_DEFINITION_BYTES, ModelRef, Reference, RunDefinition, RunDefinitionRead, SkillRef,
     SpecParams, SpecResult, StoredAgent, SubagentRef, ToolRef, ToolRequirements, ToolSelection,
-    ToolsetRef, ToolsetRequest,
+    ToolsetRef, ToolsetRequest, ToolsetSelection,
 };
 pub use stonetread_store::MemoryAgents;
 #[cfg(feature = "mysql")]
@@ -31,16 +29,12 @@ type Layer = Arc<
         + Send
         + Sync,
 >;
-type Policy = Arc<
-    dyn Fn(RunStart, AgentResources) -> BoxFuture<'static, Result<(), ResolveError>> + Send + Sync,
->;
 
 #[derive(Default)]
 pub(crate) struct Config {
     pub catalog: Option<AgentCatalog>,
     pub source: Option<Arc<dyn AgentSource>>,
     pub layer: Option<Layer>,
-    pub authorize: Option<Policy>,
     pub duplicate: bool,
 }
 
@@ -112,9 +106,9 @@ impl Definitions {
                 "agent_source and agent_resolver cannot be combined",
             ));
         }
-        if config.source.is_none() && (config.layer.is_some() || config.authorize.is_some()) {
+        if config.source.is_none() && config.layer.is_some() {
             return Err(crate::Error::invalid_argument(
-                "agent_layer and agent_policy require agent_source",
+                "source_layer requires agent_source",
             ));
         }
         if config.catalog.is_none() && config.source.is_none() {
@@ -296,7 +290,9 @@ impl Definitions {
         }
         if let ModelRef::Named { provider, name } = prepared
             .as_ref()
-            .map_or(&effective.model, |(checked, _)| &checked.uses().model)
+            .ok()
+            .and_then(|(checked, _)| checked.resources().model.as_ref())
+            .unwrap_or(&effective.model)
             && let Err(e) = self.validate_model(&format!("{provider}:{name}"))
         {
             errors.extend(e.issues);
@@ -310,8 +306,6 @@ impl Definitions {
     }
 
     async fn assemble(&self, start: &RunStart) -> Result<Agent, ResolveError> {
-        let (scoped, scope) = start.begin_assembly();
-        let start = &scoped;
         let source = self
             .config
             .source
@@ -324,43 +318,18 @@ impl Definitions {
             .read(start.agent(), async { source.get_for_run(start).await })
             .await?
             .ok_or_else(|| ResolveError::not_found(start.agent()))?;
-        scope.freeze();
+        start.freeze_assembly()?;
         let (checked, mut builder) = self
             .prepare(row.spec.clone(), Some(source), candidates, false)
             .await?;
-        let mut uses = checked.uses().clone();
-        if let Some(authorize) = &self.config.authorize {
-            // Definitions can change between attempts. Check the actual model receiving
-            // the pinned context as well as the one in the newly published definition.
-            if let Some(model) = start.restored_model() {
-                let restored = self.models.resolve(model)?;
-                let pinned = ModelRef::Named {
-                    provider: restored.provider.name().to_owned(),
-                    name: restored.model,
-                };
-                if pinned != uses.model {
-                    let mut previous = uses.clone();
-                    previous.model = pinned;
-                    authorize(start.clone(), previous).await?;
-                }
-            }
-            authorize(start.clone(), uses.clone()).await?;
-        }
+        start
+            .authorize_resources(checked.resources(), &self.models)
+            .await?;
         if let Some(layer) = &self.config.layer {
             builder = layer(start.clone(), row.clone()).await?.apply(builder);
             let agent = builder.clone().build()?;
             self.validate_model(agent.model())?;
-            if let Some(authorize) = &self.config.authorize {
-                let resolved = self.models.resolve(agent.model())?;
-                uses.model = ModelRef::Named {
-                    provider: resolved.provider.name().into(),
-                    name: resolved.model,
-                };
-                record_layer_resources(&agent, &mut uses);
-                if &uses != checked.uses() {
-                    authorize(start.clone(), uses.clone()).await?;
-                }
-            }
+            start.authorize_agent(&agent, &self.models).await?;
         }
         let catalog = self
             .config
@@ -370,53 +339,8 @@ impl Definitions {
         let builder = catalog.connect(builder, &row.spec, start).await?;
         tracing::debug!(agent=%start.agent(),revision=%row.revision,attempt=start.attempt(),"agent definition resolved");
         let agent = builder.definition_revision(row.revision).build()?;
-        // Resolve implicit account selectors before listing tools or invoking the model.
-        if let Some(authorize) = &self.config.authorize {
-            let mut changed = false;
-            for set in agent.toolsets() {
-                if let Some(id) = set.account()
-                    && uses.connections.get(set.name()).is_none_or(|old| old != id)
-                {
-                    uses.connections.insert(set.name().into(), id.into());
-                    uses.accounts.insert(id.into());
-                    changed = true;
-                }
-            }
-            if changed {
-                authorize(start.clone(), uses).await?;
-            }
-        }
+        // The engine checks the connected agent at its common resolution boundary.
         Ok(agent)
-    }
-}
-fn record_layer_resources(agent: &Agent, uses: &mut AgentResources) {
-    uses.tools
-        .extend(agent.tools().iter().map(|t| t.name().to_owned()));
-    for skill in agent.skills() {
-        if !uses.skills.insert(skill.name().to_owned()) {
-            continue;
-        }
-        if skill.is_preloaded() {
-            uses.preloaded_skills.insert(skill.name().to_owned());
-        }
-        // Local names (including "__") are already in tools. Report
-        // new remote references without widening the bound provider.
-        for name in skill.tool_refs() {
-            if uses.tools.insert(name.clone())
-                && let Some((set, member)) = stonetread_core::split_toolset_tool(name)
-                && let Some(Some(members)) = uses.members.get_mut(set)
-            {
-                members.insert(member.to_owned());
-            }
-        }
-    }
-    for set in agent.toolsets() {
-        uses.members.entry(set.name().into()).or_default();
-        uses.toolsets.insert(set.name().into());
-        if let Some(account) = set.account() {
-            uses.accounts.insert(account.into());
-            uses.connections.insert(set.name().into(), account.into());
-        }
     }
 }
 
@@ -479,13 +403,6 @@ impl Runtime {
     /// Check names, data, permissions, providers and direct delegation targets without connecting.
     pub async fn check_agent(&self, spec: AgentSpec) -> SpecResult<CheckedAgent> {
         self.validator()?.check(spec).await
-    }
-
-    /// The source used to resolve dynamic agents, if configured. Hosts can
-    /// mount administration without maintaining a second source or connection.
-    #[must_use]
-    pub fn agent_source(&self) -> Option<Arc<dyn AgentSource>> {
-        self.definitions()?.config.source.clone()
     }
 
     #[must_use]

@@ -21,7 +21,7 @@ Agent Navigator에서 Client Tool은 모델이 지정한 페이지나 메시지�
 
 브라우저가 실행하는 동안 해당 agent의 대기 run은 결과가 올 때까지 시작하지 않는다. 다른 agent의 run은 실행할 수 있다. 서버 도구를 승인하는 답변은 `resume`으로 전달하고 승인된 도구는 서버에서 실행한다. Client Tool의 결과는 화면이 실행한 뒤 `tool` 메시지로 보낸다.
 
-결과 대기 한도는 `client_tool_timeout`이며 기본값은 60초다. 대기 중인 승인·입력·재시도 interrupt가 열리면 만료 시각을 비우고, thread의 마지막 interrupt가 닫히면 대기 시간을 처음부터 잰다. 만료 처리와 뒤늦은 결과의 동작은 아래에 설명한다.
+결과 대기 한도는 `limits.client_tool_timeout`이며 기본값은 60초다. 대기 중인 승인·입력·재시도 interrupt가 열리면 만료 시각을 비우고, thread의 마지막 interrupt가 닫히면 대기 시간을 처음부터 잰다. 만료 처리와 뒤늦은 결과의 동작은 아래에 설명한다.
 
 ## 서버
 
@@ -157,7 +157,7 @@ result = await continued.wait()
   승인이 열려 있는 동안에는 `open_page`의 시계가 가지 않는다. 승인에 답한 뒤부터 간다.
 - **결과가 두 번 올 때.** 먼저 접수한 결과만 저장한다. AG-UI 요청에서는 현재 결과 대기 중인 호출에 해당하는 `tool` 메시지만 읽는다. 신뢰된 앱 코드의 `submit_tool_results`에 없는 호출 ID를 넘기면 `TOOL_CALL_NOT_FOUND`다.
 - **결과가 오지 않을 때.** 브라우저가 닫혔다면 budeul의 다음 run은 결과를 기다리며 줄에 남고, 다른
-  agent의 run은 먼저 돈다. `client_tool_timeout`이 지나면 pod들이 몇 초마다 도는
+  agent의 run은 먼저 돈다. `limits.client_tool_timeout`이 지나면 pod들이 몇 초마다 도는
   점검(`RunQueue`)에서 그 호출을 찾아 `expired`로 둔다. 결과는 그때 적지 않고 run도 줄 세우지 않는다. 기다리던
   budeul의 run이 시작하거나 budeul의 다음 run이 오면 그 run이 화면이 제때 결과를 보내지 않았다(실행됐는지는
   모른다)는 결과를 적는다. 만료된 뒤에 온 결과는 버린다.

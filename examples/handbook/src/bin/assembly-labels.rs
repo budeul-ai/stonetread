@@ -1,6 +1,10 @@
 //! A parcel desk reads one dispatch slip for the definition, policy and language layer.
 use anyhow::{Result, ensure};
 use std::sync::Arc;
+use stonetread::{
+    Instruction, ResolveError, RunStart,
+    definition::{AgentLayer, AgentRead, AgentSource, RunDefinitionRead, StoredAgent},
+};
 use stonetread::{prelude::*, testing::ScriptedProvider};
 
 struct ParcelDesk;
@@ -53,12 +57,12 @@ async fn main() -> Result<()> {
         .store(MemoryStore::new())
         .agent_source(ParcelDesk)
         .agent_policy(|start, uses| async move {
-            if slip(&start)?.lane == "local" && uses.toolsets.is_empty() {
+            if slip(&start)?.lane == "local" && uses.members.is_empty() {
                 return Ok(());
             }
             Err(ResolveError::new("check the dispatch lane"))
         })
-        .agent_layer(|start, _| async move {
+        .source_layer(|start, _| async move {
             let language = slip(&start)?.language;
             Ok(AgentLayer::new()
                 .instruction(Instruction::new("label", format!("Print in {language}."))))

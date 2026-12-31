@@ -6,8 +6,8 @@ Check who may read the thread and use the selected agent. Enable the role as a t
 
 | Application intent | Rust | Python |
 | --- | --- | --- |
-| Admit a public question with its private task | `start_task_for_message` and `TaskOptions` | `start_task_for_message(..., by=actor, skills=["weekly"])` |
-| Submit a private instruction | `start_task_with` and a stable request ID | `start_task(..., by=actor, request_id=key)` |
+| Admit a public question with its private task | `start_task(TaskRequest::for_message(...).options(options))` | `start_task(thread, agent, message, by=actor, skills=["weekly"])` |
+| Submit a private instruction | `start_task(TaskRequest::new(&thread, agent, &actor, key, text))` | `start_task(..., by=actor, request_id=key)` |
 | Recover the original task after a lost response | `task_for_request` then `task_handle` | `task_for_request` then `task_handle` |
 | Read changes for the requester | `watch_tasks(&thread, &by).await?` | `await rt.watch_tasks(thread, by=actor)` |
 

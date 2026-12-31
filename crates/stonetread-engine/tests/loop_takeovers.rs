@@ -757,7 +757,7 @@ async fn takeover_revalidates_picked_skill_files_and_bindings_before_exposing_th
             if next && change == "binding" {
                 binding = binding.tool(counting("more").0);
             }
-            agent("a").skill_toolset(binding).build().unwrap()
+            agent("a").skill(binding).build().unwrap()
         };
         let pause = Pause::new();
         let model = ScriptedProvider::new()

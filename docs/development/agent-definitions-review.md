@@ -72,7 +72,7 @@ toolsets: [github, kubernetes, grafana, browser]
 
 ### 4. 작성자와 실행자의 권한을 다른 시점에 확인한다
 
-[HTTP 예시](../design/agent-definitions.md#http)의 `spec.uses()`는 입력에 적힌 이름만 볼 수 있다. 그룹의 멤버, Skill에 묶인 도구, 모델 별칭의 실제 대상은 Catalog가 해석해야 한다. 도구 gate가 실행될 때는 이미 모델에 지침이나 대화가 전달됐을 수 있다.
+[HTTP 예시](../design/agent-definitions.md#http)의 `spec.declared_resources()`는 입력에 적힌 이름만 볼 수 있다. 그룹의 멤버, Skill에 묶인 도구, 모델 별칭의 실제 대상은 Catalog가 해석해야 한다. 도구 gate가 실행될 때는 이미 모델에 지침이나 대화가 전달됐을 수 있다.
 
 - 저장 시 `check_agent`가 정적으로 해석한 목록을 반환한다. 앱은 이 목록으로 게시 권한을 확인한다. 모델은 등록된 별칭이나 앱이 허용한 제공자·모델 조합으로 제한할 수 있어야 한다.
 - 실행 시 요청 키와 반환된 정의 키가 일치하는지 확인한다. 앱이 `RunStart`와 해석한 목록으로 현재 실행권을 확인한 뒤 커넥터와 외부 데이터 소스를 호출한다. 사용자별 레이어가 바꾼 모델과 도구도 최종 확인한다. 거절하면 모델 호출은 0회다.
@@ -83,8 +83,8 @@ toolsets: [github, kubernetes, grafana, browser]
 
 - **기본 경로를 작게 유지한다.** `AgentSpec`은 데이터, `Catalog`는 앱이 등록한 구현의 목록, `AgentSource`는 읽기 인터페이스다. SDK 내부 resolver가 셋을 연결한다. `AgentStore`, `AgentLayer`, MySQL은 선택 사항이다. DB에서 YAML 원문을 읽는 앱은 `get` 안에서 파싱해도 된다.
 - **의존 방향을 유지한다.** core에는 직렬화할 타입과 저장소 계약을 둔다. 구체적인 MCP 연결은 SDK에서 다루고 core는 `Arc<dyn Toolset>`을 받는다. [MCP가 이미 core를 사용하므로](../../crates/stonetread-mcp/Cargo.toml) 반대 방향을 추가하면 순환 의존이 생긴다. 비동기 연결을 실행하는 Rust의 `assemble`에는 `.await`가 필요하다.
-- **Skill 전용 도구를 구분한다.** [AgentBuilder](../../crates/stonetread-core/src/agent.rs)는 `skill_tool`과 `skill_toolset_source`로 이름 참조 후보를 등록한다. Catalog에도 이 구분을 유지한다. Skill이 활성화되기 전에는 해당 도구가 모델에 보이지 않아야 한다. YAML에서 같은 이름을 일반 도구로 지정해도 제한을 풀 수 없어야 한다.
-- **정의와 인스턴스를 구분한다.** 예를 들어 앱이 게시한 `devops`를 팀 두 곳에 배정하면 하나의 정의 키만으로는 어떤 연결을 쓸지 알 수 없다. 우선 [기존 예제](../../crates/stonetread/tests/app/memory.rs)처럼 각 인스턴스에 실행 키를 부여한다. 앱의 소스가 이 키로 기본 정의를 찾아 실행 키에 맞춰 반환하고, 원본 키와 버전을 추적한다. 인스턴스가 고른 계정은 연결 함수를 호출하기 전에 결정한다. 원문 순서에서 연결 후에 실행되는 `agent_layer`만으로는 늦다.
+- **Skill 전용 도구를 구분한다.** [AgentBuilder](../../crates/stonetread-core/src/agent.rs)는 도구를 한 번 등록하고 `skill_only`로 이름 참조에만 허용할 항목을 제한한다. Catalog도 같은 이름 제한을 검사한다. Skill이 활성화되기 전에는 해당 도구가 모델에 보이지 않아야 한다. YAML에서 같은 이름을 일반 도구로 지정해도 제한을 풀 수 없어야 한다.
+- **정의와 인스턴스를 구분한다.** 예를 들어 앱이 게시한 `devops`를 팀 두 곳에 배정하면 하나의 정의 키만으로는 어떤 연결을 쓸지 알 수 없다. 우선 [기존 예제](../../crates/stonetread/tests/app/memory.rs)처럼 각 인스턴스에 실행 키를 부여한다. 앱의 소스가 이 키로 기본 정의를 찾아 실행 키에 맞춰 반환하고, 원본 키와 버전을 추적한다. 인스턴스가 고른 계정은 연결 함수를 호출하기 전에 결정한다. `source_layer`로 추가한 자원은 SDK가 동적 공급자 호출 전에 다시 검사한다.
 - **파일 재적용을 두 단계로 나눈다.** 새 파일 집합을 별도로 읽고 그 집합 안에서 중복 키와 하위 Agent 참조를 검사한다. 위임 설명은 명시한 값, 대상 정의의 설명 순서로 찾고 둘 다 없으면 저장 전에 오류를 낸다. Runtime 검사를 통과한 뒤 전체를 교체한다. 실패하면 이전 집합과 버전을 유지한다. 파일 지침을 펼친 뒤 크기를 다시 검사하고 정규화한 JSON에 안정적인 키 순서를 적용한다.
 - **입력 오류와 실행 오류를 구별한다.** Python에서 이미 `dict`가 된 요청은 중복 키를 잃는다. 원문 검증이 필요한 API는 바이트를 받는다. 필드 오류 목록은 검사 API로 반환한다. [ResolveError](../../crates/stonetread-core/src/error.rs)는 현재 문자열과 존재 여부만 전달한다. 실행 실패에는 민감한 원문을 넣지 않고 오류 코드와 안전한 경로를 남긴다.
 - **검사 결과의 한계를 명시한다.** `#[doc(hidden)] pub` 생성자는 외부 호출이 가능하다. `CheckedAgent`는 실수 방지용으로 쓰고 저장소의 신뢰 근거로 삼지 않는다. 선언되지 않은 원격 멤버는 연결 전에는 존재를 확정할 수 없다. 명시한 멤버가 실제 목록에 없을 때의 실패와 선택적 연결 부재를 구분한다.

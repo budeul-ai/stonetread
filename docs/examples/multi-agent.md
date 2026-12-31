@@ -220,7 +220,7 @@ assert (await queued.wait()).outcome == "cancelled"
 
 [전체 코드](../../examples/handbook/python/app-request-queue.py)
 
-이미 저장한 메시지와 완료된 run은 조회할 수 있다. 답을 쓰다 중지된 경우에는 저장한 부분에 `metadata.stonetread.incomplete`가 붙을 수 있다. 하나의 run만 취소하려면 Rust는 `runtime.cancel(&handle.run_ref())`, Python은 `runtime.cancel(handle)`을 호출한다.
+이미 저장한 메시지와 완료된 run은 조회할 수 있다. 답을 쓰다 중지된 경우에는 저장한 부분에 `metadata.stonetread.incomplete`가 붙을 수 있다. 하나의 run만 취소하려면 Rust는 `handle.cancel().await?`, Python은 `await handle.cancel()`을 호출한다.
 
 ## 조류 도감의 인쇄 전 검토 {#proof-desk}
 
