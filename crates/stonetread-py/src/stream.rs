@@ -9,7 +9,7 @@ use pyo3::exceptions::{PyStopAsyncIteration, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyString};
 use stonetread::{
-    Author, RunId, ThreadId, agui, agui::RunTextCursor, agui::RunTextEvent, agui::RunTextStream,
+    Author, RunRef, ThreadId, agui, agui::RunTextCursor, agui::RunTextEvent, agui::RunTextStream,
     agui::Subscribe, agui::Subscription, agui::ThreadWatch, task::TaskWatch,
 };
 use tokio::sync::Mutex;
@@ -209,8 +209,10 @@ fn run_text_event_to_py(py: Python<'_>, event: RunTextEvent) -> PyResult<Bound<'
     let mut record = Record::new(py);
     if let Some(cursor) = event.cursor() {
         let value = Record::new(py)
-            .set("thread_id", cursor.thread_id.as_str())?
-            .set("run_id", cursor.run_id.as_str())?
+            .set(
+                "run",
+                convert::run_ref_to_py(py, &RunRef::new(&cursor.scope, &cursor.run_id))?,
+            )?
             .set("seq", cursor.seq)?
             .build("RunTextCursor")?;
         record = record.set("cursor", value)?;
@@ -249,14 +251,13 @@ impl RunTextSubscription {
     pub(crate) fn open(
         py: Python<'_>,
         facade: Arc<Facade>,
-        thread: ThreadId,
-        run_id: RunId,
+        run: RunRef,
         by: Author,
         after: Option<RunTextCursor>,
     ) -> PyResult<Opening<'_, Self>> {
         let state = StreamState::new(None);
         let opening = state.open(py, async move {
-            agui::subscribe_run_text(&facade.get()?, &thread, &run_id, &by, after.as_ref()).await
+            agui::subscribe_run_text(&facade.get()?, &run, &by, after.as_ref()).await
         })?;
         Ok((Self { state }, opening))
     }

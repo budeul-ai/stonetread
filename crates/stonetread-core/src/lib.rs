@@ -98,8 +98,8 @@ pub use gate::{
 };
 pub use grant::{Grant, GrantLookup, GrantQuery, NewGrant, check_grant_key};
 pub use id::{
-    AgentKey, Author, ExecutionScope, GrantId, MAX_ID_LEN, MessageId, QuestionId, RunId, ThreadId,
-    ToolCallId,
+    AgentInstanceId, AgentKey, Author, ExecutionScope, GrantId, MAX_ID_LEN, MessageId, QuestionId,
+    RunId, ThreadId, ToolCallId,
 };
 pub use limits::MAX_ACCOUNT_LEN;
 pub use message::{Activity, Message, Role, StoredMessage};

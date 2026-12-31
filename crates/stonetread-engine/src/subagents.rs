@@ -575,6 +575,12 @@ fn child_request(live: &Live, child: &Child, background: Option<String>) -> NewR
         requested_by: record.requested_by.clone(),
         messages,
         request: StoredRunRequest {
+            agent_instance: record
+                .request
+                .delegate_instances
+                .get(&child.subagent.key)
+                .cloned(),
+            delegate_instances: record.request.delegate_instances.clone(),
             requested_by_name: record.request.requested_by_name.clone(),
             subagent_parent: Some(
                 SubagentParent::new(

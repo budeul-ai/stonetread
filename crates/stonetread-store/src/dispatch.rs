@@ -219,6 +219,22 @@ impl Record {
         })
     }
 
+    /// A later step cannot read a role's private context if another
+    /// assignee reserved that role before the preceding step finished.
+    pub fn refuse_assigned(&mut self, run: &RunId, now: UtcDateTime) -> Result<()> {
+        self.apply(
+            run,
+            Change::Finish {
+                status: RunStatus::Failed,
+                waits: Waits::Nothing,
+                carrier: None,
+                reason: Some("agent_instance_required".into()),
+            },
+            now,
+        )?;
+        Ok(())
+    }
+
     pub fn reservation(&self, now: UtcDateTime) -> RunRecord {
         let step = &self.snapshot.steps[self.position];
         let request = StoredRunRequest {

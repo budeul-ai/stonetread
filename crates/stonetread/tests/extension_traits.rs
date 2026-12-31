@@ -163,7 +163,7 @@ async fn a_store_wrapper_opts_into_delegated_approvals_explicitly() -> stonetrea
         .run(RunRequest::new(&thread, "assistant").message(Message::user("Send").author(&by)))
         .await?;
     let result = run.wait().await?;
-    let pending = runtime.questions_for(&thread, &by).await?;
+    let pending = runtime.questions_for(&by).thread(&thread).await?.items;
     assert_eq!(pending.len(), 1);
     assert_eq!(result.pending_questions, pending);
     let resumed = runtime
@@ -213,7 +213,10 @@ async fn exact_answer_requires_a_capable_store_for_a_delegated_run() -> stonetre
         .await
         .unwrap_err();
     assert_eq!(error.code(), ErrorCode::InvalidArgument);
-    assert_eq!(writer.questions_for(&thread, &by).await?, questions);
+    assert_eq!(
+        writer.questions_for(&by).thread(&thread).await?.items,
+        questions
+    );
     task.cancel().await?;
     reader.shutdown().await;
     writer.shutdown().await;

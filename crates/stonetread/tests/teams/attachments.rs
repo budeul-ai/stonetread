@@ -36,10 +36,14 @@ impl FileStore for Revoked {
                 }
                 FilePurpose::Admit => self.admit.load(Ordering::SeqCst),
                 FilePurpose::Delegate => {
-                    assert_eq!(cx.agent.as_ref().unwrap().as_str(), "mail");
                     let team = cx.team.as_ref().unwrap();
+                    let agent = if team.task == team.root {
+                        "lead"
+                    } else {
+                        "mail"
+                    };
+                    assert_eq!(cx.agent.as_ref().unwrap().as_str(), agent);
                     assert_eq!(cx.scope.conversation_id(), Some(&team.thread));
-                    assert_ne!(team.root, team.task);
                     assert_eq!(cx.run_id.as_ref().unwrap().as_str(), team.instance);
                     self.delegate.load(Ordering::SeqCst)
                 }
@@ -207,6 +211,41 @@ async fn manual_publication_rechecks_all_files(store: Shared, clock: ClockOffset
     assert_eq!(page.messages.len(), 1);
     assert_eq!(page.messages[0].parts, answer.parts);
     assert_eq!(model.requests().len(), 1);
+    rt.shutdown().await;
+    model.assert_done();
+}
+
+async fn steering_rechecks_the_same_private_root_input(store: Shared, clock: ClockOffset) {
+    let pause = Pause::new();
+    let model = ScriptedProvider::new().script(
+        "lead",
+        [
+            Reply::text("draft").pause_after(0, pause.clone()),
+            Reply::text("final"),
+        ],
+    );
+    let rt = host(store, clock, &model, Revoked::default()).await;
+    let thread = ThreadId::generate();
+    let by = author();
+    let input = file("drawing", 2);
+    let task = rt
+        .start_task(TaskRequest::for_message(
+            &thread,
+            "lead",
+            &by,
+            Message::user("Inspect").attachment(input.clone()),
+        ))
+        .await
+        .unwrap();
+    pause.entered().await;
+    task.steer(&by, "legend", "Check the legend.")
+        .await
+        .unwrap();
+    pause.release();
+    let answer = task.wait().await.unwrap();
+    assert_eq!(answer.status, TaskStatus::Completed);
+    assert_eq!(sent(&model, "lead", 0), std::slice::from_ref(&input));
+    assert_eq!(sent(&model, "lead", 1), [input]);
     rt.shutdown().await;
     model.assert_done();
 }
@@ -489,7 +528,129 @@ async fn synchronous_background_is_text_only(store: Shared, clock: ClockOffset) 
     model.assert_done();
 }
 
+async fn handoff_runtime(
+    store: Shared,
+    clock: ClockOffset,
+    model: &ScriptedProvider,
+    files: &Revoked,
+    reader: ThreadId,
+) -> Runtime {
+    Runtime::builder()
+        .store(store)
+        .clock(clock)
+        .worker(crate::support::test_worker())
+        .model_provider(model.clone())
+        .file_store(files.clone())
+        .agent(
+            Agent::builder("lead")
+                .model("scripted:lead")
+                .collaboration(Collaboration::new())
+                .build()
+                .unwrap(),
+        )
+        .agent(
+            Agent::builder("desk")
+                .model("scripted:desk")
+                .background_agent("lead")
+                .build()
+                .unwrap(),
+        )
+        .background_task_policy(move |req| {
+            let reader = reader.clone();
+            async move {
+                let id = req.origin.source.unwrap().message_id;
+                let task = TaskRequest::new(
+                    reader,
+                    "lead",
+                    &req.requested_by,
+                    id.as_str(),
+                    if id == "mismatch" {
+                        "different"
+                    } else {
+                        "look"
+                    },
+                )
+                .inherit_attachments(id != "plain");
+                Ok(Some(stonetread::task::BackgroundDecision::start(task)))
+            }
+        })
+        .build()
+        .await
+        .unwrap()
+}
+
+async fn host_handoff_uses_only_the_launching_input(store: Shared, clock: ClockOffset) {
+    let by = author();
+    let desk = ThreadId::generate();
+    let destination = ThreadId::generate();
+    let reader = destination.clone();
+    let input = file("chosen", 2);
+    let model = ScriptedProvider::new().script(
+        "lead",
+        [Reply::text("with file"), Reply::text("without file")],
+    );
+    let files = Revoked::default();
+    let rt = handoff_runtime(store, clock, &model, &files, reader).await;
+    assert!(
+        rt.start_task(
+            TaskRequest::new(&destination, "lead", &by, "host", "look").inherit_attachments(true)
+        )
+        .await
+        .is_err()
+    );
+    for (id, selected) in [
+        ("ok", true),
+        ("plain", false),
+        ("mismatch", false),
+        ("denied", false),
+    ] {
+        files.delegate.store(id == "denied", Ordering::SeqCst);
+        model.queue_for(
+            "desk",
+            Reply::call("start_task", json!({"instruction":"invented"})),
+        );
+        model.queue_for("desk", Reply::text("done"));
+        let mut msg = Message::user("look").id(id).author(&by);
+        if id != "plain" {
+            msg.push_attachment(input.clone());
+        }
+        let run = rt
+            .run(
+                RunRequest::new(&desk, "desk")
+                    .requested_by(&by)
+                    .message(msg),
+            )
+            .await
+            .unwrap();
+        assert_eq!(run.wait().await.unwrap().text(), "done");
+        let task = rt.task_for_request(&destination, id, &by).await.unwrap();
+        if id == "mismatch" {
+            assert!(task.is_none());
+            continue;
+        }
+        let result = tokio::time::timeout(Duration::from_secs(12), task.unwrap().wait())
+            .await
+            .unwrap()
+            .unwrap();
+        if id == "denied" {
+            assert_ne!(result.status, TaskStatus::Completed);
+        } else {
+            assert_eq!(result.status, TaskStatus::Completed);
+            let expected = selected
+                .then(|| input.clone())
+                .into_iter()
+                .collect::<Vec<_>>();
+            assert_eq!(sent(&model, "lead", usize::from(!selected)), expected);
+        }
+    }
+    assert_eq!(rt.stored_messages(&destination).await.unwrap(), []);
+    rt.shutdown().await;
+    model.assert_done();
+}
+
 on_both_stores!(
+    host_handoff_uses_only_the_launching_input,
+    steering_rechecks_the_same_private_root_input,
     file_only_task_reconnects,
     manual_publication_rechecks_all_files,
     steering_keeps_only_the_final_attachment,

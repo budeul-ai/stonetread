@@ -121,7 +121,7 @@ async fn suspend_resume_and_replay_over_http() {
     assert_eq!(count.load(Ordering::SeqCst), 0);
     let thread = ThreadId::from("mail");
     let by = Author::user("sam");
-    let open = rt.questions_for(&thread, &by).await.unwrap();
+    let open = rt.questions_for(&by).thread(&thread).await.unwrap().items;
     assert_eq!(open.len(), 1);
     assert_eq!(open[0].id.as_str(), card.id);
     assert_eq!(
@@ -148,7 +148,10 @@ async fn suspend_resume_and_replay_over_http() {
     assert!(client.messages().iter().any(
         |m| matches!(m,agui::Message::Assistant(a) if a.content.as_deref()==Some("Sent once."))
     ));
-    assert_eq!(rt.questions_for(&thread, &by).await.unwrap(), []);
+    assert_eq!(
+        rt.questions_for(&by).thread(&thread).await.unwrap().items,
+        []
+    );
     let (mut another, replayed) = request_card(&url).await;
     assert_eq!(replayed, card);
     another.set_next_run_id("resume");
@@ -229,7 +232,10 @@ async fn task_question_stays_out_of_the_conversation_resume() {
     })).send().await.unwrap();
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     assert_eq!(count.load(Ordering::SeqCst), 0);
-    assert_eq!(rt.questions_for(&thread, &by).await.unwrap(), open);
+    assert_eq!(
+        rt.questions_for(&by).thread(&thread).await.unwrap().items,
+        open
+    );
     rt.answer(&thread, [Answer::approve(&open[0].id)], &by)
         .await
         .unwrap();

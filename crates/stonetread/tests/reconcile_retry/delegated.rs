@@ -99,8 +99,18 @@ async fn verify_reopened(
     let target = task.retry_target(by, &q).await?.context("missing target")?;
     assert_eq!(target.approved_by, *owner);
     assert_eq!(target.approval.requested_by, Some(reader.clone()));
-    assert_eq!(start.questions_for(&app.thread, &reader).await?, []);
-    assert_eq!(start.questions_for(&app.thread, &other).await?, []);
+    assert_eq!(
+        start
+            .questions_for(&reader)
+            .thread(&app.thread)
+            .await?
+            .items,
+        []
+    );
+    assert_eq!(
+        start.questions_for(&other).thread(&app.thread).await?.items,
+        []
+    );
     let (root_id, task_id) = (root.id().to_owned(), task.id().to_owned());
     start.shutdown().await;
     drop((root, task, start));

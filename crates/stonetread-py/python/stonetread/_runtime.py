@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from enum import StrEnum
 from types import FrameType, MappingProxyType
-from typing import TYPE_CHECKING, Any, Protocol, Self, overload
+from typing import TYPE_CHECKING, Any, Literal, Protocol, Self, overload
 
 from . import _native
 from ._native import (
@@ -57,6 +57,7 @@ if TYPE_CHECKING:
         Grant,
         Message,
         PendingQuestion,
+        QuestionPage,
         RunSummary,
         StoredMessage,
         SubagentRun,
@@ -78,6 +79,8 @@ if TYPE_CHECKING:
         skills: Sequence[str]
         task_timeout: Seconds | None
         subtree_limits: Mapping[str, Collaboration] | None
+        agent_instance: str | None
+        delegate_instances: Mapping[str, str] | None
 
 __all__ = ["Runtime", "Stream", "WorkerSettings", "ExecutionLimits"]
 
@@ -456,6 +459,8 @@ class Runtime:
     background actions. Return a BackgroundStart for a private launch, a
     BackgroundAccess for one control action, or None to deny it. A dynamic
     lead still needs its own collaboration limits. Ordinary tool gates apply.
+    Set `allow_threadless_tasks=True` only with a background policy that
+    authorizes the destination of a start from an independent run.
 
     `agent_policy(start, resources)` authorizes the resources of fixed, sourced
     and custom-resolved agents. Return True to allow this step. A changed model,
@@ -510,6 +515,7 @@ class Runtime:
         may_answer: Callable[[PendingQuestion, Answer, Author], bool | Awaitable[bool]] | None = None,
         may_view_question: Callable[[PendingQuestion, Author], bool | Awaitable[bool]] | None = None,
         delegated_approvals: bool = False,
+        allow_threadless_tasks: bool = False,
         require_declared_permissions: bool = False,
         context_policy: ContextPolicy | None = None,
         output_speed: OutputSpeed | None = None,
@@ -530,6 +536,8 @@ class Runtime:
             raise TypeError("task_observers= must map observer names to callables or observer objects")
         if data is not None and not isinstance(data, Mapping):
             raise TypeError(f"data= is a dict, not {type(data).__name__}: data={{\"db\": db}}")
+        if not isinstance(allow_threadless_tasks, bool):
+            raise TypeError("allow_threadless_tasks must be a bool")
         if not isinstance(delegated_approvals, bool):
             raise TypeError("delegated_approvals must be a bool")
         if not isinstance(require_declared_permissions, bool):
@@ -561,6 +569,7 @@ class Runtime:
             "may_answer": may_answer,
             "may_view_question": may_view_question,
             "delegated_approvals": delegated_approvals,
+            "allow_threadless_tasks": allow_threadless_tasks,
             "require_declared_permissions": require_declared_permissions,
             "context_policy": context_policy,
             "output_speed": output_speed,
@@ -880,6 +889,8 @@ class Runtime:
         refuse_questions: bool = False, reuse_thread_grants: bool = False,
         skills: Sequence[str] = (), task_timeout: Seconds | None = None,
         subtree_limits: Mapping[str, Collaboration] | None = None,
+        agent_instance: str | None = None,
+        delegate_instances: Mapping[str, str] | None = None,
         delegate_attachments: Mapping[str, Sequence[FileRef]] | None = None,
     ) -> TaskHandle:
         """Start a private task with a string instruction and request_id, or a Message.
@@ -907,6 +918,8 @@ class Runtime:
             refuse_questions=refuse_questions, reuse_thread_grants=reuse_thread_grants,
             skills=skills, task_timeout=task_timeout,
             subtree_limits=None if subtree_limits is None else dict(subtree_limits),
+            agent_instance=agent_instance,
+            delegate_instances=None if delegate_instances is None else dict(delegate_instances),
             delegate_attachments=None if delegate_attachments is None else dict(delegate_attachments),
         )
 
@@ -1004,6 +1017,8 @@ class Runtime:
         agent: str | None = None,
         *,
         threadless: bool = False,
+        agent_instance: str | None = None,
+        delegate_instances: Mapping[str, str] | None = None,
         messages: Sequence[Message] = (),
         client_tools: Sequence[Mapping[str, Any]] | None = None,
         requested_by: str | None = None,
@@ -1019,6 +1034,8 @@ class Runtime:
         the supplied messages, agent instructions, and custom context sources. Independent runs
         skip the built-in `RecentRuns` conversation history. Supply a stable `run_id` to retry
         the same request or reconnect later. The handle can be dropped in either mode.
+        agent_instance is a trusted host identity. delegate_instances maps roles
+        to their identities. Neither confers rights or shares a conversation.
 
         wait_for delays admission until the selected tasks of the requester complete
         successfully. Cancelling this wait leaves the tasks running. Private results
@@ -1040,6 +1057,8 @@ class Runtime:
             thread,
             agent,
             messages=messages,
+            agent_instance=agent_instance,
+            delegate_instances=None if delegate_instances is None else dict(delegate_instances),
             client_tools=tool_specs,
             requested_by=requested_by,
             run_id=run_id,
@@ -1055,13 +1074,30 @@ class Runtime:
         seq: int = await self._rt().append(thread, messages)
         return seq
 
-    async def questions_for(self, thread: str, *, by: str) -> list[PendingQuestion]:
-        """Return blocking tool questions visible to this authenticated user.
+    async def questions_for(
+        self, by: str | Author, *,
+        thread: str | None = None,
+        agent_instance: str | None = None,
+        task: str | None = None,
+        run: RunRef | None = None,
+        kind: Literal["approval", "input", "retry"] | None = None,
+        limit: int | None = None,
+        after: str | None = None,
+    ) -> QuestionPage:
+        """Page through this user's active tool approvals, inputs and retries.
 
-        Check access to the thread before calling. The runtime checks the submitted
-        answer separately, including the user's current permission to answer.
+        Authenticate the user and enforce application access before disclosing
+        questions. With a custom policy, select a thread or an exact run.
+        Keep the same user and filters when continuing with page.next.
+        Use run_handle(question.run_ref).answer_once for the exact asking run.
+        Answering checks permissions again.
         """
-        return await self._rt().questions_for(thread, by)
+        if run is not None and not isinstance(run, RunRef):
+            raise TypeError("run must be a RunRef")
+        return await self._rt().questions_for(
+            by, thread=thread, agent_instance=agent_instance, task=task, run=run,
+            kind=kind, limit=limit, after=after,
+        )
 
     async def answer(self, thread: str, answers: Sequence[Answer], *, by: str | Author) -> RunHandle:
         """Answer questions in a conversation. For one run, use `run.answer(...)`.
@@ -1157,12 +1193,14 @@ class Runtime:
         *,
         granted_by: str | None = None,
         agent: str | None = None,
+        agent_instance: str | None = None,
         thread: str | None = None,
         include_revoked: bool = False,
     ) -> list[Grant]:
         """List matching live approvals. Set include_revoked to also see expired and revoked rows."""
         grants: list[Grant] = await self._rt().grants(
-            granted_by=granted_by, agent=agent, thread=thread, include_revoked=include_revoked
+            granted_by=granted_by, agent=agent, agent_instance=agent_instance,
+            thread=thread, include_revoked=include_revoked,
         )
         return grants
 
@@ -1172,6 +1210,7 @@ class Runtime:
         key: str,
         *,
         granted_by: str,
+        agent_instance: str | None = None,
         account: str | None = None,
         connection: ToolConnection | None = None,
         target: ToolTarget | None = None,
@@ -1187,6 +1226,7 @@ class Runtime:
             agent,
             key,
             granted_by=granted_by,
+            agent_instance=agent_instance,
             account=account,
             connection=connection,
             target=target,

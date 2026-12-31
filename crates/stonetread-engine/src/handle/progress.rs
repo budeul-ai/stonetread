@@ -99,7 +99,9 @@ async fn read(
         || row.request.subagent_parent.is_some()
         || crate::invocation::private_scope(&row.scope)
         || from.is_some_and(|p| {
-            p.agent != row.agent || p.request.dispatch_id != row.request.dispatch_id
+            p.agent != row.agent
+                || p.request.agent_instance != row.request.agent_instance
+                || p.request.dispatch_id != row.request.dispatch_id
         })
     {
         return Err(Error::run_not_found(&at.scope, &at.run_id));
@@ -152,7 +154,10 @@ impl RunHandle {
             let mut parent = read(store, &visit(&id)?, by, None).await?;
             // A delayed non-blocking reply to a finished dispatch step becomes
             // an ordinary reader with no dispatch ID of its own (C3).
-            if row.agent != parent.agent || row.request.dispatch_id != parent.request.dispatch_id {
+            if row.agent != parent.agent
+                || row.request.agent_instance != parent.request.agent_instance
+                || row.request.dispatch_id != parent.request.dispatch_id
+            {
                 break;
             }
             let reserved = match step(store, &mut parent).await? {

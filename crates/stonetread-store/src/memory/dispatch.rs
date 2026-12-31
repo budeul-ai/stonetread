@@ -19,6 +19,7 @@ pub(super) fn admit(
         .ok_or_else(|| Error::invalid_argument("message already stored without this plan"))?;
     record.snapshot.message_seq = stored.seq;
     let run = record.reservation(tx.now);
+    tx.rows.check_assignee(&run.agent, &run.request)?;
     tx.add_run(run.clone());
     tx.tell(
         events,
@@ -46,6 +47,13 @@ pub(super) fn change(
         .ok_or_else(missing)?;
     let next = Arc::make_mut(record).apply(run, change, tx.now)?;
     if let Some(row) = &next {
+        if tx.rows.check_assignee(&row.agent, &row.request).is_err() {
+            let record = Arc::make_mut(&mut tx.rows.dispatches)
+                .get_mut(id)
+                .ok_or_else(missing)?;
+            Arc::make_mut(record).refuse_assigned(&row.run_id, tx.now)?;
+            return Ok(None);
+        }
         tx.add_run(row.clone());
     }
     Ok(next)

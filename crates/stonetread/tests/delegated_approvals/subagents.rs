@@ -240,6 +240,9 @@ async fn threadless_parent_can_answer_by_child_run(app: App) {
         .unwrap();
     let q = interrupt(&parent).await;
     assert!(q.origin.thread.is_none());
+    let pending = rt.questions_for(&app.user).await.unwrap().items;
+    assert_eq!(pending, std::slice::from_ref(&q));
+    assert_eq!(app.questions(&rt).await, []);
     let child = RunRef::standalone_child(q.origin.subagent.unwrap(), q.run_id);
     let resumed = rt
         .run_handle(&child)

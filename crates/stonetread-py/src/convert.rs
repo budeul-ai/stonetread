@@ -723,6 +723,15 @@ pub(crate) fn pending_question_to_py<'py>(
     Record::new(py)
         .set("id", question.id.as_str())?
         .set("kind", question_kind(question.kind))?
+        .set("_run", run_ref_to_py(py, &question.run_ref())?)?
+        .set("created_at", question.created_at)?
+        .set(
+            "agent_instance",
+            question
+                .agent_instance
+                .as_ref()
+                .map(stonetread::AgentInstanceId::as_str),
+        )?
         .set("origin", origin_to_py(py, &question.origin)?)?
         .set("blocking", question.blocking)?
         .set("gates_call", question.gates_call)?
@@ -965,6 +974,12 @@ pub(crate) fn run_start_to_py<'py>(
         .run_scope(start.scope(), start.run_id())?
         .set("run_id", start.run_id().as_str())?
         .set("agent", start.agent().as_str())?
+        .set(
+            "agent_instance",
+            start
+                .agent_instance()
+                .map(stonetread::AgentInstanceId::as_str),
+        )?
         .set("requested_by", opt_author_to_py(py, start.requested_by())?)?
         .set("attempt", start.attempt())?
         .set("restored_model", start.restored_model())?
@@ -989,6 +1004,13 @@ pub(crate) fn grant_to_py<'py>(py: Python<'py>, grant: &Grant) -> PyResult<Bound
     Record::new(py)
         .set("id", grant.id.0)?
         .set("agent", grant.agent.as_str())?
+        .set(
+            "agent_instance",
+            grant
+                .agent_instance
+                .as_ref()
+                .map(stonetread::AgentInstanceId::as_str),
+        )?
         .set("key", grant.key.as_str())?
         .set("account", grant.account.as_deref())?
         .set(
@@ -1105,6 +1127,19 @@ pub(crate) fn question_identity(obj: &Bound<'_, PyAny>) -> PyResult<PendingQuest
         text_arg(&field("run_id")?)?.into(),
     );
     q.origin = origin_from_py(&field("origin")?)?;
+    q.agent_instance = opt_string(&field("agent_instance")?)?.map(Into::into);
+    let run = field("_run")?;
+    if !run.is_none() {
+        let reference = run_ref_from_py(&run)?;
+        if reference.run_id != q.run_id {
+            return Err(PyTypeError::new_err("pending question run ID mismatch"));
+        }
+        q.scope = reference.scope;
+    }
+    let created = field("created_at")?;
+    if !created.is_none() {
+        q.created_at = created.extract()?;
+    }
     q.blocking = field("blocking")?.extract()?;
     q.gates_call = field("gates_call")?.extract()?;
     q.requested_by = opt_author(

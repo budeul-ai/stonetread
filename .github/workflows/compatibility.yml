@@ -37,6 +37,12 @@ jobs:
             fi
             git rev-parse --verify "$ref^{commit}"
           fi
+          # The entire 0.5.0 transition is reviewed against the published 0.4.5,
+          # even if the pull request base already contains unreleased 0.5 APIs.
+          if [[ $version == 0.5.0 ]] && { ! git rev-parse --verify --quiet "$ref^{commit}" || [[ "$(git rev-parse HEAD)" == "$(git rev-parse "$ref^{commit}")" ]]; }; then
+            ref=refs/tags/v0.4.5
+            git rev-parse --verify "$ref^{commit}"
+          fi
           # Until the first tag in a series, check against the base of this change.
           if ! git rev-parse --verify --quiet "$ref^{commit}"; then
             if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then

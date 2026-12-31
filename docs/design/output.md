@@ -123,9 +123,9 @@ StoneTread의 것은 그 열쇠 아래에 두거나 `stonetread.`를 붙인다(`
 **단계의 이벤트.** 모델 호출마다 `STEP_STARTED`, `STEP_FINISHED`를 내지 않는다. 압축만 이름 `compaction`의
 `STEP_STARTED`와 `STEP_FINISHED`로 감싼다.
 
-## 대화의 한 실행에서 텍스트 이어 읽기 {#run-text}
+## 한 실행에서 텍스트 이어 읽기 {#run-text}
 
-[`subscribe_run_text`](../components/streaming.mdx#run-text)는 접수된 대화 Run 하나의 텍스트만 읽는다. 앱은 구독을 열기 전에 요청자를 인증하고 대화 열람 권한을 확인한다. 다른 워커의 삭제 통지보다 이미 읽은 조각이 먼저 도착할 수 있으므로 각 조각을 전송하기 직전에 현재 공개 범위를 다시 확인한다. 도구 인자·결과, 추론, 오류 원문, 같은 대화의 다른 글은 전달하지 않는다. 도구를 쓰기 전의 초안도 포함될 수 있다. 검증이 필요한 답변은 앱이 확인한 뒤 공개한다.
+[`subscribe_run_text`](../components/streaming.mdx#run-text)는 `RunRef`로 지정한 대화 Run이나 `threadless` Run 한 건의 텍스트만 읽는다. 앱은 구독을 열기 전에 요청자를 인증하고 실행 열람 권한을 확인한다. 동기 자식, 팀 내부 실행과 직접 도구 호출은 이 구독에서 제외한다. 다른 워커의 삭제 통지보다 이미 읽은 조각이 먼저 도착할 수 있으므로 각 조각을 전송하기 직전에 현재 공개 범위를 다시 확인한다. 도구 인자·결과, 추론, 오류 원문, 같은 대화의 다른 글은 전달하지 않는다. 도구를 쓰기 전의 초안도 포함될 수 있다. 검증이 필요한 답변은 앱이 확인한 뒤 공개한다.
 
 | Rust `RunTextEvent` | Python `item.kind` | 화면에 적용할 내용 |
 | --- | --- | --- |
@@ -134,9 +134,9 @@ StoneTread의 것은 그 열쇠 아래에 두거나 `stonetread.`를 붙인다(`
 | `End` | `"end"` | 메시지를 닫는다. `incomplete`가 참이면 미완성이다. 같은 Run에 새 메시지가 올 수 있다. |
 | `Finished` | `"finished"` | 지정한 Run의 마지막 상태가 `status`에 들어 있다. |
 
-- 첫 구독은 `after=None`으로 시작한다. Rust의 `item.cursor()`와 Python의 `item.cursor`가 돌려주는 `RunTextCursor`는 대화와 실행 ID, 저장된 텍스트 이벤트 순번을 묶는다. 본문에 반영한 뒤 그 위치를 본문과 함께 저장한다. 메시지 중간에서 이어 읽을 때 보충하는 `Start`와 마지막 `Finished`에는 커서가 없다. 이때는 저장한 위치를 유지한다.
-- 구독을 닫아도 실행은 계속된다. 다른 워커가 같은 Run을 인계하면 저장된 순서로 읽는다. 승인 대기는 `interrupted`, 병합은 `merged`로 끝난다. 시작 전 취소·병합처럼 텍스트가 없는 실행도 끝 상태를 전달한다. 후속 실행이나 병합 대상은 [`run_snapshot`](api.md#ag-ui-요청-받기)에서 확인하고, 열람 권한을 다시 검사한 뒤 별도로 구독한다.
-- 요청자 기록이 없거나 요청자가 다르거나 실행을 찾지 못하면 `INVALID_ARGUMENT`다. 다른 대화·실행의 커서, 텍스트 이외의 위치, 미래 순번이나 정리된 이력으로 열어도 같은 오류다. 대화 접근과 원래 요청자를 확인하고, 이력이 만료됐으면 `run_snapshot`에서 상태와 확정된 본문을 조회한다. 읽는 도중 기록이 유실되면 `STORE_FAILED`다. 대화 삭제와 Runtime 종료는 각각 `THREAD_DELETED`와 `SHUT_DOWN`으로 끝난다.
+- 첫 구독은 `after=None`으로 시작한다. Rust의 `item.cursor()`와 Python의 `item.cursor`가 돌려주는 `RunTextCursor`는 실행 범위와 Run ID, 저장된 텍스트 이벤트 순번을 묶는다. 같은 문자열로 대화와 독립 실행을 식별해도 커서는 서로 바꿔 쓸 수 없다. 본문에 반영한 뒤 그 위치를 본문과 함께 저장한다. 메시지 중간에서 이어 읽을 때 보충하는 `Start`와 마지막 `Finished`에는 커서가 없다. 이때는 저장한 위치를 유지한다.
+- 구독을 닫아도 실행은 계속된다. 다른 워커가 같은 Run을 인계하면 저장된 순서로 읽는다. 승인 대기는 `interrupted`, 병합은 `merged`로 끝난다. 시작 전 취소·병합처럼 텍스트가 없는 실행도 끝 상태를 전달한다. 후속 실행이나 병합 대상은 `RunHandle::progress`로 확인하고, 열람 권한을 다시 검사한 뒤 별도로 구독한다.
+- 요청자 기록이 없거나 요청자가 다르거나 실행을 찾지 못하면 `INVALID_ARGUMENT`다. 다른 대화·실행의 커서, 텍스트 이외의 위치, 미래 순번이나 정리된 이력으로 열어도 같은 오류다. 실행 접근과 원래 요청자를 확인하고, 이력이 만료됐으면 대화에서 [`run_snapshot`](api.md#ag-ui-요청-받기), 독립 실행에서 `RunHandle::wait`로 확정된 결과를 조회한다. 읽는 도중 기록이 유실되면 `STORE_FAILED`다. 대화 삭제와 Runtime 종료는 각각 `THREAD_DELETED`와 `SHUT_DOWN`으로 끝난다.
 - 이 읽기는 새 입력을 접수하지 않는다. 한 POST의 응답 전체를 받을 때는 `respond_run`, 여러 Run에 걸친 [독립 Task의 비공개 기록](collaboration.md#task-events)에는 `subscribe_task`를 사용한다. 대화 없는 실행의 결과는 해당 `RunRef`로 핸들을 찾아 읽는다.
 
 ## 구독

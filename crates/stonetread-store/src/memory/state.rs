@@ -200,6 +200,7 @@ impl GrantRow {
 /// five things (G3).
 pub(super) struct GrantPut {
     pub(super) agent: AgentKey,
+    pub(super) agent_instance: Option<stonetread_core::AgentInstanceId>,
     pub(super) key: String,
     /// '' for a call without an account.
     pub(super) account: String,
@@ -330,6 +331,7 @@ impl World {
             let grant = &row.grant;
             grant.revoked_at.is_none()
                 && grant.agent == put.agent
+                && grant.agent_instance == put.agent_instance
                 && grant.key == put.key
                 && grant.account.as_deref().unwrap_or_default() == put.account
                 && grant.account_owner == put.account_owner
@@ -347,6 +349,7 @@ impl World {
         let grant = Grant {
             id: GrantId(self.counters.next_grant()),
             agent: put.agent,
+            agent_instance: put.agent_instance,
             key: put.key,
             account: Some(put.account).filter(|account| !account.is_empty()),
             account_owner: put.account_owner,
@@ -370,6 +373,27 @@ impl World {
 }
 
 impl ScopeRows {
+    pub(super) fn check_assignee(
+        &self,
+        agent: &AgentKey,
+        request: &stonetread_core::StoredRunRequest,
+    ) -> Result<()> {
+        if self.scope.conversation_id().is_some()
+            && let Some(first) = self.runs.iter().find(|row| row.run.agent == *agent)
+        {
+            crate::rules::check_assignee(
+                request,
+                first
+                    .run
+                    .request
+                    .agent_instance
+                    .as_ref()
+                    .map_or("", stonetread_core::AgentInstanceId::as_str),
+            )?;
+        }
+        Ok(())
+    }
+
     fn new(scope: ExecutionScope, now: UtcDateTime) -> Self {
         let conversation = scope.conversation_id().map(|_| ConversationRow {
             archived_at: None,
@@ -847,10 +871,15 @@ impl Tx<'_> {
     }
 
     /// The remembered approval exists, is not revoked and has not expired (S3).
-    pub(super) fn grant_is_live(&self, start: &stonetread_core::ToolCallStart) -> bool {
+    pub(super) fn grant_is_live(
+        &self,
+        start: &stonetread_core::ToolCallStart,
+        request: &stonetread_core::StoredRunRequest,
+    ) -> bool {
         self.grants.iter().any(|row| {
             let g = &row.grant;
             Some(g.id) == start.grant_id
+                && g.agent_instance == request.agent_instance
                 && row.is_live(self.now)
                 && g.account.as_deref().unwrap_or_default()
                     == start.account.as_deref().unwrap_or_default()

@@ -288,7 +288,9 @@ fn summary_text(live: &Live, window: &Window, through: u64) -> String {
         calls: window.calls.clone(),
         questions: window.questions.clone(),
     };
-    let mut messages = request_of(live, &part).0.messages;
+    let mut messages = request_of(live, &part, &mut ModelToolContext::new())
+        .0
+        .messages;
     messages.remove(0);
     // The framework's own "continue" message is not part of the conversation (D25).
     if messages.last().and_then(ChatMessage::framework) == Some(FrameworkMessage::Continue) {

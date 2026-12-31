@@ -149,6 +149,7 @@ impl Store for MemoryStore {
                     let mut accepted = input::record_in(tx, input, events)?;
                     for record in crate::dispatch::routed(&scope, &accepted, &routes)? {
                         let run = record.reservation(tx.now);
+                        tx.rows.check_assignee(&run.agent, &run.request)?;
                         tx.add_run(run.clone());
                         Arc::make_mut(&mut tx.rows.dispatches)
                             .insert(record.snapshot.message_id.clone(), Arc::new(record));
@@ -1100,6 +1101,16 @@ impl Store for MemoryStore {
         Box::pin(async move {
             crate::checks::questions_query(query)?;
             Ok(self.with(|world, _| reads::questions(world, query)))
+        })
+    }
+
+    fn question_candidates<'a>(
+        &'a self,
+        query: &'a stonetread_core::store::QuestionSearch,
+    ) -> StoreFuture<'a, stonetread_core::store::QuestionBatch> {
+        Box::pin(async move {
+            crate::checks::question_search(query)?;
+            self.with(|world, _| reads::question_candidates(world, query))
         })
     }
 

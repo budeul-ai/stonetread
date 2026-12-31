@@ -716,6 +716,12 @@ pub type ModelStream = Pin<Box<dyn Stream<Item = Result<ModelEvent, ModelError>>
 #[derive(Clone, Default)]
 #[non_exhaustive]
 pub struct ModelToolContext {
+    /// Visible public user inputs in this request, keyed by the message ID in
+    /// the current execution scope. Indices are into `ModelRequest.messages`
+    /// before provider-specific filtering. Removed and hidden messages have
+    /// no entry. These IDs are local routing data, never model instructions
+    /// or authorization. Empty for compaction and direct provider calls.
+    pub input_positions: std::collections::BTreeMap<crate::MessageId, usize>,
     /// Selected parts, indexed in the final request before provider-specific filtering.
     pub parts: std::collections::BTreeMap<usize, Vec<crate::ContentPart>>,
     pub(crate) files: Option<crate::files::ModelFiles>,

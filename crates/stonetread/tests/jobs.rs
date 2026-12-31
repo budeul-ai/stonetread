@@ -332,3 +332,88 @@ async fn only_distinct_children_count_towards_fanout() -> stonetread::Result<()>
     assert_eq!(jobs.prune(Duration::ZERO, 100).await?, 65);
     Ok(())
 }
+
+#[cfg(feature = "mysql")]
+#[cfg_attr(
+    not(stonetread_test_mysql),
+    ignore = "requires STONETREAD_TEST_MYSQL_URL"
+)]
+#[tokio::test]
+async fn host_transaction_controls_all_handlers() -> anyhow::Result<()> {
+    use stonetread_store::testing::TestDatabase;
+    let Some(db) = TestDatabase::create("st_atomic_jobs").await else {
+        return Ok(());
+    };
+    let other = TestDatabase::create("st_other_jobs").await.unwrap();
+    let store = db.store();
+    let pool = store.pool();
+    let calls = Arc::new(Calls::default());
+    let jobs = setup(&calls).start(store.jobs()).await?;
+
+    let mut wrong = other.store().pool().begin().await?;
+    assert!(
+        jobs.emit_in(&mut wrong, "wrong", Changed(42))
+            .await
+            .is_err()
+    );
+    wrong.rollback().await?;
+    let memory = setup(&calls).start(MemoryJobs::new()).await?;
+    let mut tx = pool.begin().await?;
+    assert!(
+        memory
+            .emit_in(&mut tx, "memory", Changed(42))
+            .await
+            .is_err()
+    );
+    memory.shutdown().await;
+    let ids = jobs.emit_in(&mut tx, "update", Changed(42)).await?;
+    assert_eq!(ids, jobs.ids::<Changed>("update")?);
+    for id in &ids {
+        assert!(jobs.status(id).await?.is_none());
+    }
+    tx.rollback().await?;
+    for id in &ids {
+        assert!(jobs.status(id).await?.is_none());
+    }
+
+    // Submit a conflicting row only for the last handler in storage order.
+    // Even a host catching the error cannot commit the earlier insert.
+    let key = (0..100)
+        .map(|n| n.to_string())
+        .find(|k| {
+            let pair = jobs.ids::<Changed>(k).unwrap();
+            pair[0].as_str() < pair[1].as_str()
+        })
+        .unwrap();
+    let audit_only = Jobs::new()
+        .queue("web")
+        .on(audit)
+        .start(store.jobs())
+        .await?;
+    audit_only.emit(&key, Changed(7)).await?;
+    let mut tx = pool.begin().await?;
+    assert!(jobs.emit_in(&mut tx, &key, Changed(42)).await.is_err());
+    tx.commit().await?;
+    let pair = jobs.ids::<Changed>(&key)?;
+    assert!(jobs.status(&pair[0]).await?.is_none());
+    assert!(jobs.status(&pair[1]).await?.is_some());
+    audit_only.shutdown().await;
+
+    // Stop before committing. A new worker must discover the event by polling.
+    let mut tx = pool.begin().await?;
+    assert_eq!(ids, jobs.emit_in(&mut tx, "update", Changed(42)).await?);
+    jobs.shutdown().await;
+    assert!(jobs.emit_in(&mut tx, "late", Changed(42)).await.is_err());
+    tx.commit().await?;
+    let peer = setup(&calls).start(db.second_store().await.jobs()).await?;
+    for id in &ids {
+        tokio::time::timeout(Duration::from_secs(10), peer.wait(id)).await??;
+    }
+    assert_eq!(ids, peer.emit("update", Changed(42)).await?);
+    let mut tx = pool.begin().await?;
+    assert_eq!(ids, peer.emit_in(&mut tx, "update", Changed(42)).await?);
+    tx.commit().await?;
+    assert_eq!(calls.writes.load(Ordering::SeqCst), 2);
+    peer.shutdown().await;
+    Ok(())
+}

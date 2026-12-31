@@ -155,10 +155,21 @@ async fn view_before_answer(app: App) {
     let auditor = Author::user("auditor");
     let outsider = Author::user("outsider");
     assert_eq!(
-        rt.questions_for(&app.thread, &auditor).await.unwrap(),
+        rt.questions_for(&auditor)
+            .thread(&app.thread)
+            .await
+            .unwrap()
+            .items,
         std::slice::from_ref(&q)
     );
-    assert_eq!(rt.questions_for(&app.thread, &outsider).await.unwrap(), []);
+    assert_eq!(
+        rt.questions_for(&outsider)
+            .thread(&app.thread)
+            .await
+            .unwrap()
+            .items,
+        []
+    );
     assert_eq!(
         checks.load(Ordering::SeqCst),
         0,
@@ -249,7 +260,14 @@ async fn account_owner_gets_only_the_question(app: App) {
     let done = completed(&task).await;
     assert_eq!(done.requested_by.as_deref(), Some(app.user.id()));
     assert_eq!(remote.calls().len(), 1);
-    assert_eq!(rt.questions_for(&app.thread, &owner).await.unwrap(), []);
+    assert_eq!(
+        rt.questions_for(&owner)
+            .thread(&app.thread)
+            .await
+            .unwrap()
+            .items,
+        []
+    );
     assert!(task.tool_outcomes(&owner).await.is_err());
     app.finish(rt).await;
 }

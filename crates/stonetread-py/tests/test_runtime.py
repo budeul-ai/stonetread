@@ -151,6 +151,7 @@ async def test_runtime_forwards_every_native_setting() -> None:
         "task_leads": {"dynamic": Collaboration(max_tasks=1)},
         "task_lead_policy": lambda thread, key, by: None,
         "background_task_policy": lambda request: None,
+        "allow_threadless_tasks": True,
         "agent_resolver": lambda start: agent,
         "catalog": None,
         "agent_source": None,
@@ -335,8 +336,12 @@ async def test_grant_and_revoke_grant_round_trip() -> None:
     async with make(ScriptedProvider()) as rt:
         await rt.append("t-1", [Message.user("안녕", author="user:1")])
         grant = await rt.grant(
-            "assistant", "github.push:acme/site", requested_by="user:1", thread="t-1", granted_by="user:1", expires_in=3600
+            "assistant", "github.push:acme/site", requested_by="user:1", thread="t-1",
+            granted_by="user:1", expires_in=3600, agent_instance="desk-west",
         )
+        assert grant.agent_instance == "desk-west"
+        assert await rt.grants(agent_instance="desk-west") == [grant]
+        assert not await rt.grants(agent_instance="desk-east")
         assert grant.expires_at is not None
         assert 3590 <= (grant.expires_at - grant.created_at).total_seconds() <= 3600
         listed = await rt.grants(granted_by="user:1")

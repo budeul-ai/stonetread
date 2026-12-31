@@ -2377,6 +2377,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "sqlx",
  "stonetread-agui",
  "stonetread-core",
  "stonetread-engine",

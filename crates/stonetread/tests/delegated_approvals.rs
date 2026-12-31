@@ -114,7 +114,11 @@ impl App {
     }
 
     async fn questions(&self, rt: &Runtime) -> Vec<PendingQuestion> {
-        rt.questions_for(&self.thread, &self.user).await.unwrap()
+        rt.questions_for(&self.user)
+            .thread(&self.thread)
+            .await
+            .unwrap()
+            .items
     }
 
     async fn question(&self, task: &TaskHandle) -> PendingQuestion {

@@ -1,6 +1,8 @@
 //! Durable, opt-in task trees. A task handle is independent of the runs that
 //! execute its turns. Each agent instance owns one private journal.
 mod approvals;
+mod inbox;
+pub use inbox::{QuestionPage, QuestionsFor};
 mod board;
 mod clock;
 mod delegation;
@@ -296,6 +298,28 @@ pub struct TaskRequest {
 }
 
 impl TaskRequest {
+    /// Associate this execution with a stable identity chosen by the host.
+    /// Neither history nor permissions are imported from another execution.
+    #[must_use]
+    pub fn agent_instance(mut self, id: impl Into<stonetread_core::AgentInstanceId>) -> Self {
+        self.options.agent_instance = Some(id.into());
+        self
+    }
+
+    /// Bind a candidate key to an assignee for this request's delegations.
+    /// This does not add or authorize a candidate. A later binding replaces it.
+    #[must_use]
+    pub fn delegate_instance(
+        mut self,
+        agent: impl Into<AgentKey>,
+        id: impl Into<stonetread_core::AgentInstanceId>,
+    ) -> Self {
+        self.options
+            .delegate_instances
+            .insert(agent.into(), id.into());
+        self
+    }
+
     /// Reserve a private instruction under a stable application request ID.
     #[must_use]
     pub fn new(
@@ -416,6 +440,17 @@ impl TaskRequest {
     #[must_use]
     pub const fn reuse_resource_grants(mut self, enabled: bool) -> Self {
         self.options.reuse_resource_grants = enabled;
+        self
+    }
+
+    /// For a host-selected background start only, pass the invoking user's
+    /// exact message, including its ordered files, to this private root.
+    /// Requires the verified original text as the instruction, one unambiguous
+    /// input and no inherited history or separate reply link. Descendants get
+    /// no files. Disabled by default.
+    #[must_use]
+    pub const fn inherit_attachments(mut self, enabled: bool) -> Self {
+        self.options.inherit_attachments = enabled;
         self
     }
 
@@ -557,7 +592,7 @@ impl Engine {
         {
             return Err(invalid("store does not support delegated approvals"));
         }
-        options.validate(question)?;
+        options.validate(question, check.is_some())?;
         self.inner.open()?;
         thread.validate()?;
         agent.validate()?;
@@ -579,9 +614,10 @@ impl Engine {
             .unwrap_or(limits.subagent_timeout);
         let deadline = now.saturating_add(i64::try_from(duration.as_millis()).unwrap_or(i64::MAX));
         let mut team = Team::new(&root, agent.as_str(), by, instruction, policy, deadline);
-        if options.task_timeout.is_some() {
-            team.job_mut(&root)?.deadline_cap = Some(deadline);
-        }
+        let job = team.job_mut(&root)?;
+        job.view.request_id = Some(request_id.to_owned());
+        job.view.agent_instance.clone_from(&options.agent_instance);
+        job.deadline_cap = options.task_timeout.map(|_| deadline);
         team.delegated_approvals = self.inner.delegated_approvals && !options.refuse_questions;
         team.options = options;
         for (name, _) in &self.inner.task_observers {

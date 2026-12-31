@@ -436,6 +436,7 @@ pub async fn a_remembered_standalone_approval_stays_in_its_execution_scope(h: &H
     );
 
     let mut lookup = GrantLookup {
+        agent_instance: None,
         agent: AGENT.into(),
         key: "send_mail".into(),
         account: None,

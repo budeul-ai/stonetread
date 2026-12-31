@@ -66,30 +66,45 @@ let calls = task.tool_outcomes(&me).await?;
 show_result(done, calls);
 ```
 
-여러 사람이 쓰는 서버는 `questions_for`로 로그인한 사람의 목록을 조회한다. 질문을 볼 수 있는 사람과 작업을 맡긴 사람이 다를 수 있다. 요청자와 다른 계정 소유자에게는 승인 카드만 제공하고, 업무 이력과 실행 결과는 요청자에게만 제공한다.
+### 응답할 질문을 사용자 기준으로 조회하기
 
-```python
-from stonetread import Answer, agui
+`questions_for`는 로그인한 사용자의 호출 승인, 호출에 앞서 필요한 입력과 재시도 질문을 생성 순으로 가져온다. 연결 소유자가 있으면 그 사람에게, 없으면 요청자에게 보여 준다. `ask_user` 같은 일반 대화 입력, 클라이언트 도구와 자식의 내부 대기는 목록에 포함하지 않는다. 질문과 별도로 실행 기록·결과에 대한 열람 권한을 확인한다.
 
-# me는 서버가 인증한 사용자다.
-async def task_approvals(thread, me):
-    questions = await rt.questions_for(thread, by=me)
-    return {
-        q.id: agui.interrupt(q) for q in questions
-        if q.origin.task_id is not None and q.kind == "approval"
-    }
-
-# 화면에서 사용자가 선택한 독립 Task의 승인 또는 거절을 제출한다.
-async def decide(thread, me, question_id, approved):
-    if not isinstance(approved, bool):
-        raise ValueError("승인 여부를 선택해 주세요.")
-    if question_id not in await task_approvals(thread, me):
-        raise LookupError("목록을 다시 확인해 주세요.")
-    answer = Answer.approve(question_id) if approved else Answer.reject(question_id)
-    await rt.answer(thread, [answer], by=me)
+```rust
+let page = runtime.questions_for(&me).await?;
+let pending = runtime.questions_for(&me)
+    .thread(&thread)
+    .kind(QuestionKind::Approval)
+    .limit(30)
+    .await?;
+if let Some(cursor) = &page.next {
+    let more = runtime.questions_for(&me).after(cursor).await?;
+}
 ```
 
-화면에 보인 카드만 제출하게 하고 서버는 저장된 질문의 종류와 출처를 다시 확인한다. Python 예제는 승인 질문에 한정한다. 입력 질문에는 `Answer.reply`로 값을 보낸다. 승인 화면을 열 때, 대기 상태가 바뀔 때, 재접속하거나 다른 기기에서 먼저 답했을 때 목록을 갱신한다. 답이 없으면 계속 기다릴 수 있는 `task.wait()`만으로 승인 화면을 만들지 않는다.
+`thread`는 대화와 그 대화에서 위임한 일, `run`은 실제 질문이 발생한 실행, `task`는 정확히 그 Task, `agent_instance`는 앱이 지정한 담당자로 범위를 좁힌다. 필터는 교집합으로 적용한다. 같은 자식의 후속 업무는 새 Task ID를 받는다. `questions_for`에는 진행 중인 대화가 없어도 되며 단발 실행의 질문도 조회한다.
+
+- 첫 페이지의 기본 크기는 30개다. `limit`에는 1~100을 지정한다. `items`가 비어 있어도 `next`가 있으면 같은 사용자·필터로 다음 페이지를 가져올 수 있다. 여러 Runtime을 함께 표시할 때는 원천별로 소비한 마지막 항목의 `cursor_after(index)`를 사용한다. 인덱스는 0부터 시작한다.
+- 커서는 SDK와 호스트 사이의 위치 정보다. 서버는 세션·테넌트·원천을 확인하고 클라이언트에는 서버가 발급한 참조만 전달한다. 페이지 사이에 승인·만료·철회된 질문은 사라질 수 있다.
+- 맞춤 `may_view_question` 또는 `may_answer` 콜백이 있으면 모든 응답자를 미리 알 수 없다. 이때 서버가 접근을 허용한 `thread`나 `run`을 지정해야 한다. 목록 조회는 가상의 답으로 승인 정책을 시험하지 않는다.
+- 제출할 때 원래 카드와 질문이 발생한 Run을 보존한다. 실행 권한, 연결 소유자와 답변 내용을 다시 검사하고 같은 제출의 재전송에는 같은 요청 ID를 쓴다.
+
+```python
+from stonetread import Answer
+
+async def task_approvals(thread, me):
+    return await rt.questions_for(me, thread=thread, kind="approval")
+
+async def decide(card, me, request_id, approved):
+    if not isinstance(approved, bool) or card.kind != "approval":
+        raise ValueError("승인 여부를 선택해 주세요.")
+    answer = Answer.approve(card.id) if approved else Answer.reject(card.id)
+    await rt.run_handle(card.run_ref).answer_once(
+        [answer], by=me, request_id=request_id
+    )
+```
+
+`card`는 서버가 권한을 확인한 SDK 카드다. 질문 ID만 받아 다른 실행으로 응답을 보내면 안 된다. `task.wait_for_questions`는 특정 업무의 질문을 기다리고, `questions_for`는 현재 사용자에게 보여 줄 페이지를 즉시 읽는다.
 
 ## 질문과 기존 동의의 범위 {#model}
 
@@ -133,8 +148,10 @@ impl Subagent {
     pub fn refuse_questions(self, enabled: bool) -> Self;
 }
 impl Runtime {
-    pub async fn questions_for(&self, thread: &ThreadId, by: &Author)
-        -> Result<Vec<PendingQuestion>>;
+    pub fn questions_for(&self, by: &Author) -> QuestionsFor;
+}
+impl PendingQuestion {
+    pub fn run_ref(&self) -> RunRef;
 }
 impl TaskHandle {
     pub async fn wait_for_questions(&self, by: &Author)

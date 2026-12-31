@@ -54,6 +54,7 @@ __all__ = [
     "OutputMessage",
     "OutputPage",
     "PendingQuestion",
+    "QuestionPage",
     "PostedQuestion",
     "ProviderFile",
     "Received",
@@ -409,6 +410,7 @@ class TaskOrigin:
     source: TaskSource | None
     lead: str
     launcher: str
+    agent_instance: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -438,6 +440,8 @@ class BackgroundStart:
 
     Choose a stable request_id for a stricter per-input limit, or keep the
     runtime's call identity. No publishing or remembered grants are enabled.
+    Only inherit attachments from a verified, matching user input. Explicit
+    delegate bindings grant no additional permissions.
     """
 
     thread: str
@@ -451,6 +455,9 @@ class BackgroundStart:
     skills: Sequence[str] = ()
     task_timeout: float | datetime.timedelta | None = None
     subtree_limits: Mapping[str, Collaboration] | None = None
+    agent_instance: str | None = None
+    delegate_instances: Mapping[str, str] | None = None
+    inherit_attachments: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -536,7 +543,10 @@ class TaskInputObservation:
 
 @dataclass(frozen=True, slots=True)
 class TaskSnapshot:
-    """One task, including any progress reported by its workers."""
+    """One task. instance_id names the private team journal. agent_instance
+    identifies the host-selected agent independently of that journal. A root
+    also carries its original request_id.
+    """
 
     id: str
     root_id: str
@@ -552,6 +562,8 @@ class TaskSnapshot:
     input_tokens: int
     output_tokens: int
     parts: tuple[str | FileRef, ...] = ()
+    agent_instance: str | None = None
+    request_id: str | None = None
 
     @property
     def attachments(self) -> tuple[FileRef, ...]:
@@ -760,6 +772,16 @@ class PendingQuestion:
     expires_at: datetime.datetime | None = None
     origin: CallOrigin = field(default_factory=CallOrigin)
     target: ToolTarget | None = field(default=None, kw_only=True)
+    agent_instance: str | None = field(default=None, kw_only=True)
+    created_at: datetime.datetime | None = field(default=None, kw_only=True)
+    _run: RunRef | None = field(default=None, kw_only=True, repr=False)
+
+    @property
+    def run_ref(self) -> RunRef:
+        """Exact running scope supplied by the runtime, including delegated work."""
+        if self._run is None or self._run.run_id != self.run_id:
+            raise ValueError("question has no matching runtime address")
+        return self._run
 
     @property
     def connection(self) -> ToolConnection | None:
@@ -773,6 +795,19 @@ class PendingQuestion:
         from . import _native
 
         return _native._default_may_answer(self, by)
+
+
+@dataclass(frozen=True, slots=True)
+class QuestionPage:
+    """Active questions visible to one authenticated user, in cursor order."""
+
+    items: tuple[PendingQuestion, ...]
+    next: str | None
+    _cursors: tuple[str, ...] = field(repr=False)
+
+    def cursor_after(self, index: int) -> str | None:
+        """Resume after an item when only part of this page was consumed."""
+        return self._cursors[index] if 0 <= index < len(self._cursors) else None
 
 
 @dataclass(frozen=True, slots=True)
@@ -929,6 +964,7 @@ class RunStart:
     root_run_id: str | None = None
     subagent_parent: SubagentParent | None = None
     restored_model: str | None = None
+    agent_instance: str | None = field(default=None, kw_only=True)
     team: TeamLink | None = field(default=None, kw_only=True)
 
 
@@ -956,10 +992,9 @@ class Frame:
 
 @dataclass(frozen=True, slots=True)
 class RunTextCursor:
-    """Last applied text event of one run in a named conversation."""
+    """Last applied text event of a conversation or independent run."""
 
-    thread_id: str
-    run_id: str
+    run: RunRef
     seq: int
 
 
@@ -1055,6 +1090,7 @@ class Grant:
     expires_at: datetime.datetime | None
     revoked_at: datetime.datetime | None
     revoked_by: Author | None
+    agent_instance: str | None = field(default=None, kw_only=True)
     root_run_id: str | None = field(default=None, kw_only=True)
     account_owner: Author | None = field(default=None, kw_only=True)
     target: ToolTarget | None = field(default=None, kw_only=True)

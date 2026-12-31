@@ -79,6 +79,10 @@ tokens = progress.usage.input_tokens
 같은 실행의 질문 대기 통지와 순서가 바뀔 수 있으므로 실행 범위·실행 ID·결과를 함께 대조한다.
 저장소는 취소와 전달 예약을 함께 저장할 수 있어야 하며, 이 옵션을 켠 이름은 예약된 접두어까지 합쳐 64바이트 이내여야 한다.
 
+## 역할과 실행 범위
+
+`runtime.run`과 `runtime.start_task`는 호스트가 확인한 담당자를 `agent_instance="east"`로 받는다. `delegate_instances={"reader": "reader-1"}`은 허용된 위임 후보의 담당자를 정한다. 이 값으로 권한이나 과거 대화를 가져오지 않는다. `RunStart.agent_instance`로 정책을 검사하고 `TaskSnapshot.agent_instance`와 팀 내부의 `instance_id`를 구분한다. `runtime.grant`와 `runtime.grants`에도 `agent_instance`로 담당자를 지정할 수 있다. [분관별 승인 예제](../../examples/handbook/python/library-inbox.py)
+
 ## 독립 작업의 입력과 구독
 
 Python에서는 `Runtime(task_observers={"receipts": desk}, ...)`로 [루트 종료 알림](task-and-run.md#task-observer)을 받는다. `desk`는 `(runtime, event)`를 받는 함수 또는 `task_finished(runtime, event)` 메서드를 갖춘 객체다. `FinishedTask.thread`와 `FinishedTask.task.id`를 묶어 저장하면 전달이 반복돼도 같은 영수증을 유지할 수 있다.
@@ -123,7 +127,8 @@ def authorize(request: BackgroundRequest) -> BackgroundStart | None:
 
 - `AgentCatalog(background_agents=...)`에 정의에서 선택할 이름을 등록한다. 편집기는 `catalog.inventory()["background_agents"]`를 조회한다. 신뢰하는 앱에서 실행 시 선택할 때는 `source_layer`로 `AgentLayer(background_agent="research")`를 준다. 정의에 이미 지정한 대상을 레이어에서 중복 지정하지 않는다. `agent_policy`는 `resources["background_agent"]`로 선택과 변경을 검사한다.
 - 발행한 Agent에는 `Runtime(background_task_policy=authorize, ...)`를 별도로 설정한다. 고정 Agent의 기존 고정 리더 등록은 그대로 동작한다. 동적 실행 키의 협업 한도는 `task_leads`나 `task_lead_policy`에서 별도로 확인한다. 이 한도를 지정하는 것만으로는 모델의 시작 요청을 허용하지 않는다.
-- 인증한 요청자의 일반 대화에서만 `start_task`, `list_tasks`, `steer_task`, `cancel_task`를 제공한다. 대화 없는 Run, 동기 위임을 받은 자식, Task 내부와 순차 실행 단계에는 제공하지 않는다.
+- 인증한 요청자의 일반 대화에 `start_task`, `list_tasks`, `steer_task`, `cancel_task`를 제공한다. 동기 위임을 받은 자식, Task 내부와 순차 실행 단계에는 제공하지 않는다.
+- 독립 Run에서는 `Runtime(allow_threadless_tasks=True, background_task_policy=authorize, ...)`로 명시적으로 허용한 경우에만 `start_task`를 제공한다. 정책이 지정한 대화에만 업무를 시작한다. Task를 시작한 실행은 `origin.run`, 최초 요청은 `origin.request`, 담당자는 `origin.agent_instance`로 찾는다.
 
 ### 접수와 제어 시 권한 검사
 
@@ -135,6 +140,8 @@ def authorize(request: BackgroundRequest) -> BackgroundStart | None:
 | `list` | 현재 요청자가 접근할 수 있는 표시 대화에만 `BackgroundAccess(thread)`를 반환한다. |
 | `inspect` | 목록에 넣을 각 루트의 `task_id`와 실제 리더 `agent`를 검사한다. 허용하는 항목에만 같은 대화의 `BackgroundAccess`를 반환한다. |
 | `steer`, `cancel` | 해당 `task_id`와 실제 루트 `agent` 및 추가 지시의 `message`를 확인한다. 허용하는 조작에만 `BackgroundAccess(thread)`를 반환한다. |
+
+`BackgroundStart`의 `agent_instance`와 `delegate_instances`는 호스트가 확정한다. `inherit_attachments=True`를 선택할 때는 식별 가능한 원문과 동일한 지시문을 사용한다. 이때 `inherit_context`와 `reply_to`를 함께 지정하지 않는다.
 
 `BackgroundStart`에는 앱이 선택한 `skills`, `subtree_limits`, `task_timeout`, `refuse_questions`, `inherit_context`, `reply_to`를 줄 수 있다. 표시 대화에서 허용한 원문 순번만 `reply_to`로 사용한다. 실행과 결과는 기본적으로 비공개이며 도구 승인·전송 시 현재 권한 검사가 따로 필요하다. 같은 요청의 서로 다른 도구 호출도 하나의 루트로 제한하려면 인증한 요청자와 원 의뢰에 고유하고 재시도에 안정적인 `request_id`를 앱에서 지정한다.
 
@@ -150,7 +157,7 @@ for root in roots:
         print(origin.request.run_id, origin.source.message_id)
 ```
 
-`TaskOrigin.request`는 승인 후 이어진 실행까지 묶는 최초 요청, `run`과 `tool_call_id`는 실제로 업무를 시작한 실행과 호출이다. `launcher`는 요청한 Agent, `lead`는 선언된 논리 이름이다. 원 대화 입력이 하나로 확정될 때만 `source`에 메시지 ID와 순번이 있다. 앱이 직접 접수한 Task는 `origin()`에서 `None`을 받는다.
+`TaskOrigin.request`는 승인 후 이어진 실행까지 묶는 최초 요청, `run`과 `tool_call_id`는 실제로 업무를 시작한 실행과 호출이다. `launcher`는 요청한 Agent, `lead`는 선언된 논리 이름이다. 원 대화 입력이 하나로 확정될 때만 `source`에 메시지 ID와 순번이 있다. 앱이 직접 접수한 Task는 `origin()`에서 `None`을 받는다. 루트의 `TaskSnapshot.request_id`는 원래 접수한 요청 키다.
 
 대화의 접수 답변, 루트 완료, 외부 서비스 반영 확인을 구분한다. `task_observers`에서 최신 권한과 공개 범위, 필요한 외부 증거를 확인한 뒤 공개를 허용한 결과만 `await root.publish_result(by=owner)`로 게시한다. 재전달에도 같은 `root.result_message_id`를 사용한다.
 
@@ -160,7 +167,7 @@ for root in roots:
 
 `Runtime(..., delegated_approvals=True)`로 위임 승인을 켠다. `start_task`의 `refuse_questions=True`는 무인 작업을 위한 선택이다. `reuse_thread_grants=True`로 특정 Task가 원래 대화에서 받은 허용을 재사용하게 할 수 있다. 하위 Agent의 질문을 막을 때는 `Subagent(..., refuse_questions=True)`를 쓴다.
 
-`await runtime.questions_for(thread, by=me)`로 승인 화면에 표시할 질문을 가져온다. `may_view_question(question, by)`는 열람을, `may_answer(question, answer, by)`는 실제 답변을 검사한다. 두 정책 모두 `def`와 `async def`를 지원한다. `question.origin`과 `ctx.origin`에는 원래 대화와 작업, 하위 Agent의 첫 Run ID와 위임 경로가 있다.
+`page = await runtime.questions_for(me)`로 인증한 사용자의 입력·승인·재시도 요청을 가져온다. `page.items`를 읽고, `page.next`가 있으면 같은 조건의 `after`로 전달한다. 여러 목록을 병합할 때는 마지막으로 소비한 항목의 `page.cursor_after(index)`로 재개한다. `thread`, `task`, `run`, `agent_instance`, `kind`로 범위를 좁힐 수 있다. 맞춤 질문 정책에서는 `thread`나 `run`으로 현재 검사할 범위를 지정한다. 질문에 응답하려면 실제 질문의 `runtime.run_handle(question.run_ref)`에서 `answer_once`를 사용한다. `may_view_question(question, by)`는 열람을, `may_answer(question, answer, by)`는 실제 답변을 검사한다. 두 정책 모두 `def`와 `async def`를 지원한다. `question.origin`과 `ctx.origin`에는 원래 대화와 작업, 하위 Agent의 첫 Run ID와 위임 경로가 있다.
 
 `await task.wait_for_questions(by=me)`는 열람할 수 있는 질문 목록을 반환한다. 작업이 끝나면 `None`을 반환한다. 답은 `await runtime.answer(thread, answers, by=me)`로 제출한다. `await task.tool_outcomes(by=owner)`는 요청자에게 호출별 상태와 사유를 준다. [실행 예제](../components/permissions.mdx#task-approval) · [재접속](delegated-approvals.md#agui)
 
@@ -183,7 +190,7 @@ affected = links.downstream([run.run_id])
 
 ## 구독과 재접속
 
-[한 Run의 텍스트](output.md#run-text)만 읽을 때는 `agui.subscribe_run_text(runtime, thread, run_id, by=user, after=cursor)`를 호출한다. `Stream[RunTextEvent]`의 `kind`는 `start`, `delta`, `end`, `finished`다. `after`는 처음에 생략하고, 다시 연결할 때는 이 Run에 마지막으로 적용한 `RunTextCursor`를 넘긴다. `item.cursor`가 `None`이면 이전 위치를 유지한다. [문서 색인 예제](../components/streaming.mdx#run-text)는 본문 중간에 구독을 닫고 이어 읽는다.
+[한 Run의 텍스트](output.md#run-text)만 읽을 때는 `agui.subscribe_run_text(runtime, run.run_ref, by=user, after=cursor)`를 호출한다. `Stream[RunTextEvent]`의 `kind`는 `start`, `delta`, `end`, `finished`다. `after`는 처음에 생략하고, 다시 연결할 때는 이 Run에 마지막으로 적용한 `RunTextCursor`를 넘긴다. `item.cursor`가 `None`이면 이전 위치를 유지한다. [문서 색인 예제](../components/streaming.mdx#run-text)는 본문 중간에 구독을 닫고 이어 읽는다.
 
 `agui.subscribe()`, `agui.sse()`, `agui.watch()`는 구독 등록을 예약한다. ASGI 핸들러는 `await stream.open()`으로 등록을 끝낸 뒤 응답 헤더를 보낼 수 있다. 서버 예제는 삭제된 대화의 등록 오류(`THREAD_DELETED`)를 HTTP 410으로, 종료 중인 Runtime의 오류(`SHUT_DOWN`)를 503으로 반환한다. 커서가 이미 정리된 이벤트를 가리키면 서버는 현재 대화 상태로 다시 합류하는 프레임을 보낸다. 첫 읽기와 여러 `open()`은 같은 등록 작업을 기다린다. 소비를 끝내면 `aclose()`로 구독을 닫는다.
 

@@ -7,6 +7,32 @@ use crate::{
     RunStatus, ToolCallId, ToolCallStatus,
 };
 
+/// One bounded page of actionable tool questions, before host visibility checks.
+#[derive(Debug, Clone)]
+pub struct QuestionSearch {
+    /// Match the account owner, falling back to the requesting user.
+    /// Omit only for explicit scopes with a custom visibility policy.
+    pub responder: Option<crate::Author>,
+    /// Owning conversation, including work delegated from it.
+    pub thread: Option<crate::ThreadId>,
+    /// Exact asking run in its own journal.
+    pub run: Option<crate::RunRef>,
+    /// Exact task, not a tree or a reusable team journal.
+    pub task: Option<String>,
+    /// Persistent recipient bound by the host.
+    pub agent_instance: Option<crate::AgentInstanceId>,
+    /// One type of question.
+    pub kind: Option<QuestionKind>,
+    /// Exclude expired questions at this store instant.
+    pub now: UtcDateTime,
+    /// Exclusive creation time and unique insertion order.
+    pub after: Option<(UtcDateTime, u64)>,
+    /// Restrict a final recheck to these store-local ordinals when nonempty.
+    pub recheck: Vec<u64>,
+    /// Maximum candidates to read.
+    pub limit: u32,
+}
+
 /// Which messages to read.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]

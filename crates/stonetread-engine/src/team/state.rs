@@ -16,8 +16,15 @@ pub use stonetread_core::TaskStatus;
 /// The public event stream carries the identity and status only.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TaskSnapshot {
+    /// Stable recipient selected by the host, distinct from the local journal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_instance: Option<stonetread_core::AgentInstanceId>,
     pub id: String,
     pub root_id: String,
+    /// Host-supplied admission key of the root. Absent for child tasks and
+    /// records predating this field. Never an authorization credential.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
     pub parent_id: Option<String>,
     pub instance_id: String,
     /// The complete [`Author::id`], including any user prefix. Recover the
@@ -246,8 +253,10 @@ impl Team {
         deadline: i64,
     ) -> Self {
         let view = TaskSnapshot {
+            agent_instance: None,
             id: root.into(),
             root_id: root.into(),
+            request_id: None,
             parent_id: None,
             instance_id: root.into(),
             requested_by: Some(by.id().to_owned()),

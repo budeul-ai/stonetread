@@ -121,6 +121,7 @@ impl Exec {
         }
         let lookup = GrantLookup {
             agent: live.key().clone(),
+            agent_instance: live.owned.record.request.agent_instance.clone(),
             key: offer.key.clone(),
             account: self.account.clone(),
             account_owner: self.owner.clone(),
@@ -130,6 +131,9 @@ impl Exec {
         };
         let grant = read(|| live.store().find_grant(&lookup)).await?;
         let matched = grant.filter(|grant| {
+            if grant.agent_instance != lookup.agent_instance {
+                return false;
+            }
             if live.invocation().is_some()
                 && (grant.requested_by != self.requested_by
                     || grant.any_requester

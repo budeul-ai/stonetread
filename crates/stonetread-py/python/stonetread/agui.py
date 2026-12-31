@@ -21,6 +21,7 @@ from ._records import (
     DispatchPlan,
     Frame,
     Received,
+    RunRef,
     RunSnapshot,
     RunTextCursor,
     RunTextEvent,
@@ -248,7 +249,7 @@ def subscribe_task(
 
 
 def subscribe_run_text(
-    runtime: Runtime, thread: str, run_id: str, *, by: str | Author, after: RunTextCursor | None = None,
+    runtime: Runtime, run: RunRef, *, by: str | Author, after: RunTextCursor | None = None,
 ) -> Stream[RunTextEvent]:
     """Read text from one existing run, including work in progress.
 
@@ -261,7 +262,9 @@ def subscribe_run_text(
     """
     native = runtime._rt()
     runtime._check_streams()
-    source, opening = native.subscribe_run_text(thread, run_id, by, after)
+    if not isinstance(run, RunRef):
+        raise TypeError("subscribe_run_text() requires a RunRef")
+    source, opening = native.subscribe_run_text(run, by, after)
     return Stream(source.next_event, source.close, opening)
 
 

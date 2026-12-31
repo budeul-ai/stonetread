@@ -52,6 +52,10 @@ macro_rules! forward_store_methods {
                 &'a self,
                 query: &'a $crate::ToolCallQuery,
             ) -> $crate::StoreFuture<'a, Vec<$crate::ToolCallRecord>>;
+            fn question_candidates<'a>(
+                &'a self,
+                query: &'a $crate::store::QuestionSearch,
+            ) -> $crate::StoreFuture<'a, $crate::store::QuestionBatch>;
             fn questions<'a>(
                 &'a self,
                 query: &'a $crate::QuestionQuery,

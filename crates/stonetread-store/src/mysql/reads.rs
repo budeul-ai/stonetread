@@ -606,6 +606,91 @@ pub(super) async fn delegated_questions(
     Ok(questions)
 }
 
+/// Read candidates directly through the responder index, including
+/// standalone runs. A delegated question must still be under its parent.
+pub(super) async fn question_candidates(
+    store: &MysqlStore,
+    query: &stonetread_core::store::QuestionSearch,
+) -> Res<stonetread_core::store::QuestionBatch> {
+    let mut sql = sqlx::QueryBuilder::<sqlx::MySql>::new(format!(
+        "SELECT {QUESTION_COLUMNS}, p.scope_key AS parent_key FROM st_questions q \
+         JOIN st_execution_scopes t ON t.id=q.scope_id \
+         LEFT JOIN st_execution_scopes p ON p.id=t.parent_scope_id \
+         WHERE t.deleted_at IS NULL AND t.archived_at IS NULL \
+         AND (t.parent_scope_id IS NULL OR (p.id IS NOT NULL AND p.deleted_at IS NULL AND p.archived_at IS NULL)) \
+         AND q.status='pending' AND q.blocking=1 AND q.gates_call=1 \
+         AND q.kind IN ('approval','input','retry') \
+         AND (q.expires_at IS NULL OR q.expires_at>"
+    ));
+    let now = time::OffsetDateTime::from(query.now);
+    sql.push_bind(now).push(")");
+    // A cancelled or expired parent cannot keep offering a child decision.
+    sql.push(" AND (p.id IS NULL OR q.body->>'$.origin.subagent' IS NULL \
+         OR JSON_TYPE(q.body->'$.origin.subagent')='NULL' OR EXISTS (SELECT 1 FROM st_questions parent \
+         WHERE parent.scope_id=p.id AND parent.status='pending' AND parent.kind='subagent' \
+         AND parent.body->>'$.subagent.run_id'=q.body->>'$.origin.subagent' \
+         AND (parent.expires_at IS NULL OR parent.expires_at>").push_bind(now).push(")))");
+    if !query.recheck.is_empty() {
+        sql.push(" AND q.id IN (");
+        let mut ids = sql.separated(",");
+        for id in padded(query.recheck.clone()) {
+            ids.push_bind(id);
+        }
+        sql.push(")");
+    }
+    if let Some(by) = &query.responder {
+        sql.push(" AND q.responder_key=").push_bind(by.id());
+    }
+    if let Some(thread) = &query.thread {
+        sql.push(" AND COALESCE(p.scope_key,t.scope_key)=")
+            .push_bind(thread.as_str());
+    }
+    if let Some(run) = &query.run {
+        sql.push(" AND t.scope_key=")
+            .push_bind(run.scope.storage_key().into_owned())
+            .push(" AND q.run_id=(SELECT r.id FROM st_runs r WHERE r.scope_id=t.id AND r.run_key=")
+            .push_bind(run.run_id.as_str())
+            .push(")");
+    }
+    if let Some(kind) = query.kind {
+        sql.push(" AND q.kind=").push_bind(kind.as_str());
+    }
+    if let Some(id) = &query.task {
+        sql.push(" AND q.body->>'$.origin.task'=")
+            .push_bind(id.as_str());
+    }
+    if let Some(id) = &query.agent_instance {
+        sql.push(" AND q.body->>'$.agent_instance'=")
+            .push_bind(id.as_str());
+    }
+    if let Some((at, order)) = query.after {
+        let at = time::OffsetDateTime::from(at);
+        sql.push(" AND (q.created_at>")
+            .push_bind(at)
+            .push(" OR (q.created_at=")
+            .push_bind(at)
+            .push(" AND q.id>")
+            .push_bind(order)
+            .push("))");
+    }
+    sql.push(" ORDER BY q.created_at,q.id LIMIT ")
+        .push_bind(query.limit);
+    let rows = sql.build().fetch_all(&store.pool).await?;
+    let items = rows
+        .iter()
+        .map(|row| {
+            let q = rows::question(row)?;
+            let parent = row
+                .try_get::<Option<String>, _>("parent_key")?
+                .map(ExecutionScope::from_storage_key);
+            crate::checks::question_parent(&q, parent.as_ref())?;
+            Ok((row.try_get("id")?, q))
+        })
+        .collect::<Res<Vec<_>>>()?;
+    let teams = super::team::active_roots(store, crate::checks::question_roots(&items)).await?;
+    Ok(stonetread_core::store::QuestionBatch { items, teams })
+}
+
 /// RD3: in the order they were made.
 pub(super) async fn questions(
     store: &MysqlStore,

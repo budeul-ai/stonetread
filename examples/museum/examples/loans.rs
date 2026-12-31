@@ -122,7 +122,7 @@ async fn main() -> stonetread::Result<()> {
     let next = open(store, &library, &model).await?;
     let batch = next.run_handle(&original);
     assert!(batch.withdraw_approval(held).await?);
-    let remaining = next.questions_for(&thread, &librarian).await?;
+    let remaining = next.questions_for(&librarian).thread(&thread).await?.items;
     assert_eq!(remaining.len(), 1);
     assert_ne!(remaining[0].id, held.id);
     let done = batch

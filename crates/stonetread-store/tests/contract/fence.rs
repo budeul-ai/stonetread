@@ -344,6 +344,7 @@ pub async fn w5_methods_without_a_fence_never_change_write_seq(h: &Harness) {
         .unwrap();
     h.store
         .find_grant(&GrantLookup {
+            agent_instance: None,
             agent: AGENT.into(),
             key: "mail.send".into(),
             account: None,

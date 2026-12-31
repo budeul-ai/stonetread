@@ -291,6 +291,13 @@ id!(
     "agent"
 );
 
+id!(
+    /// Stable host-selected identity of a role across independent executions.
+    /// It grants no access to other conversations, histories or credentials.
+    AgentInstanceId,
+    "agent instance"
+);
+
 generated_id!(ThreadId);
 generated_id!(RunId);
 generated_id!(MessageId);

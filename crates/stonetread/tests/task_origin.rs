@@ -54,11 +54,9 @@ impl TaskObserver for Publish {
     }
 }
 
-fn open(
+fn private_desk(
     store: Arc<dyn Store>,
     model: &ScriptedProvider,
-    room: ThreadId,
-    observer: Publish,
 ) -> Result<stonetread::RuntimeBuilder> {
     Ok(Runtime::builder()
         .store(store)
@@ -78,7 +76,16 @@ fn open(
                 .collaboration(Collaboration::new())
                 .tool(inspect_catalogue)
                 .build()?,
-        )
+        ))
+}
+
+fn open(
+    store: Arc<dyn Store>,
+    model: &ScriptedProvider,
+    room: ThreadId,
+    observer: Publish,
+) -> Result<stonetread::RuntimeBuilder> {
+    Ok(private_desk(store, model)?
         .background_task_policy(move |call| {
             let room = room.clone();
             async move {
@@ -290,7 +297,7 @@ async fn origins(store: Arc<dyn Store>, peer: Arc<dyn Store>) -> Result<()> {
         .start_task(TaskRequest::new(&room, "catalogue", &by, "other", "Manual"))
         .await?;
     assert!(explicit.origin(&by).await?.is_none());
-    explicit.wait().await?;
+    assert_eq!(explicit.wait().await?.request_id.as_deref(), Some("other"));
     assert_eq!(turn.launched_tasks(&room, &by).await?.len(), 1);
     next.delete_thread(&source).await?;
     assert!(turn.launched_tasks(&room, &by).await.is_err());
@@ -323,4 +330,221 @@ async fn mysql_origins() -> Result<()> {
         )),
     )
     .await?
+}
+
+// The foreground run has no conversation. Only the authenticated host can
+// pick the team's thread, independently of the model's proposed instruction.
+fn authorized(rt: stonetread::RuntimeBuilder) -> stonetread::RuntimeBuilder {
+    rt.allow_threadless_tasks(true)
+        .background_task_policy(|call| async move {
+            if !matches!(call.action, BackgroundAction::Start { .. })
+                || call.origin.request != RunRef::threadless("arrival")
+                || call.requested_by != Author::user("reader")
+            {
+                return Ok(None);
+            }
+            Ok(Some(BackgroundDecision::start(TaskRequest::new(
+                "room",
+                "catalogue",
+                &call.requested_by,
+                "letter",
+                "host input",
+            ))))
+        })
+}
+
+#[tokio::test]
+async fn independent_launch_needs_explicit_policy_and_opt_in() -> Result<()> {
+    let model = ScriptedProvider::new().then_text("quick");
+    let store = Arc::new(MemoryStore::new());
+    assert!(
+        private_desk(store.clone(), &model)?
+            .allow_threadless_tasks(true)
+            .build()
+            .await
+            .is_err()
+    );
+    let rt = private_desk(store, &model)?
+        .background_task_policy(|_| async { panic!("unexpected launch") })
+        .build()
+        .await?;
+    let by = Author::user("reader");
+    let run = rt
+        .run(
+            RunRequest::threadless("desk")
+                .requested_by(&by)
+                .message("hello"),
+        )
+        .await?;
+    assert_eq!(run.wait().await?.text(), "quick");
+    assert!(!model.requests()[0].tool_names().contains(&"start_task"));
+    assert!(run.launched_tasks(&"room".into(), &by).await?.is_empty());
+    rt.shutdown().await;
+    model.assert_done();
+    Ok(())
+}
+
+async fn independent(store: Arc<dyn Store>, peer: Arc<dyn Store>) -> Result<()> {
+    let model = script();
+    let rt = authorized(private_desk(store, &model)?).build().await?;
+    let by = Author::user("reader");
+    let room = ThreadId::from("room");
+    let request = rt
+        .run(
+            RunRequest::threadless("desk")
+                .requested_by(&by)
+                .run_id("arrival")
+                .message(Message::user("help").author(&by)),
+        )
+        .await?;
+    let Outcome::Interrupted(questions) = request.wait().await?.outcome else {
+        anyhow::bail!("foreground consent")
+    };
+    let turn = request
+        .answer([Answer::approve(&questions[0].id)], &by)
+        .await?;
+    assert_eq!(turn.wait().await?.text(), "Checking.");
+    for step in model.requests_for("desk") {
+        let names = step.tool_names();
+        assert!(names.contains(&"start_task"));
+        for name in ["list_tasks", "steer_task", "cancel_task"] {
+            assert!(!names.contains(&name));
+        }
+    }
+    let task = request
+        .launched_tasks(&room, &by)
+        .await?
+        .pop()
+        .context("launch")?;
+    assert_eq!(task.snapshot().await?.request_id.as_deref(), Some("letter"));
+    let asked = task.wait_for_questions(&by).await?.context("consent")?;
+    let source = task.origin(&by).await?.context("missing source")?;
+    assert_eq!(source.request, request.run_ref());
+    assert_eq!(source.run, turn.run_ref());
+    assert!(source.source.is_none());
+    let other = Author::user("other");
+    assert!(task.origin(&other).await.is_err());
+    assert!(request.launched_tasks(&room, &other).await.is_err());
+    assert!(
+        request
+            .launched_tasks(&"elsewhere".into(), &by)
+            .await?
+            .is_empty()
+    );
+    rt.shutdown().await;
+
+    let cutoff = peer.now().await? + Duration::from_secs(60);
+    let rt = authorized(private_desk(peer, &model)?).build().await?;
+    assert!(!rt.purge_standalone(&request.run_id, cutoff, 1).await?);
+    let launch = rt.run_handle(&source.request);
+    let roots = launch.launched_tasks(&room, &by).await?;
+    assert_eq!(roots.len(), 1);
+    assert_eq!(roots[0].origin(&by).await?, Some(source.clone()));
+    assert_eq!(
+        rt.task_for_request(&room, "letter", &by)
+            .await?
+            .context("missing root")?
+            .id(),
+        roots[0].id()
+    );
+    let mut events = stonetread::agui::subscribe_run_text(&rt, &source.run, &by, None).await?;
+    let mut text = String::new();
+    while let Some(event) = events.next().await {
+        if let stonetread::agui::RunTextEvent::Delta { delta, .. } = event? {
+            text.push_str(&delta);
+        }
+    }
+    assert_eq!(text, "Checking.");
+    rt.answer(&room, [Answer::approve(&asked[0].id)], &by)
+        .await?;
+    assert_eq!(roots[0].wait().await?.result.as_deref(), Some("Found."));
+    let explicit = rt
+        .start_task(TaskRequest::new(
+            &room,
+            "catalogue",
+            &by,
+            "explicit",
+            "check",
+        ))
+        .await?;
+    assert!(explicit.origin(&by).await?.is_none());
+    assert_eq!(
+        explicit.wait().await?.request_id.as_deref(),
+        Some("explicit")
+    );
+    rt.delete_thread(&room).await?;
+    assert!(launch.launched_tasks(&room, &by).await.is_err());
+    assert!(roots[0].origin(&by).await.is_err());
+    rt.shutdown().await;
+    model.assert_done();
+    Ok(())
+}
+
+#[tokio::test]
+async fn memory_independent_origin() -> Result<()> {
+    let store = Arc::new(MemoryStore::new());
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        Box::pin(independent(store.clone(), store)),
+    )
+    .await?
+}
+
+#[tokio::test]
+async fn mysql_independent_origin() -> Result<()> {
+    let Some(db) = TestDatabase::create("independent").await else {
+        return Ok(());
+    };
+    tokio::time::timeout(
+        Duration::from_secs(40),
+        Box::pin(independent(
+            Arc::new(db.store()),
+            Arc::new(db.second_store().await),
+        )),
+    )
+    .await?
+}
+
+#[tokio::test]
+async fn standalone_revocation_at_commit_prevents_admission() -> Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let checks = Arc::new(AtomicUsize::new(0));
+    let current = checks.clone();
+    let model = ScriptedProvider::new()
+        .then_call("start_task", json!({"instruction":"lookup"}))
+        .then_text("Access withdrawn.");
+    let rt = private_desk(Arc::new(MemoryStore::new()), &model)?
+        .allow_threadless_tasks(true)
+        .background_task_policy(move |call| {
+            let first = current.fetch_add(1, Ordering::Relaxed) == 0;
+            async move {
+                Ok(first.then(|| {
+                    BackgroundDecision::start(TaskRequest::new(
+                        "room",
+                        "catalogue",
+                        &call.requested_by,
+                        "record",
+                        "check",
+                    ))
+                }))
+            }
+        })
+        .build()
+        .await?;
+    let by = Author::user("reader");
+    let run = rt
+        .run(
+            RunRequest::threadless("desk")
+                .requested_by(&by)
+                .message(Message::user("Check it").author(&by)),
+        )
+        .await?;
+    assert_eq!(run.wait().await?.text(), "Access withdrawn.");
+    assert_eq!(checks.load(Ordering::Relaxed), 2);
+    let room = ThreadId::from("room");
+    assert!(run.launched_tasks(&room, &by).await?.is_empty());
+    assert!(rt.task_for_request(&room, "record", &by).await?.is_none());
+    model.assert_done();
+    rt.shutdown().await;
+    Ok(())
 }

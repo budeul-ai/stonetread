@@ -540,6 +540,7 @@ impl EngineBuilder {
             self.task_leads,
             self.task_lead_policy,
             self.background_task_policy,
+            settings.allow_threadless_tasks,
         )?;
         let files = crate::files::registered(&self.agent_loop.data);
         let body = match self.body {

@@ -9,6 +9,10 @@ use time::UtcDateTime;
 /// An active team can resume a waiting task or reuse a finished worker's journal.
 const HELD: &str = "SELECT EXISTS(SELECT 1 FROM st_runs r WHERE r.scope_id=?
           AND (r.finished_at IS NULL OR r.finished_at >= ?
+               OR EXISTS(SELECT 1 FROM JSON_TABLE(r.request, '$.task_roots.*'
+                         COLUMNS(root_id VARCHAR(128) PATH '$')) launches
+                         JOIN st_agent_teams t ON t.root_key=CAST(launches.root_id AS BINARY)
+                         WHERE t.active=1)
                OR EXISTS(SELECT 1 FROM st_agent_teams t
                          WHERE t.root_key = CAST(r.request->>'$.team.root' AS BINARY) AND t.active = 1)))
      OR EXISTS(SELECT 1 FROM st_questions WHERE scope_id=? AND status='pending')

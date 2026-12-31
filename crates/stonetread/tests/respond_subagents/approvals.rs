@@ -181,7 +181,15 @@ async fn delegated_approval_resume_and_visibility_replay(store: Arc<dyn Store>) 
         ErrorCode::InvalidArgument
     );
     assert_eq!(policy.sent.load(Ordering::SeqCst), 0);
-    assert_eq!(rt.questions_for(&thread, &sam()).await.unwrap().len(), 1);
+    assert_eq!(
+        rt.questions_for(&sam())
+            .thread(&thread)
+            .await
+            .unwrap()
+            .items
+            .len(),
+        1
+    );
 
     // Lose the whole response after the answer and its receipt committed.
     drop(
@@ -340,7 +348,13 @@ async fn parallel_delegated_answers(store: Arc<dyn Store>) {
     let initial = start(&thread);
     let first = card(&respond(&rt, &thread, &initial).await);
     support::wait_until("both children waiting", || async {
-        rt.questions_for(&thread, &sam()).await.unwrap().len() == 2
+        rt.questions_for(&sam())
+            .thread(&thread)
+            .await
+            .unwrap()
+            .items
+            .len()
+            == 2
     })
     .await;
     let parent = parked(&store, &thread).await;
@@ -376,7 +390,12 @@ async fn approver_without_requester_history(store: Arc<dyn Store>) {
     verified(&[], &frames);
     assert_eq!(outcome(&frames), "success");
     let manager = Author::user("manager");
-    let open = rt.questions_for(&thread, &manager).await.unwrap();
+    let open = rt
+        .questions_for(&manager)
+        .thread(&thread)
+        .await
+        .unwrap()
+        .items;
     assert_eq!(open.len(), 1);
     let ask = serde_json::to_value(stonetread::agui::interrupt(&open[0])).unwrap();
     let reply = post(
@@ -554,7 +573,13 @@ async fn another_requester_only_gets_an_ack(store: Arc<dyn Store>) {
         if matches!(timing, Question::BeforePost) {
             pause.release();
             support::wait_until("the private question is visible", || async {
-                rt.questions_for(&thread, &sam()).await.unwrap().len() == 1
+                rt.questions_for(&sam())
+                    .thread(&thread)
+                    .await
+                    .unwrap()
+                    .items
+                    .len()
+                    == 1
             })
             .await;
         }

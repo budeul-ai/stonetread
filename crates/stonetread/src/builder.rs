@@ -179,7 +179,15 @@ impl RuntimeBuilder {
         self
     }
 
-    /// Authorize the four background commands issued by a conversation model.
+    /// Offer `start_task` on authenticated independent runs with a background lead.
+    /// Requires [`Self::background_task_policy`] to select and authorize the owning
+    /// conversation on every launch. Does not expose task lookup or control tools.
+    pub fn allow_threadless_tasks(mut self, enabled: bool) -> Self {
+        self.settings.allow_threadless_tasks = enabled;
+        self
+    }
+
+    /// Authorize task commands from a foreground run. Independent runs can only start tasks.
     /// This callback must be read-only and repeatable. A start is checked again
     /// before admission. Deny with `Ok(None)`. The host supplies a stable
     /// request ID, effective lead, private instruction and permitted options.

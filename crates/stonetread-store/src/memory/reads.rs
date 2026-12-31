@@ -279,6 +279,93 @@ pub(super) fn delegated_questions(
         .collect()
 }
 
+pub(super) fn question_candidates(
+    world: &World,
+    query: &stonetread_core::store::QuestionSearch,
+) -> Result<stonetread_core::store::QuestionBatch> {
+    let mut result = Vec::new();
+    for state in world.scopes.values() {
+        let rows = &state.rows;
+        if rows.is_closed() || query.run.as_ref().is_some_and(|r| r.scope != rows.scope) {
+            continue;
+        }
+        let owner = if let Some(parent) = &rows.parent {
+            let Some(entry) = world.scopes.get(parent) else {
+                continue;
+            };
+            if entry.rows.is_closed() {
+                continue;
+            }
+            &entry.rows
+        } else {
+            rows
+        };
+        if query
+            .thread
+            .as_ref()
+            .is_some_and(|id| owner.scope.conversation_id() != Some(id))
+        {
+            continue;
+        }
+        for row in &rows.questions {
+            let q = &row.question;
+            let body = &q.body;
+            if q.status != QuestionStatus::Pending
+                || !q.gates_call
+                || !q.is_interrupt()
+                || q.expires_at.is_some_and(|t| t <= query.now)
+                || query
+                    .after
+                    .is_some_and(|after| (q.created_at, row.order) <= after)
+                || !query.recheck.is_empty() && !query.recheck.contains(&row.order)
+                || body.origin.subagent.as_ref().is_some_and(|id| {
+                    !owner.questions.iter().any(|parent| {
+                        let wait = &parent.question;
+                        wait.status == QuestionStatus::Pending
+                            && wait.kind == stonetread_core::QuestionKind::Subagent
+                            && wait.expires_at.is_none_or(|t| t > query.now)
+                            && wait
+                                .body
+                                .subagent
+                                .as_ref()
+                                .is_some_and(|child| child.run_id == *id)
+                    })
+                })
+                || query.responder.as_ref().is_some_and(|by| {
+                    body.account_owner.as_ref().or(body.requested_by.as_ref()) != Some(by)
+                })
+                || query.kind.is_some_and(|kind| q.kind != kind)
+                || query.run.as_ref().is_some_and(|r| q.run_id != r.run_id)
+                || query
+                    .task
+                    .as_ref()
+                    .is_some_and(|id| body.origin.task.as_ref() != Some(id))
+                || query
+                    .agent_instance
+                    .as_ref()
+                    .is_some_and(|id| body.agent_instance.as_ref() != Some(id))
+            {
+                continue;
+            }
+            crate::checks::question_parent(q, rows.parent.as_ref())?;
+            result.push((row.order, q));
+        }
+    }
+    result.sort_unstable_by_key(|(order, q)| (q.created_at, *order));
+    let items: Vec<_> = result
+        .into_iter()
+        .take(query.limit as usize)
+        .map(|(order, q)| (order, q.clone()))
+        .collect();
+    let teams = crate::checks::question_roots(&items)
+        .into_iter()
+        .filter_map(|root| world.teams.get(root))
+        .filter(|team| team.active)
+        .cloned()
+        .collect();
+    Ok(stonetread_core::store::QuestionBatch { items, teams })
+}
+
 pub(super) fn questions(world: &World, query: &QuestionQuery) -> Vec<QuestionRecord> {
     let Some(thread) = world.scopes.get(&query.scope) else {
         return Vec::new();

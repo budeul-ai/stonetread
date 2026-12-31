@@ -68,7 +68,7 @@ pub(super) fn pick_carrier(tx: &mut Tx<'_>, asking: &RunId) -> Result<Option<Run
             .rows
             .run_mut(&queued)
             .ok_or_else(crate::dispatch::missing)?;
-        crate::rules::carry_inputs(run, &asking);
+        crate::rules::carry_inputs(run, &asking)?;
         run.continues = Some(asking.run_id.clone());
         // storage.md "다른 run 뒤에 시작하는 run": the carrying run waits for nothing (O5).
         run.starts_after = None;

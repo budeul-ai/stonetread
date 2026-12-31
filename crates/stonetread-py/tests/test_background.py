@@ -2,6 +2,7 @@
 
 import asyncio
 from pathlib import Path
+from types import MappingProxyType
 
 import pytest
 
@@ -335,4 +336,57 @@ async def test_continuation_preserves_origin_and_publication_identity() -> None:
             assert await recovered.publish_result(by="sam") == recovered.result_message_id
         assert [m.content for m in await rt.stored_messages("display")] == ["Check", "Found."]
         assert accepted == ["access", "index"]
+    model.assert_done()
+
+
+@pytest.mark.asyncio
+async def test_authorized_threadless_task_and_subscription() -> None:
+    received: list[tuple[str, str | None]] = []
+    with pytest.raises(InvalidArgumentError):
+        await Runtime(store=MemoryStore(), agents=fixed(), model_providers=[ScriptedProvider()],
+                      allow_threadless_tasks=True).start()
+    with pytest.raises(TypeError):
+        Runtime(allow_threadless_tasks=1)  # type: ignore[arg-type]
+
+    def check(start: RunStart, resources: AgentResources) -> bool:
+        received.append((start.agent, start.agent_instance))
+        return True
+
+    def authorize(request: BackgroundRequest) -> BackgroundStart | None:
+        if request.action != "start" or request.origin.agent_instance != "desk-east":
+            return None
+        assert request.origin.run.thread_id is None
+        return BackgroundStart(
+            "library", "research", agent_instance="research-east", request_id="notice",
+            delegate_instances=MappingProxyType({"reader": "reader-east"}),
+        )
+
+    model = ScriptedProvider().script("desk", [
+        Call("start_task", {"instruction": "Check editions"}), Text("Accepted"),
+    ]).script("research", [Text("Public catalog")])
+    async with asyncio.timeout(25), Runtime(
+        store=MemoryStore(), model_providers=[model],
+        agents=[Agent("desk", model="scripted:desk", background_agent="research"), *fixed()],
+        agent_policy=check, background_task_policy=authorize, allow_threadless_tasks=True,
+    ) as rt:
+        run = await rt.run(
+            agent="desk", threadless=True, requested_by="sam", run_id="visit", agent_instance="desk-east",
+            messages=[Message.user("Find a copy", id="question", author="sam")],
+        )
+        assert (await run.wait()).text == "Accepted"
+        assert set(model.requests_for("desk")[0].tool_names) == {"start_task"}
+        [root] = await run.launched_tasks("library", by="sam")
+        snapshot = await root.wait()
+        assert snapshot.result == "Public catalog"
+        assert snapshot.request_id == "notice" and snapshot.agent_instance == "research-east"
+        assert ("desk", "desk-east") in received and ("research", "research-east") in received
+        origin = await root.origin(by="sam")
+        assert origin and origin.request == run.run_ref and origin.agent_instance == "desk-east"
+        events = [item async for item in agui.subscribe_run_text(rt, run.run_ref, by="sam")]
+        assert "".join(item.delta or "" for item in events) == "Accepted"
+        end = events[-2].cursor
+        assert end and end.run == run.run_ref
+        rest = agui.subscribe_run_text(rt, run.run_ref, by="sam", after=end)
+        assert [item async for item in rest] == [events[-1]]
+        assert len(await rt.tasks("library")) == 1
     model.assert_done()

@@ -19,6 +19,7 @@ uv run --locked --project examples/handbook python examples/handbook/python/quic
 
 | 실행하려는 예제 | 준비 |
 | --- | --- |
+| [`standalone-letter`](src/bin/standalone-letter.rs) | 대화를 생성하지 않은 단발 편지에서 도서 조회 한 건을 허용한 방에 맡기고 원 요청을 확인한다. |
 | [`catalogue-origin`](src/bin/catalogue-origin.rs) | 모델 대화에서 시작한 도서 조회 두 건을 역순으로 마치고 별도 표시 방에 원 글마다 한 번씩 답한다. |
 | [`background-check`](src/bin/background-check.rs) | 모델의 예약 제안을 거부하고 원 요청에 허용된 조회 한 건만 실행한다. 같은 글에 대한 도구 호출 두 번을 한 Task로 제한한다. |
 | [`parcel-archive`](src/bin/parcel-archive.rs) | 배송 업무의 저장소를 감싸고 실행 워커를 교체한 후 같은 승인 응답을 재전송한다. 운송장이 한 장만 출력되는지 확인한다. |

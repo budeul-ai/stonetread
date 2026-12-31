@@ -42,7 +42,7 @@ async fn preview() -> Result<()> {
         [Message::user("다음 목록 준비 중").author("user:editor")],
     )
     .await?;
-    let mut first = agui::subscribe_run_text(&rt, &thread, &run.run_id, &reader, None).await?;
+    let mut first = agui::subscribe_run_text(&rt, &run.run_ref(), &reader, None).await?;
     let (mut title, cursor) = loop {
         if let RunTextEvent::Delta { delta, cursor, .. } =
             first.next().await.context("첫 조각이 없습니다")??
@@ -56,8 +56,7 @@ async fn preview() -> Result<()> {
     pause.release();
 
     // 저장한 본문과 커서를 함께 복원한다. 모델에 입력을 다시 보내지 않는다.
-    let mut rest =
-        agui::subscribe_run_text(&rt, &thread, &run.run_id, &reader, Some(&cursor)).await?;
+    let mut rest = agui::subscribe_run_text(&rt, &run.run_ref(), &reader, Some(&cursor)).await?;
     let mut status = None;
     while let Some(item) = rest.next().await {
         match item? {

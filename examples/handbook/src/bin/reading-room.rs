@@ -183,7 +183,14 @@ async fn read(revoke: Revoke) -> anyhow::Result<()> {
     ensure!(outcome.status == status);
     ensure!(archive.scans.load(Ordering::SeqCst) == scans);
     ensure!(archive.attempts.load(Ordering::SeqCst) == 2);
-    ensure!(runtime.questions_for(&thread, &reader).await?.is_empty());
+    ensure!(
+        runtime
+            .questions_for(&reader)
+            .thread(&thread)
+            .await?
+            .items
+            .is_empty()
+    );
     let disclosed = model
         .requests()
         .iter()

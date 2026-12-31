@@ -499,11 +499,8 @@ async fn check_child_context(task: &TaskHandle) {
     assert!(task.context_agents(&Author::user("other")).await.is_err());
 }
 
-/// A second assignment is a new task but reuses the child's private history.
-async fn followup_reuses_only_the_child_instance(store: Shared, clock: ClockOffset) {
-    let paused = Pause::new();
-    let second = Pause::new();
-    let model = ScriptedProvider::new()
+fn followup_replies(paused: &Pause, second: &Pause) -> ScriptedProvider {
+    ScriptedProvider::new()
         .script("lead", [spawn("mail"), wait("all")])
         .script(
             "mail",
@@ -513,10 +510,24 @@ async fn followup_reuses_only_the_child_instance(store: Shared, clock: ClockOffs
                 Reply::text("Revising.").pause_after(0, second.clone()),
                 Reply::text("Corrected finding."),
             ],
-        );
+        )
+}
+
+/// A second assignment is a new task but reuses the child's private history.
+async fn followup_reuses_only_the_child_instance(store: Shared, clock: ClockOffset) {
+    let paused = Pause::new();
+    let second = Pause::new();
+    let model = followup_replies(&paused, &second);
     let rt = host(store, &clock, &model, Collaboration::new()).await;
     let thread = ThreadId::generate();
-    let root = start(&rt, &thread).await;
+    let root = rt
+        .start_task(
+            TaskRequest::new(&thread, "lead", &author(), "request-1", "Weekly digest")
+                .agent_instance("chief")
+                .delegate_instance("mail", "analyst"),
+        )
+        .await
+        .unwrap();
     paused.entered().await;
     waiting(&root).await;
     let rows = rt.tasks(&thread).await.unwrap();
@@ -547,6 +558,9 @@ async fn followup_reuses_only_the_child_instance(store: Shared, clock: ClockOffs
         .into_iter()
         .find(|t| t.agent == "mail" && t.id != original.id())
         .unwrap();
+    assert_eq!(next.agent_instance.as_ref().unwrap(), "analyst");
+    let recipient = root.snapshot().await.unwrap().agent_instance.unwrap();
+    assert_eq!(recipient, "chief");
     let followup = rt.task_handle(&thread, &next.id).await.unwrap();
     check_child_context(&followup).await;
     let key = TaskInputKey::event("checks", "event");
@@ -1528,3 +1542,6 @@ mod subtree_limits;
 
 #[path = "teams/background.rs"]
 mod background;
+
+#[path = "teams/instances.rs"]
+mod instances;

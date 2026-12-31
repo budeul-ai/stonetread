@@ -100,7 +100,7 @@ impl TeamStore for MemoryStore {
                 world.transact(&scope, now, |tx| {
                     let instance = stonetread_core::RunId::from(&link.instance);
                     let owner = tx.rows.run(&instance).map(|run| &run.request);
-                    crate::checks::team_owner(&link, &request.run_id, owner)?;
+                    crate::checks::team_owner(&link, &request, owner)?;
                     tx.rows.parent = Some(parent);
                     request::request_in(tx, request, plan).map(Some)
                 })
@@ -147,7 +147,7 @@ impl MemoryStore {
             // Only a live writer may retry a revision conflict.
             let mut launch = None;
             if let Some((run, attempt)) = origin {
-                if run.scope != scope && run.conversation_id().is_some() {
+                if run.scope != scope && (run.conversation_id().is_some() || record.version == 0) {
                     request::refuse_closed(world, &run.scope)?;
                 }
                 let row = world

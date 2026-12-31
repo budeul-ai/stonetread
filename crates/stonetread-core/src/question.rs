@@ -204,6 +204,9 @@ impl CallOrigin {
 /// pending-question projection.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct QuestionBody {
+    /// Stable recipient selected by the host, distinct from the local journal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_instance: Option<crate::AgentInstanceId>,
     /// Trusted source of an approval. Older bodies have no origin.
     #[serde(default, skip_serializing_if = "CallOrigin::empty")]
     pub origin: CallOrigin,
@@ -289,6 +292,14 @@ pub struct SubagentTask {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct PendingQuestion {
+    /// Exact journal of the asking run, distinct from the originating conversation.
+    pub scope: crate::ExecutionScope,
+    /// Store creation time. Unsaved cards use the Unix epoch.
+    #[serde(with = "crate::timestamp")]
+    pub created_at: UtcDateTime,
+    /// Stable recipient selected by the host, distinct from the local journal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_instance: Option<crate::AgentInstanceId>,
     /// Source of this question, including any delegation.
     #[serde(default, skip_serializing_if = "CallOrigin::empty")]
     pub origin: CallOrigin,
@@ -339,6 +350,13 @@ pub struct PendingQuestion {
 }
 
 impl PendingQuestion {
+    /// Address the question on its own run, even after a follow-up reused a journal.
+    /// The host must authenticate the responder and recheck the current permissions.
+    #[must_use]
+    pub fn run_ref(&self) -> crate::RunRef {
+        crate::RunRef::new(&self.scope, &self.run_id)
+    }
+
     /// The selected connection, excluding any fixed execution destination.
     #[must_use]
     pub fn connection(&self) -> Option<crate::ToolConnection> {
@@ -362,6 +380,9 @@ impl PendingQuestion {
             id,
             kind,
             agent,
+            scope: crate::ExecutionScope::standalone(&run_id),
+            created_at: UtcDateTime::UNIX_EPOCH,
+            agent_instance: None,
             run_id,
             blocking: gates_call,
             gates_call,

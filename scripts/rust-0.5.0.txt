@@ -1,13 +1,31 @@
 auto_trait_impl_removed type ModelToolContext is no longer RefUnwindSafe,
 auto_trait_impl_removed type ModelToolContext is no longer UnwindSafe,
+constructible_struct_adds_field field EngineSettings.allow_threadless_tasks
+constructible_struct_adds_field field Grant.agent_instance
+constructible_struct_adds_field field Grant.agent_instance
+constructible_struct_adds_field field GrantLookup.agent_instance
+constructible_struct_adds_field field GrantLookup.agent_instance
 constructible_struct_adds_field field Message.deliverables
 constructible_struct_adds_field field Message.deliverables
 constructible_struct_adds_field field Message.parts
 constructible_struct_adds_field field Message.parts
 constructible_struct_adds_field field OutputMessage.parts
+constructible_struct_adds_field field RunTextCursor.scope
 constructible_struct_adds_field field ScriptedRequest.parts
+constructible_struct_adds_field field StoredRunRequest.agent_instance
+constructible_struct_adds_field field StoredRunRequest.agent_instance
+constructible_struct_adds_field field StoredRunRequest.delegate_instances
+constructible_struct_adds_field field StoredRunRequest.delegate_instances
 constructible_struct_adds_field field StoredRunRequest.file_inputs
 constructible_struct_adds_field field StoredRunRequest.file_inputs
+constructible_struct_adds_field field TaskSnapshot.agent_instance
 constructible_struct_adds_field field TaskSnapshot.parts
+constructible_struct_adds_field field TaskSnapshot.request_id
 enum_variant_added variant ModelEvent:File
 enum_variant_added variant ModelEvent:File
+function_parameter_count_changed stonetread::agui::subscribe_run_text now takes 4 parameters instead of 5,
+method_parameter_count_changed stonetread::Runtime::questions_for takes 2 parameters, but now takes 1 parameters
+method_parameter_count_changed stonetread::prelude::Runtime::questions_for takes 2 parameters, but now takes 1 parameters
+method_parameter_count_changed stonetread_agui::Subscriptions::subscribe_run_text takes 4 parameters, but now takes 3 parameters
+method_parameter_count_changed stonetread_engine::Engine::questions_for takes 2 parameters, but now takes 1 parameters
+struct_pub_field_missing field thread_id of struct RunTextCursor

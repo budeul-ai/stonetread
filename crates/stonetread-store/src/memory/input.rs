@@ -292,6 +292,7 @@ fn remember(
     let requested_by = grant.requested_by(question, asking)?;
     let scope = tx.scope();
     tx.put_grant(GrantPut {
+        agent_instance: question.body.agent_instance.clone(),
         agent: question.agent.clone(),
         key: grant.offer.key.clone(),
         account: account.unwrap_or_default(),

@@ -32,7 +32,7 @@ default = ["mysql"]
 # stonetread-agui depends on axum directly, so
 # agui::sse, agui::Sse and agui::Input are always there.
 # MysqlStore.
-mysql = ["stonetread-store/mysql"]
+mysql = ["stonetread-store/mysql", "dep:sqlx"]
 # stonetread::mcp (api.md "toolset": "앱은 stonetread의 mcp 기능을 켜서 쓴다").
 mcp = ["dep:stonetread-mcp"]
 # Tests that move time or kill a process: RuntimeBuilder::{clock, manual_ticks},
@@ -41,6 +41,7 @@ testing = ["stonetread-engine/testing", "stonetread-agui/testing"]
 
 [dependencies]
 hex.workspace = true
+sqlx = { workspace = true, optional = true }
 sha2.workspace = true
 opentelemetry = { version = "0.33.1", default-features = false, features = [
   "trace",

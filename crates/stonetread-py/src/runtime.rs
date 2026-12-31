@@ -1,6 +1,7 @@
 //! Native runtime and run handles used by the Python facade. Each asynchronous method converts
 //! its Python arguments before awaiting the Rust runtime.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -545,6 +546,7 @@ fn apply_setting(
         "worker" => builder.worker(worker_settings(value)?),
         "limits" => builder.limits(execution_limits(value)?),
         "delegated_approvals" => builder.delegated_approvals(value.extract()?),
+        "allow_threadless_tasks" => builder.allow_threadless_tasks(value.extract()?),
         "require_declared_permissions" => {
             if value.extract::<bool>()? {
                 builder.require_declared_permissions()
@@ -1034,9 +1036,10 @@ fn run_text_cursor(cursor: &Bound<'_, PyAny>) -> PyResult<stonetread::agui::RunT
             "after must be a RunTextCursor or None",
         ));
     }
+    let run = convert::run_ref_from_py(&cursor.getattr("run")?)?;
     Ok(stonetread::agui::RunTextCursor {
-        thread_id: ThreadId::from(cursor.getattr("thread_id")?.extract::<String>()?),
-        run_id: stonetread::RunId::from(cursor.getattr("run_id")?.extract::<String>()?),
+        scope: run.scope,
+        run_id: run.run_id,
         seq: cursor_sequence(cursor, "seq")?,
     })
 }
@@ -1492,7 +1495,7 @@ impl NativeRuntime {
     }
 
     #[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)] // Named Python options.
-    #[pyo3(signature = (thread, agent, instruction, by, request_id, reply_to, *, inherit_context, publish_result, refuse_questions, reuse_thread_grants, skills, task_timeout=None, subtree_limits=None, delegate_attachments=None))]
+    #[pyo3(signature = (thread, agent, instruction, by, request_id, reply_to, *, inherit_context, publish_result, refuse_questions, reuse_thread_grants, skills, task_timeout=None, subtree_limits=None, delegate_attachments=None, agent_instance=None, delegate_instances=None))]
     fn start_task<'py>(
         &self,
         py: Python<'py>,
@@ -1510,6 +1513,8 @@ impl NativeRuntime {
         task_timeout: Option<&Bound<'py, PyAny>>,
         subtree_limits: Option<&Bound<'py, PyDict>>,
         delegate_attachments: Option<&Bound<'py, PyDict>>,
+        agent_instance: Option<String>,
+        delegate_instances: Option<BTreeMap<String, String>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let thread = thread_id(thread);
         let by = author(by, "by")?;
@@ -1542,6 +1547,7 @@ impl NativeRuntime {
                 );
             }
         }
+        let task = background::with_instances(task, agent_instance, delegate_instances);
         let task = background::with_limits(task, skills, task_timeout, subtree_limits)?
             .inherit_context(inherit_context)
             .publish_result(publish_result)
@@ -1555,19 +1561,70 @@ impl NativeRuntime {
         )
     }
 
+    #[allow(clippy::too_many_arguments)] // One filter set shared with the Rust SDK.
+    #[pyo3(signature = (by, *, thread, agent_instance, task, run, kind, limit, after))]
     fn questions_for<'py>(
         &self,
         py: Python<'py>,
-        thread: &str,
         by: &Bound<'py, PyAny>,
+        thread: Option<String>,
+        agent_instance: Option<String>,
+        task: Option<String>,
+        run: Option<&Bound<'py, PyAny>>,
+        kind: Option<&str>,
+        #[pyo3(from_py_with = convert::numeric)] limit: Option<usize>,
+        after: Option<String>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let thread = thread_id(thread);
         let by = author(by, "by")?;
         let runtime = self.rt(py)?;
+        let run = run.map(convert::run_ref_from_py).transpose()?;
+        let kind = kind
+            .map(|name| {
+                stonetread::QuestionKind::parse(name)
+                    .ok_or_else(|| errors::invalid_argument(py, "unknown question kind"))
+            })
+            .transpose()?;
         errors::awaitable(
             py,
-            async move { Ok(runtime.questions_for(&thread, &by).await?) },
-            |py, questions| Ok(convert::pending_questions_to_py(py, &questions)?.into_any()),
+            async move {
+                let thread = thread.map(ThreadId::from);
+                let instance = agent_instance.map(stonetread::AgentInstanceId::from);
+                let mut query = runtime.questions_for(&by);
+                if let Some(id) = &thread {
+                    query = query.thread(id);
+                }
+                if let Some(id) = &instance {
+                    query = query.agent_instance(id);
+                }
+                if let Some(id) = &task {
+                    query = query.task(id);
+                }
+                if let Some(id) = &run {
+                    query = query.run(id);
+                }
+                if let Some(kind) = kind {
+                    query = query.kind(kind);
+                }
+                if let Some(limit) = limit {
+                    query = query.limit(limit);
+                }
+                if let Some(cursor) = &after {
+                    query = query.after(cursor);
+                }
+                Ok(query.await?)
+            },
+            |py, page| {
+                let items = convert::pending_questions_to_py(py, &page.items)?;
+                let cursors = pyo3::types::PyTuple::new(
+                    py,
+                    (0..page.items.len()).map(|i| page.cursor_after(i)),
+                )?;
+                Record::new(py)
+                    .set("items", items.to_tuple())?
+                    .set("_cursors", cursors)?
+                    .set("next", page.next.as_deref())?
+                    .build("QuestionPage")
+            },
         )
     }
 
@@ -1646,20 +1703,18 @@ impl NativeRuntime {
         )
     }
 
-    #[pyo3(signature = (thread, run_id, by, after))]
+    #[pyo3(signature = (run, by, after))]
     fn subscribe_run_text<'py>(
         &self,
         py: Python<'py>,
-        thread: &str,
-        run_id: &str,
+        run: &Bound<'py, PyAny>,
         by: &Bound<'py, PyAny>,
         after: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Opening<'py, RunTextSubscription>> {
         RunTextSubscription::open(
             py,
             self.facade.clone(),
-            thread_id(thread),
-            stonetread::RunId::from(run_id),
+            convert::run_ref_from_py(run)?,
             author(by, "by")?,
             after.map(run_text_cursor).transpose()?,
         )
@@ -1764,7 +1819,7 @@ impl NativeRuntime {
         )
     }
 
-    #[pyo3(signature = (thread, agent, *, messages, client_tools, requested_by, run_id, starts_after, wait_for, skills, output_speed))]
+    #[pyo3(signature = (thread, agent, *, messages, agent_instance, delegate_instances, client_tools, requested_by, run_id, starts_after, wait_for, skills, output_speed))]
     #[allow(clippy::too_many_arguments)]
     fn run<'py>(
         &self,
@@ -1772,6 +1827,8 @@ impl NativeRuntime {
         thread: Option<&str>,
         agent: &str,
         messages: &Bound<'py, PyAny>,
+        agent_instance: Option<String>,
+        delegate_instances: Option<BTreeMap<String, String>>,
         client_tools: Option<&Bound<'py, PyAny>>,
         requested_by: Option<&Bound<'py, PyAny>>,
         run_id: Option<String>,
@@ -1786,6 +1843,12 @@ impl NativeRuntime {
         }
         .wait_for(convert::strings(wait_for, "wait_for")?)
         .messages(convert::messages_from_py(messages, "messages")?);
+        if let Some(id) = agent_instance {
+            request = request.agent_instance(id);
+        }
+        for (agent, id) in delegate_instances.into_iter().flatten() {
+            request = request.delegate_instance(agent, id);
+        }
         // Not given: the run takes the client tools of the run it continues; a list, even an
         // empty one, is what it offers.
         if let Some(tools) = client_tools.filter(|tools| !tools.is_none()) {
@@ -2091,12 +2154,13 @@ impl NativeRuntime {
         )
     }
 
-    #[pyo3(signature = (*, granted_by, agent, thread, include_revoked))]
+    #[pyo3(signature = (*, granted_by, agent, agent_instance, thread, include_revoked))]
     fn grants<'py>(
         &self,
         py: Python<'py>,
         granted_by: Option<&Bound<'py, PyAny>>,
         agent: Option<String>,
+        agent_instance: Option<String>,
         thread: Option<String>,
         include_revoked: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
@@ -2106,6 +2170,9 @@ impl NativeRuntime {
         }
         if let Some(agent) = agent {
             query = query.agent(agent);
+        }
+        if let Some(id) = agent_instance {
+            query = query.agent_instance(id);
         }
         if let Some(thread) = thread {
             query = query.thread(&thread_id(&thread));
@@ -2127,7 +2194,7 @@ impl NativeRuntime {
         )
     }
 
-    #[pyo3(signature = (agent, key, *, granted_by, account, connection, target, requested_by, any_requester, thread, every_thread, expires_in))]
+    #[pyo3(signature = (agent, key, *, granted_by, agent_instance, account, connection, target, requested_by, any_requester, thread, every_thread, expires_in))]
     #[allow(clippy::too_many_arguments)]
     fn grant<'py>(
         &self,
@@ -2135,6 +2202,7 @@ impl NativeRuntime {
         agent: String,
         key: String,
         granted_by: &Bound<'py, PyAny>,
+        agent_instance: Option<String>,
         account: Option<String>,
         connection: Option<&crate::tool::PyToolConnection>,
         target: Option<&crate::tool::PyToolTarget>,
@@ -2145,6 +2213,9 @@ impl NativeRuntime {
         expires_in: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let mut grant = NewGrant::new(agent, key).granted_by(author(granted_by, "granted_by")?);
+        if let Some(id) = agent_instance {
+            grant = grant.agent_instance(id);
+        }
         if let Some(connection) = connection {
             if account.is_some() {
                 return Err(pyo3::exceptions::PyTypeError::new_err(

@@ -59,14 +59,15 @@ pub(super) fn request_in(
     mut request: NewRun,
     plan: EventPlan<'_>,
 ) -> Result<RunRequested> {
+    tx.rows.check_assignee(&request.agent, &request.request)?;
     let admission = standalone_admission(&request)?;
-    let files = crate::receipt::RunFiles::new(&request);
+    let proof = crate::receipt::RunProof::new(&request)?;
     // R2: asking again with a run id the thread has attaches to that run.
     if let Some(existing) = tx.rows.run(&request.run_id) {
         if let Some(admission) = admission {
             check_standalone_replay(&request, admission, tx.rows.admission)?;
         } else {
-            files.verify(tx.rows.receipts.get(&files.key))?;
+            proof.verify(tx.rows.receipts.get(&proof.key))?;
         }
         return Ok(RunRequested {
             how: RequestOutcome::Existing,
@@ -106,7 +107,7 @@ pub(super) fn request_in(
         let Some(run) = tx.rows.run_mut(&queued) else {
             return Err(Error::store("the queued run went missing"));
         };
-        crate::rules::absorb_request(&mut run.request, &request.request);
+        crate::rules::absorb_request(&mut run.request, &request.request)?;
         // A carrying run waits for nothing, so a later order is dropped (O5); and a run
         // never waits for itself.
         if let Some(after) = starts_after
@@ -146,7 +147,7 @@ pub(super) fn request_in(
         (RequestOutcome::Queued, run_id)
     };
     if (request.run_id_given || how == RequestOutcome::Queued)
-        && let Some((key, entry)) = files.into_entry()
+        && let Some((key, entry)) = proof.into_entry()
     {
         std::sync::Arc::make_mut(&mut tx.rows.receipts).insert(key, entry);
     }

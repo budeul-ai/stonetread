@@ -170,15 +170,25 @@ fn fingerprint(mut value: Value) -> String {
 
 /// R2: a thread's queued run may absorb another request and lose its
 /// single-message source. Keep each admission separate, including merged IDs.
-/// Standalone roots already fingerprint all messages. Legacy and plain text
-/// admissions have no file receipt.
-pub(crate) struct RunFiles {
+/// Standalone roots already fingerprint all messages. Ordinary text
+/// admissions without bindings need no receipt.
+pub(crate) struct RunProof {
     pub key: String,
     proof: Option<String>,
 }
 
-impl RunFiles {
-    pub fn new(request: &NewRun) -> Self {
+impl RunProof {
+    pub fn new(request: &NewRun) -> Result<Self> {
+        let key = format!("f:{}", request.run_id);
+        if request.scope.conversation_id().is_some()
+            && (request.request.agent_instance.is_some()
+                || !request.request.delegate_instances.is_empty())
+        {
+            return Ok(Self {
+                key,
+                proof: Some(hex::encode(crate::rules::request_proof(request)?)),
+            });
+        }
         let mut files = Vec::new();
         if request.scope.standalone_root() != Some(&request.run_id) {
             for (index, message) in request.messages.iter().enumerate() {
@@ -195,8 +205,8 @@ impl RunFiles {
                 }
             }
         }
-        Self {
-            key: format!("f:{}", request.run_id),
+        Ok(Self {
+            key,
             proof: (!files.is_empty()).then(|| {
                 fingerprint(serde_json::json!([
                     request.agent,
@@ -207,7 +217,7 @@ impl RunFiles {
                     files,
                 ]))
             }),
-        }
+        })
     }
 
     pub fn verify(&self, stored: Option<&Entry>) -> Result<()> {

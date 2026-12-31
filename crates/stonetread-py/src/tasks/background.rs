@@ -41,6 +41,13 @@ pub(crate) fn origin_to_py<'py>(
         .set("source", source_to_py(py, origin.source.as_ref())?)?
         .set("lead", origin.lead.as_str())?
         .set("launcher", origin.launcher.as_str())?
+        .set(
+            "agent_instance",
+            origin
+                .agent_instance
+                .as_ref()
+                .map(stonetread::AgentInstanceId::as_str),
+        )?
         .build("TaskOrigin")
 }
 
@@ -76,6 +83,20 @@ fn request_to_py<'py>(py: Python<'py>, request: &BackgroundRequest) -> PyResult<
             .set("agent", agent.as_str())?,
     }
     .build("BackgroundRequest")
+}
+
+pub(crate) fn with_instances(
+    mut task: TaskRequest,
+    instance: Option<String>,
+    delegates: Option<std::collections::BTreeMap<String, String>>,
+) -> TaskRequest {
+    if let Some(id) = instance {
+        task = task.agent_instance(id);
+    }
+    for (agent, id) in delegates.into_iter().flatten() {
+        task = task.delegate_instance(agent, id);
+    }
+    task
 }
 
 pub(crate) fn with_limits(
@@ -132,19 +153,30 @@ fn decision(
         key.as_deref().unwrap_or(&request.request_id),
         revised.as_deref().unwrap_or(instruction),
     )
+    .inherit_attachments(value.getattr("inherit_attachments")?.extract()?)
     .inherit_context(value.getattr("inherit_context")?.extract()?)
     .refuse_questions(value.getattr("refuse_questions")?.extract()?);
     if let Some(seq) = convert::numeric::<Option<u64>>(&value.getattr("reply_to")?)? {
         task = task.reply_to(seq);
     }
-    let limits = value.getattr("subtree_limits")?;
-    let limits = if limits.is_none() {
-        None
-    } else {
+    // Policies may supply any Mapping, including immutable configuration views.
+    let mapping = |name: &str| -> PyResult<Option<Bound<'_, PyDict>>> {
+        let source = value.getattr(name)?;
+        if source.is_none() {
+            return Ok(None);
+        }
         let entries = PyDict::new(py);
-        entries.update(limits.cast()?)?;
-        Some(entries)
+        entries.update(source.cast()?)?;
+        Ok(Some(entries))
     };
+    let task = with_instances(
+        task,
+        value.getattr("agent_instance")?.extract()?,
+        mapping("delegate_instances")?
+            .map(|entries| entries.extract())
+            .transpose()?,
+    );
+    let limits = mapping("subtree_limits")?;
     Ok(Some(BackgroundDecision::start(with_limits(
         task,
         &value.getattr("skills")?,

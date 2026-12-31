@@ -94,7 +94,13 @@ pub(super) async fn change(
     change: Change,
 ) -> Res<Option<RunRecord>> {
     let mut record = read(tx, key).await?.ok_or_else(missing)?;
-    let next = record.apply(run, change, tx.now)?;
+    let mut next = record.apply(run, change, tx.now)?;
+    if let Some(row) = &next
+        && assigned(tx, row).await?
+    {
+        record.refuse_assigned(&row.run_id, tx.now)?;
+        next = None;
+    }
     save(tx, key, &record).await?;
     if let Some(row) = &next {
         tx.insert_run(row, RunLinks::default()).await?;
@@ -121,8 +127,23 @@ pub(super) async fn batch(
     tx.finish(result).await
 }
 
+async fn assigned(tx: &mut Tx, run: &RunRecord) -> Res<bool> {
+    let bound: Option<bool> = sqlx::query_scalar(
+        "SELECT request->>'$.agent_instance' IS NOT NULL FROM st_runs FORCE INDEX (ix_runs_agent) \
+         WHERE agent_key=? AND scope_id=? ORDER BY id LIMIT 1",
+    )
+    .bind(run.agent.as_str())
+    .bind(tx.scope.id)
+    .fetch_optional(&mut *tx.conn)
+    .await?;
+    Ok(bound.unwrap_or_default())
+}
+
 async fn insert(tx: &mut Tx, record: &Record) -> Res<RunRecord> {
     let run = record.reservation(tx.now);
+    if assigned(tx, &run).await? {
+        return Err(Error::invalid_argument("dispatch requires an unassigned agent key").into());
+    }
     tx.insert_run(&run, RunLinks::default()).await?;
     sqlx::query("INSERT INTO st_dispatches (scope_id, message_key, data) VALUES (?, ?, ?)")
         .bind(tx.scope.id)

@@ -182,8 +182,8 @@ async def mixed_decisions(store: MemoryStore | MysqlStore) -> None:
         assert await task.context_agents(by=OWNER) == ["mail"]
         with pytest.raises(InvalidArgumentError):
             await task.context_agents(by="user:other")
-        assert not await rt.questions_for("t", by="user:other")
-        assert await rt.questions_for("t", by=OWNER) == questions
+        assert not (await rt.questions_for("user:other", thread="t")).items
+        assert (await rt.questions_for(OWNER, thread="t")).items == tuple(questions)
         assert not (await agui.snapshot(rt, "t"))["pendingQuestions"]
         unseen = asyncio.create_task(task.wait_for_questions(by="user:other"))
         try:
@@ -330,10 +330,12 @@ async def test_view_before_answer() -> None:
         task = await rt.start_task("t", "mail", "Send", by=OWNER, request_id="one")
         questions = await task.wait_for_questions(by="user:audit")
         assert questions and not decisions
+        with pytest.raises(InvalidArgumentError):
+            await rt.questions_for("user:audit")
         [q] = questions
         for viewer in ["user:other", "user:error", "user:invalid"]:
-            assert await rt.questions_for("t", by=viewer) == []
-        assert await rt.questions_for("t", by=OWNER) == [q] and not decisions
+            assert (await rt.questions_for(viewer, thread="t")).items == ()
+        assert (await rt.questions_for(OWNER, thread="t")).items == (q,) and not decisions
         with pytest.raises(AnswerNotAllowedError):
             await rt.answer("t", [Answer.reject(q.id)], by="user:other")
         with pytest.raises(AnswerNotAllowedError):
@@ -366,14 +368,21 @@ async def test_successive_approvals(refuse: bool) -> None:
         store=MemoryStore(), model_providers=[model], agents=agents, delegated_approvals=True,
         worker=WorkerSettings(flush_interval=0.002),
     ) as rt:
-        parent = await rt.run("t", "lead", messages=[Message.user("Publish", author=OWNER)])
+        parent = await rt.run(
+            "t", "lead", agent_instance="front-desk", delegate_instances={"worker": "publisher"},
+            messages=[Message.user("Publish", author=OWNER)],
+        )
         if not refuse:
             [first] = (await parent.wait()).interrupts
             assert first.origin.subagent_run_id and first.origin.path == ("lead", "worker")
+            assert first.agent_instance == "publisher"
+            assert (await rt.questions_for(OWNER, agent_instance="publisher")).items == (first,)
+            assert not (await rt.questions_for(OWNER, agent_instance="front-desk")).items
             assert interrupt(first)["subagentRunId"] == first.origin.subagent_run_id
             parent = await rt.answer("t", [Answer.approve(first.id)], by=OWNER)
             [second] = (await parent.wait()).interrupts
             assert first.id != second.id and first.origin == second.origin
+            assert second.agent_instance == "publisher" and second.run_ref != first.run_ref
             parent = await rt.answer("t", [Answer.approve(second.id)], by=OWNER)
         assert (await parent.wait()).text == "Done"
         assert len(seen) == (0 if refuse else 2)
@@ -416,7 +425,7 @@ async def test_delegated_approval_resume_and_visibility_replay() -> None:
 
         initial = await post("one", [])
         [card] = initial[-1]["outcome"]["interrupts"]
-        [q] = await rt.questions_for("t", by=OWNER)
+        [q] = (await rt.questions_for(OWNER, thread="t")).items
         assert interrupt(q) == card
         assert card["subagentRunId"] == q.origin.subagent_run_id
         resume = [{"interruptId": q.id, "status": "resolved", "payload": {"approved": True}}]
@@ -460,7 +469,7 @@ async def test_respond_with_keeps_the_requesters_history_out_of_the_approval_rec
             **body, "runId": "owner", "messages": [{"role": "user", "id": "m", "content": "Private request"}],
         }, by=OWNER)
         assert [f.event async for f in initial][-1]["outcome"] == {"type": "success"}
-        [question] = await rt.questions_for("t", by=manager)
+        [question] = (await rt.questions_for(manager, thread="t")).items
         reply = {
             **body, "runId": "approval", "messages": [],
             "resume": [{"interruptId": question.id, "status": "resolved", "payload": {"approved": True}}],
@@ -514,7 +523,7 @@ async def test_another_requester_only_gets_an_ack() -> None:
         assert [event["type"] for event in ack] == ["RUN_STARTED", "RUN_FINISHED"]
         assert ack[-1]["outcome"] == {"type": "success"}
         assert all(value not in str(ack) for value in (card["id"], card["subagentRunId"], "private-address"))
-        assert not delivered and not await rt.questions_for("t", by=other)
+        assert not delivered and not (await rt.questions_for(other, thread="t")).items
         queued = rt.run_handle(RunRef("t", "other"))
         assert await queued.current_status() == "queued"
         # Even the authenticated owner cannot redirect a decision to a different run.
@@ -531,3 +540,78 @@ async def test_another_requester_only_gets_an_ack() -> None:
         assert [m.author for m in await rt.stored_messages("t") if m.id == "m-other"] == [other]
         assert delivered == ["private-address"]
     provider.assert_done()
+
+
+async def user_inbox(store: MemoryStore | MysqlStore) -> None:
+    sent: list[str] = []
+
+    @tool(approval=True)
+    def send(title: str) -> str:
+        """Send a library notice."""
+        sent.append(title)
+        return "Sent"
+
+    model = ScriptedProvider([
+        Call("send", {"title": "Conversation"}), Call("send", {"title": "Independent"}),
+        Call("send", {"title": "Task"}), Text("Sent task"),
+    ])
+    agent = Agent("desk", model="scripted", tools=[send], collaboration=Collaboration())
+    async with asyncio.timeout(20), Runtime(
+        store=store, agents=[agent], model_providers=[model], delegated_approvals=True,
+    ) as rt:
+        first = await rt.run("books", "desk", run_id="common", requested_by=OWNER, agent_instance="north")
+        [public] = (await first.wait()).interrupts
+        standalone = await rt.run(
+            agent="desk", threadless=True, run_id="common", requested_by=OWNER, agent_instance="south",
+        )
+        [private] = (await standalone.wait()).interrupts
+        task = await rt.start_task("journals", "desk", "Notify.", by=OWNER, request_id="notice", agent_instance="north")
+        pending = await task.wait_for_questions(by=OWNER)
+        assert pending is not None
+        [action] = pending
+        assert not (await rt.questions_for("user:someone")).items
+        assert (await rt.questions_for(OWNER, run=first.run_ref)).items == (public,)
+        assert (await rt.questions_for(OWNER, run=standalone.run_ref)).items == (private,)
+        assert (await rt.questions_for(OWNER, task=task.id, kind="approval")).items == (action,)
+        assert not (await rt.questions_for(OWNER, task=task.id, kind="input")).items
+        assert (await rt.questions_for(OWNER, agent_instance="south")).items == (private,)
+        page = await rt.questions_for(OWNER, limit=2)
+        assert page.items == (public, private)
+        assert page.items[0].run_ref != page.items[1].run_ref
+        assert page.next and page.next == page.cursor_after(1)
+        assert page.cursor_after(-1) is None and page.cursor_after(2) is None
+        assert (await rt.questions_for(OWNER, after=page.cursor_after(0))).items == (private, action)
+        with pytest.raises(InvalidArgumentError):
+            await rt.questions_for("user:someone", after=page.next)
+        with pytest.raises(InvalidArgumentError):
+            await rt.questions_for(OWNER, after=page.next, agent_instance="north")
+        with pytest.raises(InvalidArgumentError):
+            await rt.questions_for(OWNER, limit=0)
+        with pytest.raises(TypeError):
+            await rt.questions_for(OWNER, limit=True)
+        more = await rt.questions_for(Author(OWNER), after=page.next)
+        assert more.items == (action,) and more.next is None
+        q = more.items[0]
+        assert q.agent_instance == "north" and q.created_at is not None
+        for _ in range(2):
+            await rt.run_handle(q.run_ref).answer_once([Answer.approve(q.id)], by=OWNER, request_id="approve")
+        assert (await task.wait()).result == "Sent task"
+        assert (await rt.questions_for(OWNER)).items == (public, private)
+        await first.cancel()
+        await standalone.cancel()
+        assert not (await rt.questions_for(OWNER)).items
+    assert sent == ["Task"]
+    model.assert_done()
+
+
+@pytest.mark.asyncio
+async def test_user_inbox_memory() -> None:
+    await user_inbox(MemoryStore())
+
+
+@pytest.mark.asyncio
+@pytest.mark.mysql
+async def test_user_inbox_mysql(mysql_url: str) -> None:
+    store = MysqlStore(mysql_url)
+    await store.migrate()
+    await user_inbox(store)

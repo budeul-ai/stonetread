@@ -153,8 +153,10 @@ impl Team {
         let instance = previous.map_or_else(|| task_id.clone(), |job| job.view.instance_id.clone());
         let instruction = arg(&exec.args, "task")?.to_owned();
         let view = super::TaskSnapshot {
+            agent_instance: self.options.delegate_instances.get(agent).cloned(),
             id: task_id.clone(),
             root_id: parent.view.root_id.clone(),
+            request_id: None,
             parent_id: Some(id.into()),
             instance_id: instance.clone(),
             requested_by: parent.view.requested_by.clone(),

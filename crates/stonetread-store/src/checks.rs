@@ -110,6 +110,82 @@ pub(crate) fn delegated_question(
             })
 }
 
+pub(crate) fn question_roots(items: &[(u64, stonetread_core::QuestionRecord)]) -> Vec<&str> {
+    let mut roots: Vec<_> = items
+        .iter()
+        .filter_map(|(_, q)| {
+            q.body
+                .origin
+                .task
+                .as_deref()
+                .map(stonetread_core::TeamLink::root_of)
+        })
+        .collect();
+    roots.sort_unstable();
+    roots.dedup();
+    roots
+}
+
+pub(crate) fn question_parent(
+    q: &stonetread_core::QuestionRecord,
+    parent: Option<&stonetread_core::ExecutionScope>,
+) -> Result<()> {
+    let valid = match parent {
+        Some(stonetread_core::ExecutionScope::Conversation(id)) => delegated_question(q, id),
+        // A synchronous child may be parked by a standalone parent. There
+        // is no conversation to inherit, but the owner and its wait must
+        // still match. Independent tasks, by contrast, always have a room.
+        Some(stonetread_core::ExecutionScope::Standalone(_)) => {
+            let origin = &q.body.origin;
+            origin.thread.is_none()
+                && origin.task.is_none()
+                && origin
+                    .subagent
+                    .as_ref()
+                    .is_some_and(|child| q.scope.standalone_root() == Some(child))
+        }
+        None => {
+            !q.body.origin.is_delegated()
+                && q.body
+                    .origin
+                    .thread
+                    .as_ref()
+                    .is_none_or(|id| Some(id) == q.scope.conversation_id())
+        }
+    };
+    if !valid {
+        return Err(stonetread_core::Error::store("invalid question origin"));
+    }
+    Ok(())
+}
+
+pub(crate) fn question_search(query: &stonetread_core::store::QuestionSearch) -> Result<()> {
+    if query.responder.is_none() && query.thread.is_none() && query.run.is_none() {
+        return Err(stonetread_core::Error::invalid_argument(
+            "missing responder or scope",
+        ));
+    }
+    if !(1..=101).contains(&query.limit) || query.recheck.len() > 100 {
+        return Err(stonetread_core::Error::invalid_argument(
+            "question page size out of range",
+        ));
+    }
+    if let Some(author) = &query.responder {
+        author.validate()?;
+    }
+    if let Some(thread) = &query.thread {
+        thread.validate()?;
+    }
+    if let Some(run) = &query.run {
+        run.scope.validate()?;
+        run.run_id.validate()?;
+    }
+    if let Some(instance) = &query.agent_instance {
+        instance.validate()?;
+    }
+    Ok(())
+}
+
 /// A question query: its thread, its tool call and every id of its list.
 pub(crate) fn questions_query(query: &QuestionQuery) -> Result<()> {
     query.scope.validate()?;
@@ -420,14 +496,17 @@ pub(crate) fn team_link(request: &NewRun) -> Result<&stonetread_core::TeamLink> 
 /// Replaying or following up must not rebind another operation's journal.
 pub(crate) fn team_owner(
     link: &stonetread_core::TeamLink,
-    run: &stonetread_core::RunId,
+    incoming: &NewRun,
     owner: Option<&stonetread_core::StoredRunRequest>,
 ) -> Result<()> {
     let matches = match owner {
         Some(owner) => owner.team.as_ref().is_some_and(|held| {
-            held.root == link.root && held.thread == link.thread && held.instance == link.instance
+            owner.agent_instance == incoming.request.agent_instance
+                && held.root == link.root
+                && held.thread == link.thread
+                && held.instance == link.instance
         }),
-        None => run.as_str() == link.instance,
+        None => incoming.run_id.as_str() == link.instance,
     };
     if !matches {
         return Err(Error::invalid_argument(
@@ -510,6 +589,13 @@ pub(crate) fn new_run(request: &NewRun) -> Result<()> {
         }
     }
     request.agent.validate()?;
+    if let Some(id) = &request.request.agent_instance {
+        id.validate()?;
+    }
+    for (key, id) in &request.request.delegate_instances {
+        key.validate()?;
+        id.validate()?;
+    }
     if let Some(author) = &request.requested_by {
         author.validate()?;
     }
@@ -816,6 +902,9 @@ pub(crate) fn observer_failure(name: &str, error: &str, retry_in: Option<Duratio
 
 pub(crate) fn lookup(lookup: &GrantLookup) -> Result<()> {
     lookup.agent.validate()?;
+    if let Some(id) = &lookup.agent_instance {
+        id.validate()?;
+    }
     lookup.scope.validate()?;
     if let Some(author) = &lookup.requested_by {
         author.validate()?;
@@ -867,11 +956,12 @@ pub(crate) fn answer_fits(kind: QuestionKind, answer: &Answer) -> Result<()> {
 // the authenticated launcher and logical lead pinned by the originating call.
 // Private turn journals never use this exception to their parent-scope fence.
 fn foreground_writer(team: &stonetread_core::TeamRecord, run: &stonetread_core::RunRecord) -> bool {
-    let Some(thread) = run.scope.conversation_id() else {
-        return false;
-    };
-    if thread == &team.thread {
-        return true;
+    match run.scope.conversation_id() {
+        Some(thread) if thread == &team.thread => return true,
+        // Only an explicitly bound foreground launch can cross from a private
+        // journal into a room. It may never mutate a pre-existing team.
+        None if team.version != 0 => return false,
+        _ => {}
     }
     let Some(by) = run.requested_by.as_ref() else {
         return false;
@@ -893,6 +983,12 @@ fn foreground_writer(team: &stonetread_core::TeamRecord, run: &stonetread_core::
     run.request.subagent_parent.is_none()
         && run.request.dispatch_id.is_none()
         && team.state["by"]["id"].as_str() == Some(by.id())
+        && origin["agent_instance"].as_str()
+            == run
+                .request
+                .agent_instance
+                .as_ref()
+                .map(stonetread_core::AgentInstanceId::as_str)
         && origin["launcher"].as_str() == Some(run.agent.as_str())
         && origin["lead"].as_str() == Some(lead.as_str())
         && source.scope == run.scope

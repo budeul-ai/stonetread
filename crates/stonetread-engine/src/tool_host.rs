@@ -53,6 +53,7 @@ pub(crate) struct Host {
     pub(crate) shared: Arc<Mutex<Shared>>,
     pub(crate) author: Author,
     pub(crate) agent: AgentKey,
+    pub(crate) agent_instance: Option<stonetread_core::AgentInstanceId>,
     pub(crate) run: RunId,
     pub(crate) requested_by: Option<Author>,
     pub(crate) question_timeout: Option<Duration>,
@@ -235,13 +236,14 @@ impl ToolHost for Host {
                     )));
                 }
             }
-            let new = questions::posted(
+            let mut new = questions::posted(
                 cx.tool_call_id(),
                 n,
                 &question,
                 self.requested_by.as_ref(),
                 self.question_timeout,
             );
+            new.body.agent_instance.clone_from(&self.agent_instance);
             // A body the store cannot hold is the tool's error, and takes no number.
             let body = serde_json::to_value(&new.body).unwrap_or(Value::Null);
             if stonetread_core::limits::check_json("question", &body).is_err() {
@@ -252,7 +254,12 @@ impl ToolHost for Host {
             }
             let card = questions::card(&new.question_id, &self.author);
             let event = RunEvent::QuestionCard {
-                question: Box::new(questions::as_pending(&new, &self.agent, &self.run)),
+                question: Box::new(questions::as_pending(
+                    &new,
+                    &self.agent,
+                    &self.thread,
+                    &self.run,
+                )),
                 status: QuestionStatus::Pending,
             };
             self.port

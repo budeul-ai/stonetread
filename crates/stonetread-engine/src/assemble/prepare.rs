@@ -40,6 +40,7 @@ pub(super) async fn load(
         record.requested_by.clone(),
         record.attempt,
     )
+    .with_agent_instance(record.request.agent_instance.clone())
     .with_team(record.request.team.clone())
     .with_subagent_parent(record.request.subagent_parent.clone());
     // The previous worker may have stopped before it committed the snapshot.
@@ -80,22 +81,23 @@ pub(super) async fn load(
 }
 
 // A catalog declaration or a host layer can select a lead, but only an
-// authenticated foreground conversation may offer the admission tools.
+// authenticated foreground run may offer the admission tools.
 fn background_agent<'a>(agent: &'a Agent, owned: &OwnedRun, child: bool) -> Option<&'a AgentKey> {
     let lead = agent.background_agent()?;
     let record = &owned.record;
-    if child
-        || record.requested_by.is_none()
-        || record.scope.conversation_id().is_none()
-        || record.request.dispatch_id.is_some()
-    {
+    if child || record.requested_by.is_none() || record.request.dispatch_id.is_some() {
         return None;
     }
     owned
         .engine
         .upgrade()?
         .collaborators
-        .permits_background(agent.key(), lead, agent.definition_revision().is_some())
+        .permits_background(
+            agent.key(),
+            lead,
+            agent.definition_revision().is_some(),
+            &record.scope,
+        )
         .then_some(lead)
 }
 
@@ -308,7 +310,7 @@ impl PreparedAgent {
     ) -> Result<crate::run_loop::ApprovalContext, Exit> {
         if self.snapshot.background_agent.is_some() {
             self.table
-                .add_team_tools(team::foreground_specs(), |name| {
+                .add_team_tools(team::foreground_specs(&owned.record.scope), |name| {
                     format!("tool `{name}` is reserved for background work")
                 })?;
         }

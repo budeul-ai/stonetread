@@ -167,8 +167,10 @@ impl Desk<'_> {
         );
         ensure!(
             self.rt
-                .questions_for(&self.book.thread, &self.book.editor)
+                .questions_for(&self.book.editor)
+                .thread(&self.book.thread)
                 .await?
+                .items
                 .is_empty()
         );
         Ok(())

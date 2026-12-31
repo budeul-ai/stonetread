@@ -83,7 +83,7 @@ Rust prelude는 `AgentStore`, `AgentSource`, `Store` trait과 `WorkerSettings`, 
 | [입력을 예약한 실행의 상태와 응답 유무](collaboration.md#task-inputs) | `task.input_observation(&user, key)` | `task.input_observation(by=user, message_id=id)` 또는 `task.input_observation(by=user, source=source, event_id=event_id)` |
 | [실행 준비 시 Task 소속 조회](skills-and-toolsets.md) | `start.team()` | `start.team` |
 | 현재 상태 조회 또는 종료 대기 | `task.snapshot()`, `task.wait()` | `task.snapshot()`, `task.wait()` |
-| 현재 사용자에게 보이는 도구 질문 조회 | `questions_for(&thread, &user)` | `questions_for(thread, by=user)` |
+| 현재 사용자에게 보이는 도구 질문 조회 | `questions_for(&user).thread(&thread)` | `questions_for(user, thread=thread)` |
 | 해당 Task와 하위 Task의 질문 대기 | `task.wait_for_questions(&user)` | `task.wait_for_questions(by=user)` |
 | 요청자가 [도구 호출별 효과·상태·사유](delegated-approvals.md#outcomes) 조회 | `task.tool_outcomes(&user)` | `task.tool_outcomes(by=user)` |
 | 승인한 호출의 응답이 유실되면 [원본을 조회하고 같은 Task 재개](delegated-approvals.md#retry-observation) | `task.retry_target(&user, &question)`, `task.reconcile_retry(&user, &target, &observation)` | Rust 전용 |
@@ -155,7 +155,7 @@ Rust는 `use stonetread::agui;`, Python은 `from stonetread import agui`로 가�
 | 대화 구독 | `agui::subscribe(&runtime, &thread, agui::Subscribe::after(seq))` | `await agui.subscribe(runtime, thread, after=seq).open()` |
 | SSE 응답 | `agui::sse(subscription)` | `subscription.as_sse()` (`agui.respond` 결과) 또는 `await agui.sse(runtime, thread, after=seq).open()` |
 | 삭제되지 않은 대화인지 확인 | `thread_exists(&thread)` | `thread_exists(thread)` |
-| [대화의 특정 실행에서 나온 텍스트 이어 읽기](output.md#run-text) | `agui::subscribe_run_text(&runtime, &thread, &run_id, &user, after.as_ref())` | `agui.subscribe_run_text(runtime, thread, run_id, by=user, after=after)` |
+| [개별 실행에서 나온 텍스트 이어 읽기](output.md#run-text) | `agui::subscribe_run_text(&runtime, &run.run_ref(), &user, after.as_ref())` | `agui.subscribe_run_text(runtime, run.run_ref, by=user, after=after)` |
 | 대화의 특정 실행 상태와 질문 조회 | `agui::run_snapshot(&runtime, &thread, &run_id)` | `agui.run_snapshot(runtime, thread, run_id)` |
 | 화면에 표시할 대화 조회 | `agui::snapshot(&runtime, &thread)` | `agui.snapshot(runtime, thread)` |
 | 대화의 공개 메시지 한 건 대조 | `public_message(&thread, &message_id)` | — |
