@@ -43,7 +43,13 @@ async fn check_install(store: impl AgentStore) -> anyhow::Result<()> {
             .await
             .unwrap_err();
         assert_eq!(error.code(), code);
-        assert!(store.get(&pending.spec().key).await?.is_none());
+        assert!(
+            store
+                .get(&pending.spec().key)
+                .await
+                .map_err(stonetread::Error::from)?
+                .is_none()
+        );
     }
 
     // Cross the 64-key MySQL read boundary, with an existing key after a missing one.
@@ -69,8 +75,20 @@ async fn check_install(store: impl AgentStore) -> anyhow::Result<()> {
         store.install(batch, &actor).await.unwrap_err().code(),
         ErrorCode::AgentAlreadyExists
     );
-    assert!(store.get(&new.spec().key).await?.is_none());
-    assert!(store.get(key).await?.is_none());
+    assert!(
+        store
+            .get(&new.spec().key)
+            .await
+            .map_err(stonetread::Error::from)?
+            .is_none()
+    );
+    assert!(
+        store
+            .get(key)
+            .await
+            .map_err(stonetread::Error::from)?
+            .is_none()
+    );
     assert_eq!(store.history(key, None, 10).await?.len(), 2);
     Ok(())
 }
