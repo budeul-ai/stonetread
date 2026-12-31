@@ -130,6 +130,8 @@ pub(super) struct Selection {
     pub(super) namespace: bool,
     #[cfg(feature = "openai-responses")]
     pub(super) search: bool,
+    #[cfg(feature = "openai-responses")]
+    pub(super) images: bool,
 }
 
 fn invalid_choice() -> ModelError {
@@ -187,6 +189,7 @@ impl ToolPolicy {
         context: &ModelToolContext,
         extra: &Map<String, Value>,
         chat: bool,
+        images: bool,
     ) -> Result<Selection, ModelError> {
         if ["allowed_tools", "defer_loading", "tool_search", "strict"]
             .iter()
@@ -212,7 +215,7 @@ impl ToolPolicy {
         let allowed = match choice {
             None => None,
             Some(v) if v == "none" => Some(HashSet::new()),
-            Some(v) if v == "auto" || (v == "required" && !visible.is_empty()) => None,
+            Some(v) if v == "auto" || (v == "required" && (!visible.is_empty() || images)) => None,
             Some(v) => {
                 let names = chosen_names(v, chat)?;
                 if !names.is_subset(&visible) {
@@ -251,6 +254,8 @@ impl ToolPolicy {
                     .iter()
                     .all(|name| context.members.get(name).is_some_and(|m| m.deferred)));
         Ok(Selection {
+            #[cfg(feature = "openai-responses")]
+            images: images && allowed.is_none(),
             scope: Scope {
                 allowed: allowed.or_else(|| (!context.members.is_empty()).then_some(visible)),
                 single,
@@ -296,24 +301,38 @@ fn strict_schema(schema: &Value) -> bool {
 }
 
 /// A revoked group or skill must not survive through an old assistant call or its result.
-pub(super) fn filter_history(request: &mut ModelRequest) {
+pub(super) fn filter_history(request: &mut ModelRequest, context: &mut ModelToolContext) {
     let visible: HashSet<_> = request.tools.iter().map(|t| t.name.as_str()).collect();
     let mut hidden = HashSet::new();
-    request.messages.retain_mut(|message| match message {
-        ChatMessage::Assistant {
-            content,
-            tool_calls,
-        } if !tool_calls.is_empty() => {
-            tool_calls.retain(|call| {
-                if visible.contains(call.name.as_str()) {
-                    return true;
-                }
-                hidden.insert(call.id.clone());
-                false
-            });
-            !content.is_empty() || !tool_calls.is_empty()
+    // Project both sequences in one pass. A hidden tool result is dropped
+    // before its files are read. Repeated user text is not an identity.
+    let mut parts = std::mem::take(&mut context.parts);
+    let (mut original, mut retained) = (0, 0);
+    request.messages.retain_mut(|message| {
+        let keep = match message {
+            ChatMessage::Assistant {
+                content,
+                tool_calls,
+            } if !tool_calls.is_empty() => {
+                tool_calls.retain(|call| {
+                    if visible.contains(call.name.as_str()) {
+                        return true;
+                    }
+                    hidden.insert(call.id.clone());
+                    false
+                });
+                !content.is_empty() || !tool_calls.is_empty()
+            }
+            ChatMessage::Tool { tool_call_id, .. } => !hidden.contains(tool_call_id),
+            _ => true,
+        };
+        if keep {
+            if let Some(selected) = parts.remove(&original) {
+                context.parts.insert(retained, selected);
+            }
+            retained += 1;
         }
-        ChatMessage::Tool { tool_call_id, .. } => !hidden.contains(tool_call_id),
-        _ => true,
+        original += 1;
+        keep
     });
 }

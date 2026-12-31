@@ -3,7 +3,7 @@
 use pyo3::prelude::*;
 use stonetread::Message;
 
-use crate::convert;
+use crate::{convert, files};
 
 fn finish(
     py: Python<'_>,
@@ -20,16 +20,27 @@ fn finish(
     Ok(convert::message_to_py(py, &message)?.unbind())
 }
 
-/// `Message.user(content, *, author=None, id=None)`.
+/// A string with optional trailing files, or ordered text and file parts.
 #[pyfunction]
-#[pyo3(signature = (content, author=None, id=None))]
+#[pyo3(signature = (content, author=None, id=None, attachments=None))]
 fn message_user(
     py: Python<'_>,
-    content: &Bound<'_, pyo3::types::PyString>,
+    content: &Bound<'_, PyAny>,
     author: Option<&Bound<'_, PyAny>>,
     id: Option<String>,
+    attachments: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<Py<PyAny>> {
-    finish(py, Message::user(convert::text(content)?), author, id)
+    let mut message = if let Ok(text) = content.cast::<pyo3::types::PyString>() {
+        Message::user(convert::text(text)?)
+    } else {
+        Message::user("").with_parts(files::parts_from_py(content)?)
+    };
+    if let Some(files) = attachments {
+        for file in files::files_from_py(files)? {
+            message = message.attachment(file);
+        }
+    }
+    finish(py, message, author, id)
 }
 
 /// `Message.assistant(content, *, author=None, id=None)`.

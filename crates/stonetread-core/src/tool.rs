@@ -9,7 +9,7 @@ use std::any::{Any, TypeId};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use futures::future::{BoxFuture, FutureExt};
@@ -17,13 +17,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
-use crate::JsonObject;
 use crate::error::{ToolError, ToolResult};
 use crate::gate::{Approval, PermissionDecision};
 use crate::id::{AgentKey, Author, ExecutionScope, MessageId, RunId, ToolCallId};
 use crate::model::ToolSpec;
 use crate::question::{PostedQuestion, Question};
 use crate::run::SubagentParent;
+use crate::{FileRef, JsonObject};
 
 mod destination;
 pub use destination::{ToolConnection, ToolTarget};
@@ -374,7 +374,7 @@ impl ToolCall {
     }
 }
 
-/// What a tool call came back with: the text the model reads.
+/// A tool's result. The host chooses files for the answer and the model separately.
 #[derive(Debug, Clone, Default, PartialEq)]
 #[non_exhaustive]
 pub struct ToolOutput {
@@ -383,6 +383,10 @@ pub struct ToolOutput {
     pub activity: Option<(MessageId, String, JsonObject)>,
     /// The text the model reads, and a person sees on the tool's card.
     pub content: String,
+    /// Candidates for the final answer, subject to the host's publication checks.
+    pub attachments: Vec<FileRef>,
+    /// Files for the model to read with this result.
+    pub model_files: Vec<FileRef>,
 }
 
 impl ToolOutput {
@@ -390,8 +394,23 @@ impl ToolOutput {
     pub fn new(content: impl Into<String>) -> Self {
         Self {
             content: content.into(),
-            activity: None,
+            ..Self::default()
         }
+    }
+
+    /// Offer a file for delivery with the answer. The model receives it only if
+    /// it is also selected with [`model_file`](Self::model_file).
+    #[must_use]
+    pub fn attachment(mut self, file: FileRef) -> Self {
+        self.attachments.push(file);
+        self
+    }
+
+    /// Let the model read a file. This alone never attaches it to the answer.
+    #[must_use]
+    pub fn model_file(mut self, file: FileRef) -> Self {
+        self.model_files.push(file);
+        self
     }
 
     /// Publish an activity in the same durable write as the tool result.
@@ -1575,6 +1594,8 @@ pub mod tools {
 #[derive(Clone)]
 pub struct ToolContext {
     parts: Arc<ToolContextParts>,
+    // Every clone of one call shares its sequence of artifact writes.
+    pub(crate) file_index: Arc<AtomicU32>,
 }
 
 /// The typed arguments bound by a tool adapter for one authorization and execution.
@@ -1787,7 +1808,7 @@ impl ToolContext {
             .await
     }
 
-    async fn inspect<'a, T: 'a>(
+    pub(crate) async fn inspect<'a, T: 'a>(
         &'a self,
         query: impl FnOnce(&'a dyn ToolHost) -> BoxFuture<'a, ToolResult<T>>,
     ) -> ToolResult<T> {
@@ -1854,6 +1875,7 @@ impl ToolContext {
     pub fn new(parts: ToolContextParts) -> Self {
         Self {
             parts: Arc::new(parts),
+            file_index: Arc::default(),
         }
     }
 
@@ -1868,10 +1890,13 @@ impl ToolContext {
     #[doc(hidden)]
     #[must_use]
     pub fn without_preparation(&self) -> Self {
-        Self::new(ToolContextParts {
-            preparation: ToolPreparation::default(),
-            ..(*self.parts).clone()
-        })
+        Self {
+            parts: Arc::new(ToolContextParts {
+                preparation: ToolPreparation::default(),
+                ..(*self.parts).clone()
+            }),
+            file_index: self.file_index.clone(),
+        }
     }
 
     /// The named conversation or independent operation in which the tool runs.
@@ -2055,6 +2080,12 @@ pub enum ToolEvent {
 
 /// What the engine does for a running tool.
 pub trait ToolHost: Send + Sync + 'static {
+    /// Persist an intent before the first external file write of this tool.
+    #[doc(hidden)]
+    fn guard_file_write(&self) -> BoxFuture<'_, ToolResult<()>> {
+        Box::pin(async { Err(ToolError::new("file writes require an active runtime")) })
+    }
+
     /// Check the current invocation. A host that implements full inspection
     /// may provide a less expensive path for this subset.
     fn inspect_admission<'a>(
@@ -2256,6 +2287,25 @@ mod tests {
                 "call-1".into(),
             )
         })
+    }
+
+    #[test]
+    fn artifact_sequence_belongs_to_one_tool_call() {
+        let call = context(DataMap::default());
+        assert_eq!(call.clone().file_index.fetch_add(1, Ordering::Relaxed), 0);
+        assert_eq!(
+            call.without_preparation()
+                .file_index
+                .fetch_add(1, Ordering::Relaxed),
+            1
+        );
+        assert_eq!(call.file_index.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            context(DataMap::default())
+                .file_index
+                .load(Ordering::Relaxed),
+            0
+        );
     }
 
     fn send_mail() -> Tool {
@@ -2558,8 +2608,24 @@ mod tests {
             ToolOutput {
                 content: "3 results".into(),
                 activity: None,
+                attachments: Vec::new(),
+                model_files: Vec::new(),
             }
         );
+    }
+
+    #[test]
+    fn a_tool_selects_delivery_and_model_files_independently_of_activity() {
+        let csv = FileRef::new("csv", 2, "월별.csv", "text/csv", 310).unwrap();
+        let png = FileRef::new("png", 1, "preview.png", "image/png", 72).unwrap();
+        let output = ToolOutput::new("12 months")
+            .attachment(csv.clone())
+            .with_activity("done".into(), "export", JsonObject::new())
+            .model_file(png.clone());
+        assert_eq!(output.attachments, [csv]);
+        assert_eq!(output.model_files, [png]);
+        assert_eq!(output.content, "12 months");
+        assert_eq!(output.activity.unwrap().0, "done");
     }
 
     #[test]

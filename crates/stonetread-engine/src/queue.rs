@@ -226,6 +226,14 @@ pub(crate) async fn request(inner: &Arc<Inner>, request: RunRequest) -> Result<R
             .find(|message| message.role == Role::User)
             .and_then(|message| message.author.clone())
     });
+    crate::files::admit(
+        inner,
+        &request.scope,
+        requested_by.as_ref(),
+        Some(&request.agent),
+        &request.messages,
+    )
+    .await?;
     // The run row keeps the requester's id only; the display name travels in the stored request.
     if !request.wait_for.is_empty() {
         let by = requested_by
@@ -252,6 +260,7 @@ pub(crate) async fn request(inner: &Arc<Inner>, request: RunRequest) -> Result<R
         requested_by,
         messages: request.messages,
         request: StoredRunRequest {
+            file_inputs: Vec::new(),
             source: None,
             task_roots: std::collections::BTreeMap::new(),
             team: None,
@@ -591,7 +600,9 @@ async fn ended(
         return;
     }
     match end {
-        Ok(RunEnd::Finished(finish)) => finish_run(inner, key, port, signals, finish, place).await,
+        Ok(RunEnd::Finished(finish)) => {
+            Box::pin(finish_run(inner, key, port, signals, finish, place)).await;
+        }
         Ok(RunEnd::Released) => {
             // Shutdown: what was emitted goes out, then the lease is let go.
             port.hurry();

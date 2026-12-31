@@ -1,9 +1,9 @@
-//! Public conversation messages by ID and committed assistant text by sequence.
+//! Public conversation messages by ID and committed assistant output by sequence.
 
 use serde::{Deserialize, Serialize};
 use stonetread_core::{
-    Author, Error, ErrorCode, ExecutionScope, MessageId, MessageQuery, Result, Role, Store,
-    StoredMessage, ThreadId,
+    Author, ContentPart, Error, ErrorCode, ExecutionScope, FileRef, MessageId, MessageQuery,
+    Result, Role, Store, StoredMessage, ThreadId,
 };
 
 /// Maximum number of message sequence positions inspected in one output page.
@@ -84,8 +84,8 @@ impl OutputCursor {
     }
 }
 
-/// Human-visible assistant text. Tool arguments, reasoning and application metadata stay
-/// in the source message.
+/// Committed assistant output for the trusted host. Check current reader access before
+/// disclosing file references. Tool arguments, reasoning and metadata stay in the source.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct OutputMessage {
     /// Sequence number in the conversation.
@@ -94,6 +94,16 @@ pub struct OutputMessage {
     pub id: MessageId,
     /// The committed text, without trimming or reformatting.
     pub text: String,
+    /// Ordered text and file references. Empty for plain text in `text`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<ContentPart>,
+}
+
+impl OutputMessage {
+    /// Files in the order they appear in the answer.
+    pub fn attachments(&self) -> impl Iterator<Item = &FileRef> {
+        self.parts.iter().filter_map(ContentPart::as_file)
+    }
 }
 
 /// A bounded sequence range and its completed, visible assistant output.
@@ -141,6 +151,13 @@ pub(crate) async fn read_page(
             seq: row.seq,
             id: row.message.id,
             text: row.message.content,
+            // A tool-call turn can contain visible progress text, but its files
+            // have not been selected for the final answer.
+            parts: if row.message.tool_calls.is_empty() {
+                row.message.parts
+            } else {
+                Vec::new()
+            },
         })
         .collect();
     Ok(OutputPage {
@@ -207,7 +224,8 @@ async fn visible_records(
             && row.for_agent.is_none()
             && query.roles.contains(&row.role)
             && !row.incomplete
-            && !row.content.trim().is_empty()
+            && (!row.content.trim().is_empty()
+                || (row.tool_calls.is_empty() && row.attachments().next().is_some()))
     });
     Ok(records)
 }

@@ -10,6 +10,7 @@ mod bridge;
 mod convert;
 mod definition;
 mod errors;
+mod files;
 mod hooks;
 mod messages;
 mod policy;
@@ -70,6 +71,7 @@ fn native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(bridge::call_soon, m)?)?;
     m.add_function(wrap_pyfunction!(rt::finalize, m)?)?;
     messages::register(m)?;
+    files::register(m)?;
     results::register(m)?;
     agent::register(m)?;
     definition::register(m)?;

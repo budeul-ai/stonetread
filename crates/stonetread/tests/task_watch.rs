@@ -3,12 +3,18 @@
 
 mod support;
 
+use futures::future::BoxFuture;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::Duration;
 
 use serde_json::json;
+use stonetread::files::{FileContext, FilePurpose, FileStore};
 use stonetread::prelude::*;
 use stonetread::testing::{Pause, Reply, ScriptedProvider};
-use stonetread::{ErrorCode, ExecutionScope, TaskSnapshot, TaskStatus};
+use stonetread::{Error, ErrorCode, ExecutionScope, FileRef, TaskSnapshot, TaskStatus};
 use stonetread_store::testing::TestDatabase;
 use tokio::time::timeout;
 
@@ -175,6 +181,107 @@ async fn owner_progress_reconnect_and_delete_across_mysql_pools() {
     )
     .await
     .unwrap();
+}
+
+struct FileAccess(Arc<AtomicBool>);
+
+impl FileStore for FileAccess {
+    fn authorize<'a>(
+        &'a self,
+        cx: &'a FileContext,
+        _file: &'a FileRef,
+    ) -> BoxFuture<'a, stonetread::Result<()>> {
+        Box::pin(async move {
+            if cx.purpose == FilePurpose::Read && !self.0.load(Ordering::SeqCst) {
+                return Err(Error::invalid_argument("revoked"));
+            }
+            Ok(())
+        })
+    }
+
+    fn read<'a>(
+        &'a self,
+        _cx: &'a FileContext,
+        _file: &'a FileRef,
+    ) -> BoxFuture<'a, stonetread::Result<Vec<u8>>> {
+        Box::pin(async { Err(Error::invalid_argument("watchers never need file bytes")) })
+    }
+}
+
+async fn revoked_file_access(store: impl stonetread::IntoStore) -> stonetread::Result<()> {
+    let allowed = Arc::new(AtomicBool::new(true));
+    let file = FileRef::new("private", 3, "private.png", "image/png", 8)?;
+    let model = ScriptedProvider::new().then_file(file.clone());
+    let rt = Runtime::builder()
+        .store(store)
+        .worker(crate::support::test_worker())
+        .file_store(FileAccess(allowed.clone()))
+        .model_provider(model.clone())
+        .agent(
+            Agent::builder("lead")
+                .model("scripted")
+                .collaboration(Collaboration::new())
+                .build()?,
+        )
+        .build()
+        .await?;
+    let thread = ThreadId::generate();
+    let owner = Author::user("sam");
+    let mut pending_change = rt.watch_tasks(&thread, &owner).await?;
+    assert!(pending_change.next().await.unwrap()?.is_empty());
+    let task = rt
+        .start_task(TaskRequest::new(
+            &thread,
+            "lead",
+            &owner,
+            "one",
+            "Illustrate.",
+        ))
+        .await?;
+    let result = task.wait().await?;
+    assert!(result.attachments().eq([&file]));
+    // Capture a first snapshot before revocation, then delay the first poll.
+    let mut pending_first = rt.watch_tasks(&thread, &owner).await?;
+    allowed.store(false, Ordering::SeqCst);
+    for watch in [&mut pending_first, &mut pending_change] {
+        assert!(watch.next().await.unwrap().is_err());
+        assert!(watch.next().await.is_none());
+    }
+    assert!(rt.watch_tasks(&thread, &owner).await.is_err());
+    assert!(rt.wait_tasks(&thread, [&task], &owner).await.is_err());
+    let mut other = rt.watch_tasks(&thread, &Author::user("pat")).await?;
+    assert!(other.next().await.unwrap()?.is_empty());
+    // Restoring access reveals the original result without rerunning the task.
+    allowed.store(true, Ordering::SeqCst);
+    let mut reconnected = rt.watch_tasks(&thread, &owner).await?;
+    assert_eq!(reconnected.next().await.unwrap()?, [result]);
+    assert_eq!(model.requests().len(), 1);
+    rt.shutdown().await;
+    model.assert_done();
+    Ok(())
+}
+
+#[tokio::test]
+async fn watch_rechecks_file_access_on_memory() -> stonetread::Result<()> {
+    support::within(
+        "file revocation",
+        Box::pin(revoked_file_access(MemoryStore::new())),
+    )
+    .await
+}
+
+#[cfg_attr(not(stonetread_test_mysql), ignore = "requires test MySQL")]
+#[tokio::test]
+async fn watch_rechecks_file_access_on_mysql() -> stonetread::Result<()> {
+    let Some(db) = TestDatabase::create("st_task_watch_files").await else {
+        return Ok(());
+    };
+    timeout(
+        Duration::from_secs(60),
+        Box::pin(revoked_file_access(db.store())),
+    )
+    .await
+    .unwrap()
 }
 
 #[tokio::test]

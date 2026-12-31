@@ -15,6 +15,14 @@
 //!
 //! [`Input`] accepts up to 16 MiB by default. Override with `.layer(Extension(agui::InputLimit::mib(n)))`.
 //! [`Message`] is the client's wire message. Dispatch callbacks receive [`crate::Message`].
+//!
+//! With a file store, send user media as `{"type":"document","source":{"type":"file",
+//! "value":"upload-42"}}`. The application resolves each handle for the authenticated
+//! requester to an immutable version before admission. Inline data and URLs are rejected.
+//! Without a file store only the text is read. A `stonetread.attachments` event with
+//! `messageId` or snapshot `metadata.stonetread.hasAttachments` signals that the
+//! application should recheck access and fetch the ordered parts through
+//! [`Runtime::read_message_page`]. Retry the original POST with its original file handles.
 
 use super::Runtime;
 use futures::FutureExt;
@@ -36,6 +44,21 @@ fn input_scope(thread: &ThreadId, by: &Author) -> Result<ExecutionScope> {
     thread.validate()?;
     by.validate()?;
     Ok(ExecutionScope::from(thread))
+}
+
+fn file_resolver<'a>(
+    runtime: &'a Runtime,
+    scope: &'a ExecutionScope,
+    by: &'a Author,
+    agent: Option<&'a AgentKey>,
+) -> Option<Box<media::FileResolver<'a>>> {
+    let engine = &runtime.inner.engine;
+    if !engine.has_file_store() {
+        return None;
+    }
+    Some(Box::new(move |id| {
+        engine.resolve_file(scope, by, agent, id).boxed()
+    }))
 }
 
 // Only delegated answers require a receipt on the otherwise untracked paths.
@@ -112,8 +135,13 @@ async fn read_input(
     agent: Option<&AgentKey>,
 ) -> Result<Admission> {
     let scope = input_scope(thread_id, by)?;
-    let (read, receipt) =
-        stonetread_agui::read_for_admission(runtime.inner.store.as_ref(), &scope, request).await?;
+    let (read, receipt) = stonetread_agui::read_for_admission(
+        runtime.inner.store.as_ref(),
+        &scope,
+        request,
+        file_resolver(runtime, &scope, by, agent).as_deref(),
+    )
+    .await?;
     let Some((parent, submission)) = receipt else {
         return Ok(Admission::Ordinary(incoming(read)));
     };
@@ -226,8 +254,13 @@ async fn record_submission(
     agent.validate()?;
     options.validate()?;
     let scope = input_scope(thread_id, by)?;
-    let (read, submission, delegated) =
-        stonetread_agui::read_tracked(runtime.inner.store.as_ref(), &scope, request).await?;
+    let (read, submission, delegated) = stonetread_agui::read_tracked(
+        runtime.inner.store.as_ref(),
+        &scope,
+        request,
+        file_resolver(runtime, &scope, by, Some(&agent)).as_deref(),
+    )
+    .await?;
     let runs = runtime
         .inner
         .engine

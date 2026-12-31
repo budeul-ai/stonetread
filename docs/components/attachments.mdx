@@ -1,0 +1,198 @@
+---
+title: FileRef & FileStore
+sidebar_label: FileRef & FileStore
+description: PDF를 질문에 첨부하고 도구나 모델이 만든 파일을 Run과 Task의 답변에서 다시 읽는 방법
+---
+
+# FileRef & FileStore
+
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+
+“월별 측정값을 CSV로 정리하고 추이 그래프도 보여 줘.” 사용자가 이 질문에 `관측.pdf`를 첨부했다. 앱은 원본을 보관하고 StoneTread에는 **파일의 특정 판본을 가리키는 `FileRef`**를 넘긴다.
+
+| 단계 | 예제에서 주고받는 내용 |
+| --- | --- |
+| 질문 | 앱이 사용자가 고른 `관측.pdf` 3판을 확인하고 질문 뒤에 붙인다. 모델에 보낼 때 앱의 `FileStore`에서 해당 판본을 읽는다. |
+| 도구 | `export`가 `월별.csv`와 `추이.png`를 비공개로 저장한다. 모델은 도구가 쓴 요약을 받는다. |
+| 답변 | “측정값은 4월에 30으로 가장 높았습니다.”라는 글과 함께 CSV, PNG 순으로 두 파일을 표시한다. |
+| 재접속 | 앱이 저장된 답변에서 두 참조를 다시 읽는다. 내려받을 때는 현재 독자의 권한을 확인한다. |
+
+## 질문에 PDF 붙이기
+
+아래 예제는 **0.5.0 개발 버전**을 사용한다. [로컬 SDK 실행 방법](../examples/quickstart.md#저장소에서-실행하기)에 따라 준비한다. Rust는 Runtime 빌더에 `.file_store(files)`를 추가하고 Python은 `Runtime`에 `file_store=files`를 넘긴다. `pdf`는 앱이 업로드를 마친 뒤 만든 참조다.
+
+<Tabs groupId="sdk-language">
+<TabItem value="rust" label="Rust">
+
+```rust
+use stonetread::FileRef;
+
+let pdf = FileRef::new("observation", 3, "관측.pdf", "application/pdf", pdf_bytes.len() as u64)?;
+let input = Message::user("월별 측정값을 CSV로 정리하고 추이 그래프도 보여 줘.")
+    .id("observation-42")
+    .author(&owner)
+    .attachment(pdf.clone());
+let request = RunRequest::new(&thread, "analyst")
+    .requested_by(&owner)
+    .message(input);
+let result = runtime.run(request).await?.wait().await?;
+let summary = result.text();
+let files = result.attachments().collect::<Vec<_>>();
+```
+
+[전체 코드](../../examples/handbook/src/bin/app-attachments.rs)
+
+전체 코드는 외부 계정 없이 로컬 모의 모델과 합성 PDF를 쓴다. 모델 서버를 끈 뒤 같은 메모리 저장소에 다시 연결해 파일의 판본과 원본을 확인한다.
+
+</TabItem>
+<TabItem value="python" label="Python">
+
+```python
+from stonetread import FileRef, Message
+
+pdf = FileRef("observation", 3, "관측.pdf", "application/pdf", len(pdf_bytes))
+question = Message.user(
+    "월별 측정값을 CSV로 정리하고 추이 그래프도 보여 줘.",
+    id="observation-42", author=owner, attachments=[pdf],
+)
+run = await runtime.run(thread, "analyst", requested_by=owner, messages=[question])
+result = await run.wait()
+summary, files = result.text, result.attachments
+```
+
+</TabItem>
+</Tabs>
+
+파일은 모델이 읽을 수 있고 화면에 보이는 완성된 사용자 메시지에 붙인다. 승인이나 질문에 대한 응답에는 붙일 수 없다.
+
+- 파일만 보낼 때는 질문을 빈 문자열로 둔다.
+- 글 사이에 파일을 넣을 때는 Rust의 `Message::with_parts`에 `ContentPart::Text`와 `ContentPart::File`을 순서대로 넣는다. Python은 `Message.user([before, pdf, after])`를 쓴다. 본문은 글 조각을 그대로 이어 붙이므로 필요한 공백과 줄바꿈도 넣는다.
+- 같은 ID로 재전송할 때는 파일의 ID·판본·순서도 유지한다. 자동 요약과 다음 질문에 이전 파일을 자동으로 첨부하지 않는다.
+
+## 도구에서 파일을 받을 대상 고르기 {#tool-files}
+
+`save_artifact`로 저장한 뒤 **답변에 붙일 파일**과 **모델이 읽을 파일**을 따로 고른다. 다음은 내보내기 도구에서 두 파일을 답변에만 붙이는 부분이다.
+
+**Rust**
+
+```rust
+let csv = cx.save_artifact("월별.csv", "text/csv", csv_bytes).await?;
+let png = cx.save_artifact("추이.png", "image/png", png_bytes).await?;
+Ok(ToolOutput::new("1월부터 4월까지의 측정값을 정리했습니다.")
+    .attachment(csv)
+    .attachment(png))
+```
+
+**Python**
+
+```python
+csv = await ctx.save_artifact("월별.csv", "text/csv", csv_bytes)
+png = await ctx.save_artifact("추이.png", "image/png", png_bytes)
+return ToolOutput("1월부터 4월까지의 측정값을 정리했습니다.", attachments=[csv, png])
+```
+
+다음 모델 호출에서만 쓸 스크린샷은 Rust의 `.model_file(screen)` 또는 Python의 `model_files=[screen]`으로 지정한다. 두 대상이 모두 원본을 봐야 하면 양쪽에 지정한다. 앱은 모델 전송과 답변 공개를 각각 허용해야 한다.
+
+## 독립 Task에 맡기기 {#task}
+
+[독립 Task 실행을 허용한 Agent](../design/task-and-run.md#대화-상속과-답변-공개)라면 위 Run 대신 같은 메시지로 Task를 시작할 수 있다. 질문은 대화에 남고 답변은 기본적으로 비공개다. `publish_result`를 켜면 루트 Task의 최종 답변도 게시한다. 첨부 중 하나라도 공개할 수 없으면 답변 전체가 비공개로 남는다.
+
+**Rust**
+
+```rust
+let request = TaskRequest::for_message(&thread, "analyst", &owner, input)
+    .publish_result(true);
+let task = runtime.start_task(request).await?;
+let snapshot = task.wait().await?;
+let files = snapshot.attachments().collect::<Vec<_>>();
+```
+
+**Python**
+
+```python
+task = await runtime.start_task(thread, "analyst", question, by=owner, publish_result=True)
+snapshot = await task.wait()
+files = snapshot.attachments
+```
+
+이전 대화의 첨부는 `inherit_context`를 켜도 가져오지 않는다. 직접 위임한 `reviewer`에게만 이번 질문의 PDF를 전달하려면 Rust에서 요청에 `.delegate_attachments("reviewer", [pdf])`를 추가한다. Python은 `delegate_attachments={"reviewer": [pdf]}`를 넘긴다. 원래 순서대로 선택한 판본만 해당 자식에게 전달되고 다음 위임으로 이어지지 않는다.
+
+## 답변과 원본 다시 읽기 {#read}
+
+이미지 한 장만 반환한 답변은 `text`가 비어 있다. 실행 상태를 먼저 확인한다. 성공한 Run의 `attachments`에는 공개 가능한 최종 답변의 파일만 들어간다.
+
+| 목적 | API와 확인할 권한 |
+| --- | --- |
+| 대화 화면 복원 | 앱이 독자의 대화 접근을 확인한 뒤 [`read_message_page`](./messages.mdx#history)를 호출한다. SDK가 질문과 답변의 첨부 판본마다 현재 독자의 권한을 다시 확인한다. |
+| 서버에서 공개 답변만 수집 | `read_output_page`는 독자를 지정하지 않는다. 파일 이름이나 참조를 화면에 보내기 전에 앱이 독자의 권한을 확인한다. |
+| 파일 내려받기 | `read_file`에 인증한 독자와 서버가 보관한 참조를 넘긴다. |
+
+각 메시지에서 `parts`가 있으면 그 순서대로 글과 파일을 표시하고, 비어 있으면 `text`를 쓴다. 파일만 모을 때는 Rust의 `message.attachments()`, Python의 `message.attachments`를 쓴다.
+
+**Rust**
+
+```rust
+let bytes = runtime.read_file(&thread, &reader, file).await?;
+```
+
+**Python**
+
+```python
+data = await runtime.read_file(thread, file, by=reader)
+```
+
+[AG-UI](./streaming.mdx)에서 업로드를 마친 뒤에는 사용자 메시지의 `content`에 다음과 같이 앱이 발급한 ID를 넣는다. `FileStore.resolve`가 요청자와 대화를 확인해 고정한 판본을 반환한다.
+
+```json
+[
+  {"type": "text", "text": "월별 측정값을 정리해 줘."},
+  {"type": "document", "source": {"type": "file", "value": "observation-v3"}}
+]
+```
+
+화면을 복원할 때 AG-UI 메시지의 `metadata.stonetread.hasAttachments`와 Run 스냅숏의 `attachmentsMessageId`는 첨부가 있는 메시지를 알려 준다. 서버에서 해당 메시지의 공개 범위를 확인하고 파일 목록을 다시 읽는다. 원본, Base64, 임시 서명 URL은 메시지·로그·SSE에 넣지 않는다.
+
+## 앱의 저장소 연결하기 {#file-store}
+
+Rust는 `stonetread::files::FileStore`, Python은 `stonetread.files.FileStore`를 구현한다. 입력만 읽으려면 `authorize`와 `read`가 필요하다. 업로드·보관·삭제와 문서 편집 시 판본 충돌 처리는 앱이 맡는다. 재시작 후에도 같은 결과를 읽으려면 실행 기록을 보관하는 [Store](./store.mdx)와 파일 저장소를 모두 영속화해 워커 간에 공유한다.
+
+| 앱의 구현 | 확인할 내용 |
+| --- | --- |
+| `authorize` | `FileContext`의 요청자, 실행 범위, 대상 Agent와 용도를 현재 권한과 대조한다. 접수·위임·모델 전송·저장·공개·열람을 구분한다. Rust는 허용 시 `Ok(())`, Python은 `True`를 반환한다. |
+| `read` | 정확한 객체 ID와 판본의 원본을 반환한다. 삭제한 파일과 이름이 같은 새 파일에는 새 ID를 발급한다. |
+| `save`, `lookup` | `FileWrite.key`와 원본을 함께 비공개로 저장한다. 같은 키와 같은 내용이면 원래 참조를 돌려주고, 내용이 다르면 거절한다. 저장 응답을 잃으면 키로 확인한다. 확인할 수 없는 결과는 다시 생성하거나 공개하지 않는다. |
+| `resolve` | AG-UI의 파일 ID를 앱이 선택한 판본으로 바꾼다. 클라이언트가 보낸 MIME 유형이나 주소로 원본을 결정하지 않는다. |
+| Rust `import`, Python `import_file` | 모델 제공자의 파일 ID와 컨테이너를 확인하고 앱의 저장소로 복사한 뒤 `FileRef`를 돌려준다. |
+
+`FileRef`의 ID는 영문자, 숫자, `-`, `_`, `.`, `:`로 구성한 1~128자다. `.`과 `..`은 쓸 수 없다. 판본 `0`도 특정 판본이다. 표시 이름은 경로 없이 UTF-8 기준 255바이트까지, MIME 유형은 `text/csv`처럼 매개변수 없이 쓴다.
+
+Rust에서 [기존 문서 저장소](../design/collaboration.md#파일과-화면의-책임-범위)를 쓰면 `ArtifactStore<[u8]>`에 `stonetread::artifact::FileArtifacts`를 구현하고 `.file_store(ArtifactFiles::new(store))`로 연결한다. `authorize_file`에서 업무·객체 ID·판본과 권한을 확인하고 `unpack`에서 참조와 원본을 반환한다. 출력 저장에는 `prepare_write`, 저장 응답 유실에 대비하려면 `lookup`을 구현한다.
+
+## 모델과 MCP가 다루는 파일 {#providers}
+
+아래 어댑터는 사용자 입력으로 PDF, PNG, JPEG, WebP를 받는다. 지원하지 않는 형식은 오류가 된다. 파일 하나당 최대 16 MiB, 한 메시지 또는 모델 요청당 최대 16개·합계 32 MiB다. 같은 파일을 두 번 넣으면 두 번 센다. 모델과 전송 본문의 한도가 더 작을 수 있다. 입력 비용을 집계할 때는 모델이 보고한 사용량을 확인한다.
+
+| 어댑터 | 도구 결과를 모델에 파일로 전달 | 모델에서 파일 받기 |
+| --- | --- | --- |
+| Chat Completions | 지원하지 않음 | 모델의 직접 출력은 지원하지 않는다. 예제처럼 도구가 만든 파일을 답변에 붙일 수 있다. |
+| Responses | 지원 | `openai_responses()?.image_generation(model)`로 지정한 대화 모델에서 이미지 생성을 허용한다. Rust는 `openai-responses` 기능이 필요하다. Python은 `openai_responses().image_generation(model)`을 쓴다. 파일 인용은 앱의 가져오기 함수로 처리한다. |
+| Gemini | Gemini 3 이상 | 이미지 출력을 지원하는 모델에 `responseModalities`를 설정하면 응답의 `inlineData`를 저장한다. |
+
+파일 저장소를 연결한 [McpToolset](./mcp.mdx)은 성공한 도구 결과의 PNG·JPEG·WebP 이미지를 다음 모델 입력으로 지정한다. 사용자 답변에는 자동으로 붙이지 않는다. 오디오 등 지원하지 않는 바이너리는 도구 오류가 된다.
+
+## 0.4.5에서 0.5.0으로 전환하기 {#upgrade}
+
+| As-is · 0.4.5 | To-be · 0.5.0 |
+| --- | --- |
+| Chat Completions 전용 [`ChatContent`](./model-provider.mdx#chat-options)로 특정 메시지의 본문을 매번 교체한다. | 질문에 `FileRef`를 붙인다. SDK가 전송 직전에 해당 판본을 읽는다. 같은 요청에 `ChatContent`까지 넣으면 거절된다. |
+| 도구가 참조를 JSON 문자열로 반환하고 앱이 파싱한다. | `ToolOutput`에서 공개할 파일과 모델에 보낼 파일을 각각 선택한다. |
+| 본문만으로 답변 유무를 판단한다. | 실행 상태를 확인하고 Run·Task·출력 페이지에서 첨부도 읽는다. |
+
+기존 문자열 입력과 저장 기록은 그대로 읽는다. Python의 `result.text`와 Rust의 `result.text()`도 유지된다. **파일을 쓰지 않는 Rust 앱도** 새 공개 필드와 enum 항목 때문에 수정이 필요할 수 있다.
+
+- **구조체 리터럴**을 쓰면 `Message`의 `parts`와 `deliverables`, `TaskSnapshot`·`OutputMessage`·`ScriptedRequest`의 `parts`를 추가한다. 텍스트만 있으면 `Default::default()`로 초기화한다. 사용자 입력은 `Message::user`로 만들고 도구의 공개 후보인 `deliverables`는 비워 둔다.
+- **모델 이벤트**를 `match`하는 코드는 `ModelEvent::File`을 처리한다. 직접 만든 제공자에서 파일을 지원하면 `supports_files`를 구현하고 `stream_with_tools`에서 받은 `ModelToolContext`를 전달한다. `context.parts`의 위치는 제공자가 이력을 필터링하기 전 요청 기준이다.
+- **직접 만든 실행 저장소**는 `StoredRunRequest.file_inputs`에 이번 요청에 속한 파일 메시지의 확정 순번만 기록하고 재개 시에도 보존한다. 새 필드가 없는 기존 기록은 빈 목록으로 읽는다.
+
+기존 텍스트 대화와 승인 대기 중인 실행을 새 SDK에서 다시 열어 본다. 파일을 처리할 모든 워커에 같은 저장소와 접근 정책을 연결한 뒤 첨부 접수를 시작한다.

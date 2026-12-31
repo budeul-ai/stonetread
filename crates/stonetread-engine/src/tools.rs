@@ -13,7 +13,8 @@ use serde_json::Value;
 use stonetread_core::{
     AllowedBy, Ask, Author, GrantId, Message, MessageId, QuestionKind, QuestionStatus, RunEvent,
     RunId, RunRecord, RunsOn, ToolCallId, ToolCallRecord, ToolCallStart, ToolCallStatus,
-    ToolCallUpdate, ToolContext, ToolContextParts, ToolHost, ToolPreparation, split_toolset_tool,
+    ToolCallUpdate, ToolContext, ToolContextParts, ToolHost, ToolOutput, ToolPreparation,
+    split_toolset_tool,
 };
 
 use crate::assemble::CallKind;
@@ -426,9 +427,10 @@ impl Batch {
         live: &Live,
         exec: &Exec,
         status: ToolCallStatus,
-        content: String,
+        output: ToolOutput,
         error: Option<String>,
     ) {
+        let content = output.content;
         let approved_by = match exec.allowed_by {
             AllowedBy::Approval | AllowedBy::Grant => exec.approved_by.clone(),
             AllowedBy::Gate => None,
@@ -456,6 +458,14 @@ impl Batch {
             .id(MessageId::for_server())
             .author(live.author.clone())
             .allowed_by(exec.allowed_by);
+        // Only the stored message carries files. The card stays text-only, and the
+        // model sees only files selected for it, even when the tool has a deliverable.
+        if status == ToolCallStatus::Succeeded {
+            message.deliverables = output.attachments;
+            for file in output.model_files {
+                message.push_attachment(file);
+            }
+        }
         if let Some(by) = &approved_by {
             message = message.approved_by(by.clone());
         }
@@ -577,20 +587,23 @@ fn refuses_replay(exec: &Exec) -> bool {
 
 // A later worker may tighten the policy but must not undo the original
 // refusal, including when a previously open gate left no approval question.
-fn retry_permitted(exec: &Exec, made: Option<&RunRecord>) -> bool {
+async fn retry_permitted(live: &Live, exec: &Exec, made: Option<&RunRecord>) -> Result<bool, Exit> {
     if refuses_replay(exec) {
-        return false;
+        return Ok(false);
     }
     if exec.runs_on == RunsOn::Toolset
         && let Some((set, member)) = split_toolset_tool(&exec.name)
         && let Some(original) = made.and_then(|run| run.agent_snapshot.as_ref())
-    {
-        return !original
+        && original
             .toolsets
             .iter()
-            .any(|s| s.name == set && s.forbids_unknown_retry(member));
+            .any(|s| s.name == set && s.forbids_unknown_retry(member))
+    {
+        return Ok(false);
     }
-    true
+    // A previous worker may have written a private file without committing
+    // the tool result. Neither idempotence nor a retry answer can replay it.
+    Ok(!crate::files::tool_write_started(live, &exec.key).await?)
 }
 
 /// The unknown rules for a call that is `unknown` and has no result, decided by
@@ -609,7 +622,7 @@ async fn unknown_rules(
     });
     let observe_only =
         exec.observe_only && exec.allowed_by == AllowedBy::Approval && refuses_replay(exec);
-    if live.invocation().is_some() || (!observe_only && !retry_permitted(exec, made)) {
+    if live.invocation().is_some() || (!observe_only && !retry_permitted(live, exec, made).await?) {
         batch.unknown(live, &exec.key, tool_said(RESULT_UNKNOWN, said), None);
         batch.write(live).await?;
         return Ok(None);
@@ -790,7 +803,7 @@ pub(crate) async fn carry_on(live: &mut Live) -> Result<CarriedOn, Exit> {
         any = true;
     }
     batch.write(live).await?;
-    carry_approved(live, &mut runs, approved).await?;
+    Box::pin(carry_approved(live, &mut runs, approved)).await?;
     // The unknown rules, for this run's calls cut off by the takeover and for any found later.
     let mut again = Vec::new();
     for waiting in unknown {
@@ -837,7 +850,7 @@ async fn carry_approved(
         exec.retry = approval.retry;
         if exec.retry {
             // A retry question may predate a stricter toolset configuration.
-            if !retry_permitted(&exec, asking.as_ref()) {
+            if !retry_permitted(live, &exec, asking.as_ref()).await? {
                 refusals.result(
                     live,
                     &call.tool_call_id,

@@ -1513,6 +1513,9 @@ mod retention;
 #[path = "teams/conversation.rs"]
 mod conversation;
 
+#[path = "teams/attachments.rs"]
+mod attachments;
+
 #[path = "teams/leads.rs"]
 mod leads;
 

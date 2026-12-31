@@ -18,6 +18,7 @@ use stonetread_core::{
 };
 
 use crate::INPUT_LIMIT;
+use crate::media::{FileResolver, user_message};
 use crate::wire::STONETREAD;
 
 /// A run request body as an AG-UI request: `RunAgentInput::decode`, each
@@ -156,7 +157,7 @@ pub async fn read_request(
     thread_id: &ExecutionScope,
     request: &RunAgentInput,
 ) -> Result<ReadRequest> {
-    let (input, _, _) = read_with_tools(store, thread_id, request).await?;
+    let (input, _, _) = read_with_tools(store, thread_id, request, None).await?;
     Ok(input)
 }
 
@@ -168,19 +169,20 @@ pub async fn read_submission(
     thread_id: &ExecutionScope,
     request: &RunAgentInput,
 ) -> Result<(ReadRequest, ResponseSubmission)> {
-    let (input, submission, _) = read_tracked(store, thread_id, request).await?;
+    let (input, submission, _) = read_tracked(store, thread_id, request, None).await?;
     Ok((input, submission))
 }
 
 /// Also report whether the incoming request answers a private question.
 /// An approver who receives an empty target list may only receive an ACK.
 #[doc(hidden)]
-pub async fn read_tracked(
+pub async fn read_tracked<'a>(
     store: &dyn Store,
     thread_id: &ExecutionScope,
-    request: &RunAgentInput,
+    request: &'a RunAgentInput,
+    files: Option<&FileResolver<'a>>,
 ) -> Result<(ReadRequest, ResponseSubmission, bool)> {
-    let (input, tools, parent) = read_with_tools(store, thread_id, request).await?;
+    let (input, tools, parent) = read_with_tools(store, thread_id, request, files).await?;
     let submission = evidence(&input, request, tools)?;
     Ok((input, submission, parent.is_some()))
 }
@@ -189,12 +191,13 @@ pub async fn read_tracked(
 /// including on receive and dispatch, so the private write and the public
 /// receipt are committed together. The parent agent comes from storage.
 #[doc(hidden)]
-pub async fn read_for_admission(
+pub async fn read_for_admission<'a>(
     store: &dyn Store,
     thread_id: &ExecutionScope,
-    request: &RunAgentInput,
+    request: &'a RunAgentInput,
+    files: Option<&FileResolver<'a>>,
 ) -> Result<(ReadRequest, Option<(AgentKey, ResponseSubmission)>)> {
-    let (input, tools, parent) = read_with_tools(store, thread_id, request).await?;
+    let (input, tools, parent) = read_with_tools(store, thread_id, request, files).await?;
     let receipt = match parent {
         Some(agent) => Some((agent, evidence(&input, request, tools)?)),
         None => None,
@@ -243,6 +246,7 @@ async fn read_with_tools<'a>(
     store: &dyn Store,
     thread_id: &ExecutionScope,
     request: &'a RunAgentInput,
+    files: Option<&FileResolver<'a>>,
 ) -> Result<(ReadRequest, Vec<&'a ag_ui::ToolMessage>, Option<AgentKey>)> {
     thread_id.validate_conversation()?;
     let (answers, parent) = answers(store, thread_id, request).await?;
@@ -257,7 +261,7 @@ async fn read_with_tools<'a>(
     let input = ReadRequest {
         answers,
         tool_results: tool_results(store, thread_id, &tools).await?,
-        messages: people(request)?,
+        messages: people(request, files).await?,
         client_tools: request
             .tools
             .iter()
@@ -274,30 +278,36 @@ async fn read_with_tools<'a>(
 
 /// Every `user` message, in order (api.md: "요청의 user 메시지를 모두 넘기고, 무엇이 새것인지는
 /// 저장소가 id로 가른다").
-fn people(request: &RunAgentInput) -> Result<Vec<Message>> {
+async fn people<'a>(
+    request: &'a RunAgentInput,
+    files: Option<&FileResolver<'a>>,
+) -> Result<Vec<Message>> {
     let mut people = Vec::new();
     for message in &request.messages {
         let ag_ui::Message::User(user) = message else {
             continue;
         };
-        // Content parts: their text joined by `\n`; a message with no text is left out
-        // (api.md: "글이 없는 메시지는 빠지고, 그림 같은 내용 조각은 버린다").
-        let text = user.content.to_text();
-        if text.is_empty() {
+        let mut person = user_message(&user.content, files).await?;
+        let text_only = person.attachments().next().is_none();
+        if text_only && person.content.is_empty() {
             continue;
         }
-        let id = MessageId::parse(user.id.as_str())?;
         let mut metadata: JsonObject = user.metadata.clone().unwrap_or_default();
+        let marks = metadata.remove(STONETREAD);
+        // A snapshot echoes an attachment's text projection only. Never admit
+        // that projection as a new text-only copy of the original message.
+        if text_only && marks.as_ref().is_some_and(|m| m["hasAttachments"] == true) {
+            continue;
+        }
         // Inbound StoneTread metadata may identify a question. The engine sets the author
         // using the authenticated sender supplied by the application.
-        let question_id = metadata.remove(STONETREAD).and_then(|marks| {
+        person.id = MessageId::parse(user.id.as_str())?;
+        person.question_id = marks.and_then(|marks| {
             marks
                 .get("questionId")
                 .and_then(Value::as_str)
                 .map(QuestionId::from)
         });
-        let mut person = Message::user(text).id(id);
-        person.question_id = question_id;
         person.metadata = metadata;
         people.push(person);
     }

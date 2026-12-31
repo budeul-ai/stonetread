@@ -4,6 +4,7 @@
 use serde::{Deserialize, Serialize};
 use time::UtcDateTime;
 
+use crate::FileRef;
 use crate::agent::SubagentContext;
 use crate::error::Error;
 use crate::id::{AgentKey, Author, ExecutionScope, QuestionId, RunId, ThreadId, ToolCallId};
@@ -206,7 +207,7 @@ impl RunRequest {
     }
 
     /// Checks what the request names: the ids (`INVALID_ID`), and (`INVALID_ARGUMENT`) the
-    /// speed (as `OutputSpeed::validate`), each message's content (`limits::check_payload_text`)
+    /// speed (as `OutputSpeed::validate`), each message's content (`Message::validate_input_parts`)
     /// and each client tool's name (`limits::check_tool_name`).
     pub fn validate(&self) -> crate::error::Result<()> {
         self.scope.validate()?;
@@ -242,7 +243,7 @@ impl RunRequest {
         }
         for message in &self.messages {
             message.id.validate()?;
-            crate::limits::check_payload_text("a message's content", &message.content)?;
+            message.validate_input_parts()?;
         }
         for tool in self.client_tools.iter().flatten() {
             crate::limits::check_tool_name(&tool.name)?;
@@ -321,6 +322,11 @@ impl AguiRunOptions {
 /// start the run or carry it on.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct StoredRunRequest {
+    /// Committed message sequences with file parts belonging to this run.
+    /// The store binds them at admission and carries them through continuations.
+    #[doc(hidden)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub file_inputs: Vec<u64>,
     /// Unique public message bound by the input transaction. A merged or ambiguous
     /// request has no source. This does not grant access to the message.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -473,19 +479,47 @@ pub struct RunResult {
 }
 
 impl RunResult {
+    /// The last complete assistant message, preserving the order of text and files.
+    #[must_use]
+    pub fn answer(&self) -> Option<&Message> {
+        last_answer(&self.messages)
+    }
+
     /// The content of the last complete assistant message, or "".
     #[must_use]
     pub fn text(&self) -> String {
-        last_answer(&self.messages)
+        self.answer()
+            .map_or_default(|message| message.content.clone())
+    }
+
+    /// Files of a successful run's visible final answer, in order.
+    pub fn attachments(&self) -> impl Iterator<Item = &FileRef> {
+        answer_files(&self.outcome, self.answer())
     }
 }
 
-fn last_answer(messages: &[Message]) -> String {
+fn last_answer(messages: &[Message]) -> Option<&Message> {
     messages
         .iter()
         .rev()
         .find(|message| message.role == Role::Assistant && !message.incomplete)
-        .map_or_default(|message| message.content.clone())
+}
+
+// Preserve text() on partial and failed runs, but never promote intermediate
+// files or fall back to an earlier message when the last turn is private.
+fn answer_files<'a>(
+    outcome: &Outcome,
+    answer: Option<&'a Message>,
+) -> impl Iterator<Item = &'a FileRef> {
+    answer
+        .filter(|m| {
+            matches!(outcome, Outcome::Succeeded)
+                && m.visible
+                && m.for_agent.is_none()
+                && m.tool_calls.is_empty()
+        })
+        .into_iter()
+        .flat_map(Message::attachments)
 }
 
 /// What a finished run was: what it was asked and what it answered, each cut short
@@ -637,10 +671,22 @@ impl FinishedRun {
         self.parent.as_ref()
     }
 
+    /// The same last complete answer as [`RunResult::answer`].
+    #[must_use]
+    pub fn answer(&self) -> Option<&Message> {
+        last_answer(&self.messages)
+    }
+
     /// The whole answer: the content of the last complete assistant message, or "".
     #[must_use]
     pub fn text(&self) -> String {
-        last_answer(&self.messages)
+        self.answer()
+            .map_or_default(|message| message.content.clone())
+    }
+
+    /// Files of a successful run's visible final answer, in order.
+    pub fn attachments(&self) -> impl Iterator<Item = &FileRef> {
+        answer_files(&self.outcome, self.answer())
     }
 
     /// What the run added to the thread.
@@ -783,6 +829,41 @@ mod tests {
     }
 
     #[test]
+    fn named_and_standalone_requests_validate_file_only_and_untrusted_input() {
+        let file = FileRef::new("sample", 5, "측정.csv", "text/csv", 25).unwrap();
+        let input = Message::user("").attachment(file.clone());
+        let mut inconsistent = input.clone();
+        inconsistent.content = "extra text".into();
+        let mut missing_text = input.clone();
+        missing_text
+            .parts
+            .push(crate::ContentPart::Text("extra text".into()));
+        let mut forged = Message::tool("call", "done");
+        forged.deliverables.push(file.clone());
+        let invalid = Message::user("attachment").attachment(FileRef {
+            size: u64::MAX,
+            ..file
+        });
+        for request in [
+            RunRequest::new("thread", "desk"),
+            RunRequest::threadless("desk"),
+        ] {
+            request.clone().message(input.clone()).validate().unwrap();
+            for bad in [&inconsistent, &missing_text, &forged, &invalid] {
+                assert_eq!(
+                    request
+                        .clone()
+                        .message(bad.clone())
+                        .validate()
+                        .unwrap_err()
+                        .code(),
+                    crate::ErrorCode::InvalidArgument
+                );
+            }
+        }
+    }
+
+    #[test]
     fn empty_client_tools_given_offer_none_and_not_given_inherits() {
         let thread = ExecutionScope::from("t-1");
         assert_eq!(RunRequest::new(&thread, "assistant").client_tools, None);
@@ -794,6 +875,13 @@ mod tests {
         );
         for (stored, json) in [
             (StoredRunRequest::default(), json!({})),
+            (
+                StoredRunRequest {
+                    file_inputs: vec![1, 7],
+                    ..StoredRunRequest::default()
+                },
+                json!({ "file_inputs": [1, 7] }),
+            ),
             (
                 StoredRunRequest {
                     client_tools: Some(Vec::new()),
@@ -853,6 +941,7 @@ mod tests {
     #[test]
     fn a_stored_run_request_round_trips_through_json_in_its_stored_shape() {
         let request = StoredRunRequest {
+            file_inputs: Vec::new(),
             source: None,
             task_roots: std::collections::BTreeMap::new(),
             team: None,
@@ -977,6 +1066,67 @@ mod tests {
             ..result
         };
         assert_eq!(empty.text(), "");
+    }
+
+    #[test]
+    fn only_the_last_complete_assistant_answer_supplies_files() {
+        let final_file = FileRef::new("plot", 2, "plot.png", "image/png", 57).unwrap();
+        let other = FileRef::new("plot", 1, "plot.png", "image/png", 38).unwrap();
+        let mut tool = Message::tool("call", "preview").attachment(other.clone());
+        tool.deliverables.push(other.clone());
+        let answer = Message::assistant("").attachment(final_file.clone());
+        let mut result = RunResult {
+            outcome: Outcome::Succeeded,
+            messages: vec![
+                Message::assistant("Earlier").attachment(other.clone()),
+                tool,
+                answer.clone(),
+                Message::assistant("cut").attachment(other).incomplete(true),
+            ],
+            usage: Usage::default(),
+            client_tool_calls: Vec::new(),
+            pending_questions: Vec::new(),
+        };
+        assert_eq!(result.text(), "");
+        assert_eq!(result.answer(), Some(&answer));
+        assert_eq!(result.attachments().collect::<Vec<_>>(), [&final_file]);
+        let now = UtcDateTime::now();
+        let finished = FinishedRun::new(
+            "r".into(),
+            "t".into(),
+            "desk".into(),
+            None,
+            Outcome::Succeeded,
+            None,
+            Usage::default(),
+            now,
+            now,
+            result.messages.clone(),
+        );
+        assert_eq!(finished.answer(), result.answer());
+        assert_eq!(finished.attachments().collect::<Vec<_>>(), [&final_file]);
+        for outcome in [
+            Outcome::Interrupted(Vec::new()),
+            Outcome::Cancelled,
+            Outcome::Failed(Error::invalid_argument("failed")),
+        ] {
+            result.outcome = outcome;
+            assert!(result.attachments().next().is_none());
+        }
+        result.outcome = Outcome::Succeeded;
+        let progress = Message::assistant("working").attachment(final_file);
+        for hidden in [
+            progress.clone().visible(false),
+            progress.clone().for_agent("private"),
+            progress.tool_calls([ToolCall::new("call", "export", "{}")]),
+        ] {
+            result.messages.push(hidden);
+            assert_eq!(result.text(), "working");
+            assert!(result.attachments().next().is_none());
+        }
+        result.messages.push(Message::assistant("Just text"));
+        assert_eq!(result.text(), "Just text");
+        assert!(result.attachments().next().is_none());
     }
 
     #[test]

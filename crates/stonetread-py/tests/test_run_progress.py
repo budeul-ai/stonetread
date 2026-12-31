@@ -20,7 +20,8 @@ async def approval_chain(store: MemoryStore | MysqlStore) -> None:
         reserved.append("B")
         return "ok"
 
-    model = ScriptedProvider([Call("reserve"), Call("reserve"), Text("done")] * 2 + [Call("reserve")])
+    turn: list[Call | Text] = [Call("reserve"), Call("reserve"), Text("done")]
+    model = ScriptedProvider(turn * 2 + [Call("reserve")])
     agent = Agent("desk", model="scripted", tools=[reserve])
     async with asyncio.timeout(30), Runtime(store=store, agents=[agent], model_providers=[model]) as rt:
         for thread in ("same", None):

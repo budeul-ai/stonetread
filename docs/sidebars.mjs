@@ -10,7 +10,8 @@ const sidebars = {
       link: { type: 'doc', id: 'components/index' },
       collapsed: false,
       items: [
-        'components/runtime', 'components/messages', 'components/agents', 'components/model-provider',
+        'components/runtime', 'components/messages', 'components/attachments',
+        'components/agents', 'components/model-provider',
         'components/context', 'components/store', 'components/observers',
         'components/tools', 'components/permissions', 'components/skills', 'components/mcp',
         'components/streaming', 'components/client-tools', 'components/testing',

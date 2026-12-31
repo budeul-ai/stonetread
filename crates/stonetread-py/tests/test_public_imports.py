@@ -1,6 +1,6 @@
 """Root imports stay small while explicit public paths work in installed wheels."""
 import stonetread as st
-from stonetread import agui, definition, dispatch, errors, output, store, task
+from stonetread import agui, definition, dispatch, errors, files, output, store, task
 
 
 def test_public_modules_export_their_own_names() -> None:
@@ -11,7 +11,7 @@ def test_public_modules_export_their_own_names() -> None:
     assert not hasattr(st, "AgentUses")
     assert not hasattr(st, "MemoryAgents")
     assert not hasattr(definition, "MemoryAgents")
-    for module in (definition, store, dispatch, errors, agui, task, output):
+    for module in (definition, store, dispatch, errors, files, agui, task, output):
         for name in getattr(module, "__all__"):
             if module is agui and name == "dispatch":
                 # The sibling module configures plans. This function admits a request.

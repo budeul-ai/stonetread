@@ -11,6 +11,8 @@ import TabItem from '@theme/TabItem';
 
 `Message`는 누가 무엇을 말했는지를 기록한다. 각 `Message`에는 대화 안에서 사용할 ID가 있고, 저장하면 순서대로 `seq`가 붙는다. 네트워크 오류 뒤 같은 입력을 재전송할 수 있는 앱은 **처음 보낼 때 정한 메시지 ID**를 재사용한다.
 
+[첨부가 있는 메시지](./attachments.mdx)는 파일의 ID·판본과 글 사이의 위치도 유지한다. 파일만 있는 답변은 본문이 비어 있어도 출력 페이지에 나타난다.
+
 ## 외부 채널의 입력과 공개 출력
 
 외부 서비스에서 받은 원본 키를 보존하면 요청을 재전송해도 같은 이벤트가 한 번만 저장된다. 전송 결과가 불확실할 때 원본 키와 작성자, 본문, Agent를 그대로 사용한다.
@@ -42,18 +44,32 @@ page = await rt.read_output_page(thread, scan_limit=50)
 
 `page.cursor`는 해당 대화에서 확인한 마지막 위치다. 공개 본문이 없는 페이지도 처리한 뒤 커서를 저장한다. `has_more()`는 이번 조회 범위에 남은 순번이 있는지 알려 준다. 도구 호출이 포함된 진행 안내도 공개 출력에 포함되므로 [실행 계획의 최종 답변](../design/multi-agent.md)과 구분한다.
 
-## Rust에서 대화 이력 앞뒤로 읽기
+## 대화 이력 앞뒤로 읽기 {#history}
 
-호스트에서 먼저 사용자의 대화 접근 권한을 확인한다. `read_message_page`는 보이는 사용자 글과 완료된 답변을 원문 순번 오름차순으로 돌려준다. 내부 도구 호출과 미완성 답변은 제외한다. 결과에는 작성자와 앱 메타데이터도 포함되므로 화면에 보낼 필드는 호스트가 선택한다. `by`는 커서를 다른 사용자가 이어 읽지 못하게 한다. 대화 멤버십은 앱이 관리한다.
+앱에서 먼저 사용자의 대화 접근 권한을 확인한다. `read_message_page`는 보이는 사용자 글과 완료된 답변을 원문 순번 오름차순으로 돌려준다. 내부 도구 호출과 미완성 답변은 제외한다. `by`로 지정한 독자에 대해 파일 접근 권한을 다시 확인하고, 다른 독자가 같은 커서를 쓰면 거절한다. 결과에는 작성자와 앱 메타데이터도 포함되므로 화면에 보낼 필드는 앱이 선택한다.
+
+**Rust**
 
 ```rust
+use stonetread::output::MessageCursor;
+
 let page = rt.read_message_page(&thread, &member, MessageCursor::before(u64::MAX), 25).await?;
 if let Some(cursor) = page.next {
     let previous = rt.read_message_page(&thread, &member, cursor, 25).await?;
 }
 ```
 
-오래된 글부터 읽을 때는 `MessageCursor::after(0)`으로 시작한다. 앞뒤 모두 지정한 순번은 제외한다. 한 페이지에서 1~100개의 원문 위치를 확인하므로 공개 본문이 비어도 `next`가 있으면 이어 읽는다. 도중에 추가된 글은 다음 조회에서 읽는다. [도서관 대화 예제](../../examples/handbook/src/bin/library-history.rs)
+**Python**
+
+```python
+from stonetread.output import MessageCursor
+
+page = await rt.read_message_page(thread, MessageCursor.before(2**64 - 1), by=member, scan_limit=25)
+if page.next is not None:
+    previous = await rt.read_message_page(thread, page.next, by=member, scan_limit=25)
+```
+
+오래된 글부터 읽을 때는 Rust의 `MessageCursor::after(0)` 또는 Python의 `MessageCursor.after(0)`으로 시작한다. 앞뒤 모두 지정한 순번은 제외한다. 한 페이지에서 1~100개의 원문 위치를 확인하므로 공개 본문이 비어도 `next`가 있으면 이어 읽는다. 도중에 추가된 글은 다음 조회에서 읽는다. [도서관 대화 예제](../../examples/handbook/src/bin/library-history.rs)
 
 ## 메시지를 추가하고 화면을 복원하기
 

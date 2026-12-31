@@ -9,8 +9,9 @@ use futures::future::BoxFuture;
 use http::{HeaderName, HeaderValue};
 use rmcp::RoleClient;
 use rmcp::model::{
-    CallToolRequest, CallToolRequestParams, CancelledNotificationParam, ClientRequest, ErrorCode,
-    ErrorData, ListToolsRequest, PaginatedRequestParams, RequestId, ServerResult, Tool,
+    CallToolRequest, CallToolRequestParams, CallToolResult, CancelledNotificationParam,
+    ClientRequest, ContentBlock, ErrorCode, ErrorData, ListToolsRequest, PaginatedRequestParams,
+    RequestId, ServerResult, Tool,
 };
 use rmcp::service::{Peer, PeerRequestOptions};
 use rmcp::{ServiceError, model::CacheScope};
@@ -28,7 +29,6 @@ use crate::outcome::{Failure, Step, is_too_large, sort_transport};
 use crate::registry::{
     AccountKey, Chosen, ClientKey, FAILED_START_MEMORY, ListEntry, SlotState, registry,
 };
-use crate::render::{MAX_RESULT_BYTES, cut, render};
 
 /// The most tools offered without `.tools([..])`.
 const MAX_TOOLS: usize = 64;
@@ -60,6 +60,7 @@ pub enum McpCheckPhase {
     /// The request is ready to send, including after credential refresh.
     BeforeSend,
     /// The service received the request. A refusal here withholds the result.
+    /// May run again after storing private images, before returning their references.
     BeforeResult,
 }
 
@@ -1367,7 +1368,7 @@ impl McpToolset {
         &self,
         call: &ToolsetCall,
         cx: &ToolContext,
-    ) -> std::result::Result<ToolsetOutput, Failure> {
+    ) -> std::result::Result<CallToolResult, Failure> {
         if !self.selected(&call.tool) {
             return Err(Failure::ToolGone(
                 "the tool is outside the selected toolset".into(),
@@ -1433,10 +1434,9 @@ impl McpToolset {
                 Answer::Result(result) => return call_result(*result),
                 // The call ran, and its result cannot be read.
                 Answer::TooLarge => {
-                    return Ok(ToolsetOutput::new(
+                    return Ok(CallToolResult::error(vec![ContentBlock::text(
                         "The call ran, but its result was larger than 16 MiB and could not be read.",
-                    )
-                    .is_error(true));
+                    )]));
                 }
                 // The server refused before running anything: a client that never listed did
                 // not mirror the parameters marked `x-mcp-header`. List through it and send once
@@ -1483,7 +1483,7 @@ impl McpToolset {
         conn: &Conn,
         tool: &str,
         error: &ErrorData,
-    ) -> std::result::Result<ToolsetOutput, Failure> {
+    ) -> std::result::Result<CallToolResult, Failure> {
         // Only a complete list can establish removal. A cancelled or failed
         // refresh leaves the original RPC refusal as the call's result.
         if let Ok((_, false)) = until_stopped(cx, self.read_list(key, conn, Some(tool))).await {
@@ -1495,9 +1495,9 @@ impl McpToolset {
     }
 }
 
-fn call_result(result: ServerResult) -> std::result::Result<ToolsetOutput, Failure> {
+fn call_result(result: ServerResult) -> std::result::Result<CallToolResult, Failure> {
     match result {
-        ServerResult::CallToolResult(result) => Ok(render(&result, MAX_RESULT_BYTES)),
+        ServerResult::CallToolResult(result) => Ok(result),
         // The server started a task whose final result this client cannot retrieve.
         ServerResult::CreateTaskResult(_) => Err(Failure::Unknown(
             "the tool server started the work as a long-running task, whose result this client cannot read"
@@ -1583,24 +1583,24 @@ fn rpc_refused(code: ErrorCode) -> bool {
     )
 }
 
-fn rpc_error_output(error: &ErrorData) -> ToolsetOutput {
+fn rpc_error_output(error: &ErrorData) -> CallToolResult {
     let content = format!(
         "The tool server answered with an error ({}): {}",
         error.code.0, error.message
     );
-    ToolsetOutput::new(cut(content, MAX_RESULT_BYTES)).is_error(true)
+    CallToolResult::error(vec![ContentBlock::text(content)])
 }
 
 /// Answers the client does not support. It declares no capabilities, so a server should send
 /// none of them ("MCP에서 쓰는 것": 서버가 사람에게 묻기와 tasks는 나중).
-fn not_a_result(answer: &ServerResult) -> ToolsetOutput {
+fn not_a_result(answer: &ServerResult) -> CallToolResult {
     let content = match answer {
         ServerResult::InputRequiredResult(_) => {
             "The tool server asked for more input, which this client does not support."
         }
         _ => "The tool server gave an answer that is not a tool result.",
     };
-    ToolsetOutput::new(content).is_error(true)
+    CallToolResult::error(vec![ContentBlock::text(content)])
 }
 
 impl Toolset for McpToolset {
@@ -1714,14 +1714,11 @@ impl Toolset for McpToolset {
                 || self.recheck.is_some()
                 || self.gate.is_some()
                 || cx.approved_by().is_some();
-            if guarded
-                && matches!(&outcome, Ok(_) | Err(Failure::Unknown(_)))
-                && !self.current(McpCheckPhase::BeforeResult, &call, cx).await
-            {
-                cx.forbid_unknown_retry();
-                return Err(ToolsetCallError::Unknown("MCP result withheld".into()));
+            if guarded && matches!(&outcome, Ok(_) | Err(Failure::Unknown(_))) {
+                self.check_result(&call, cx).await?;
             }
-            outcome.map_err(Failure::into_error)
+            let result = outcome.map_err(Failure::into_error)?;
+            self.render_result(&call, cx, &result).await
         })
     }
 }

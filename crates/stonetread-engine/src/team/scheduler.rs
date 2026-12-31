@@ -10,8 +10,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use stonetread_core::{
-    CancelTarget, Error, ErrorCode, ExecutionScope, Message, NewRun, Result, RunRecord, RunStatus,
-    StoredRunRequest, TeamLink, TeamRecord,
+    CancelTarget, ContentPart, Error, ErrorCode, ExecutionScope, FilePurpose, Message, NewRun,
+    Result, RunRecord, RunRequested, RunStatus, StoredRunRequest, TeamRecord,
 };
 use tokio::task::AbortHandle;
 use tokio_util::task::TaskTracker;
@@ -144,19 +144,55 @@ pub(crate) async fn sweep(inner: &Arc<Inner>) {
     }
 }
 
-fn reservation(record: &TeamRecord, team: &Team, job: &Job) -> NewRun {
+/// Admit the exact reserved turn, rechecking any explicit file handoff before
+/// the store verifies that this team revision still owns the reservation.
+async fn admit(
+    inner: &Inner,
+    record: &TeamRecord,
+    team: &Team,
+    job: &Job,
+) -> Result<Option<RunRequested>> {
     let view = &job.view;
     let run = job.reference();
     let mut messages = Vec::new();
+    let input_id = format!("input-{}", run.run_id);
     let message = if job.turn == 0 && view.parent_id.is_none() {
         messages.clone_from(&team.background);
-        Message::user(&job.input).author(team.by.clone())
+        let message = Message::user(&job.input).author(team.by.clone());
+        if team.question_hash.is_some()
+            && let Some(id) = &team.source_id
+        {
+            message
+                .id(id.clone())
+                .with_parts(team.question_parts.clone())
+        } else {
+            // A reply link alone never imports a stored question's attachments.
+            message.id(input_id)
+        }
     } else {
+        if job.turn == 0
+            && view.parent_id.as_ref() == Some(&record.root)
+            && let Some(files) = team.options.delegate_attachments.get(view.agent.as_str())
+            && let Some(source) = &team.source_id
+        {
+            let cx = job.file_context(record, &team.by, FilePurpose::Delegate);
+            crate::files::check(inner, &cx, files).await?;
+            // Keep the source and its author distinct from the model's assignment.
+            let parts = files.iter().cloned().map(ContentPart::File).collect();
+            messages.push(
+                Message::user("")
+                    .id(source.clone())
+                    .author(team.by.clone())
+                    .with_parts(parts),
+            );
+        }
         // Model-facing content from workers is data, never a higher-priority instruction.
-        Message::user(&job.input).author(stonetread_core::Author::new("team"))
+        Message::user(&job.input)
+            .id(input_id)
+            .author(stonetread_core::Author::new("team"))
     };
-    messages.push(message.id(format!("input-{}", run.run_id)));
-    NewRun {
+    messages.push(message);
+    let request = NewRun {
         scope: run.scope,
         run_id: run.run_id.clone(),
         run_id_given: true,
@@ -169,16 +205,17 @@ fn reservation(record: &TeamRecord, team: &Team, job: &Job) -> NewRun {
             } else {
                 Vec::new()
             },
-            team: Some(TeamLink {
-                thread: record.thread.clone(),
-                root: record.root.clone(),
-                task: view.id.clone(),
-                instance: view.instance_id.clone(),
-            }),
+            team: Some(job.link(record)),
             ..StoredRunRequest::default()
         },
         starts_after: None,
-    }
+    };
+    inner
+        .health
+        .with_deadline(
+            storage(inner)?.admit_team_run(request, record.version, &|m| inner.translator.news(m)),
+        )
+        .await
 }
 
 // Scope IDs are supplied by callers for ordinary standalone work too. Never
@@ -245,7 +282,7 @@ async fn settle(inner: &Inner, team: &mut Team, id: &str, run: &RunRecord, now: 
             .health
             .with_deadline(crate::handle::finished_run(&inner.reads(), run, false))
             .await?;
-        team.finish_turn(id, result.text(), now)
+        team.finish_turn(id, result.answer(), now)
     } else {
         let (status, detail) = turn_failure(run);
         team.stop(id, status, Some(detail));
@@ -408,20 +445,14 @@ async fn advance(inner: &Arc<Inner>, row: &TeamRecord, team: &mut Team, now: i64
             {
                 continue;
             }
-            let req = reservation(row, team, job);
-            match inner
-                .health
-                .with_deadline(
-                    storage(inner)?.admit_team_run(req, row.version, &|m| inner.translator.news(m)),
-                )
-                .await
-            {
+            match admit(inner, row, team, job).await {
                 Ok(Some(admitted)) => admitted.run,
                 Ok(None) => return Ok(false),
                 Err(error)
                     if matches!(
                         error.code(),
                         ErrorCode::StoreFailed
+                            | ErrorCode::ShutDown
                             | ErrorCode::ThreadArchived
                             | ErrorCode::ThreadDeleted
                     ) =>
@@ -449,6 +480,7 @@ async fn advance(inner: &Arc<Inner>, row: &TeamRecord, team: &mut Team, now: i64
         // The admitted turn now owns its immutable copy, including on takeover.
         if id == row.root {
             team.background.clear();
+            team.question_parts.clear();
         }
         if run.status.is_finished() {
             // A worker won the admission and already finished it. Re-read

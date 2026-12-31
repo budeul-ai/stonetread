@@ -20,6 +20,7 @@ mod context;
 mod dispatch;
 pub use dispatch::DispatchHandle;
 mod engine;
+mod files;
 mod gates;
 mod gen_ai;
 mod handle;

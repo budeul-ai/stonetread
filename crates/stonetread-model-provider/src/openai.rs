@@ -7,10 +7,12 @@ use std::time::{Duration, SystemTime};
 #[cfg(test)]
 use crate::transport::retry_delay;
 use crate::transport::{self, EventReader, Framing, clip, read_error};
+#[cfg(test)]
 use futures::StreamExt;
 use futures::future::BoxFuture;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use stonetread_core::ContentPart;
 use stonetread_core::model::{
     ChatMessage, FinishReason, ModelError, ModelEvent, ModelParams, ModelProvider, ModelRequest,
     ModelSpec, ModelStream, ModelToolContext,
@@ -65,6 +67,8 @@ pub struct OpenAiCompatible {
     thinking_field: Option<String>,
     models: HashMap<String, ModelSpec>,
     tool_policies: HashMap<String, ToolPolicy>,
+    #[cfg(feature = "openai-responses")]
+    image_models: std::collections::HashSet<String>,
 }
 
 impl OpenAiCompatible {
@@ -76,6 +80,8 @@ impl OpenAiCompatible {
         api_key: impl Into<String>,
     ) -> Result<Self, ModelError> {
         let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
             .connect_timeout(transport::CONNECT_TIMEOUT)
             .read_timeout(transport::READ_TIMEOUT)
             .build()
@@ -92,6 +98,8 @@ impl OpenAiCompatible {
             thinking_field: None,
             models: HashMap::new(),
             tool_policies: HashMap::new(),
+            #[cfg(feature = "openai-responses")]
+            image_models: std::collections::HashSet::new(),
         })
     }
 
@@ -103,6 +111,16 @@ impl OpenAiCompatible {
     #[must_use]
     pub fn responses(mut self) -> Self {
         self.api = Api::Responses;
+        self
+    }
+
+    /// Offer the hosted image generation tool on Responses requests for
+    /// this exact conversational model. Requires a host file store. Never
+    /// enabled for compaction or a request restricted to specific functions.
+    #[cfg(feature = "openai-responses")]
+    #[must_use]
+    pub fn image_generation(mut self, model: impl Into<String>) -> Self {
+        self.image_models.insert(model.into());
         self
     }
 
@@ -227,6 +245,7 @@ impl OpenAiCompatible {
         &self,
         body: &Value,
         reader: impl EventReader + Clone + Sync,
+        files: bool,
     ) -> Result<ModelStream, ModelError> {
         let path = match self.api {
             Api::Chat => "chat/completions",
@@ -235,16 +254,11 @@ impl OpenAiCompatible {
         };
         let url = format!("{}/{path}", self.base_url);
         let request = self.http.post(url).bearer_auth(&self.api_key);
-        let Some(config) = &self.chat else {
-            return transport::send(&self.name, request.json(body), self.retries(), reader).await;
+        let request = match &self.chat {
+            Some(config) => config.prepare(request, body, reader.framing())?,
+            None => request.json(body),
         };
-        let request = config.prepare(request, body, reader.framing())?;
-        let stream = transport::send(&self.name, request, self.retries(), reader)
-            .await
-            .map_err(options::private_error)?;
-        Ok(stream
-            .map(|event| event.map_err(options::private_error))
-            .boxed())
+        transport::send(&self.name, request, self.retries(), reader, files).await
     }
 }
 
@@ -337,12 +351,24 @@ impl OpenAiCompatible {
     async fn exchange(
         &self,
         mut request: ModelRequest,
-        context: ModelToolContext,
+        mut context: ModelToolContext,
         parts: Option<ChatContent>,
     ) -> Result<ModelStream, ModelError> {
         if self.chat.is_some() && !matches!(self.api, Api::Chat) {
             return Err(chat_only());
         }
+        #[cfg(feature = "openai-responses")]
+        if matches!(self.api, Api::Chat) && self.image_models.contains(&request.model) {
+            return Err(ModelError::Config(
+                "hosted image generation requires Responses".into(),
+            ));
+        }
+        if parts.is_some() && !context.parts.is_empty() {
+            return Err(ModelError::Config(
+                "conflicting sources of chat content".into(),
+            ));
+        }
+        crate::files::validate_inputs(&request, &context)?;
         let parts = parts.map(|v| v.bind(&request.messages)).transpose()?;
         let policy = self
             .tool_policies
@@ -350,20 +376,50 @@ impl OpenAiCompatible {
             .copied()
             .unwrap_or_default();
         let params = self.params(&request);
+        #[cfg(feature = "openai-responses")]
+        let images = matches!(self.api, Api::Responses)
+            && self.image_models.contains(&request.model)
+            && !context.is_compaction();
+        #[cfg(not(feature = "openai-responses"))]
+        let images = false;
         let selection = policy.select(
             &request,
             &context,
             &params.extra,
             matches!(self.api, Api::Chat),
+            images,
         )?;
         if !context.history.is_empty() || !context.members.is_empty() {
-            policy::filter_history(&mut request);
+            policy::filter_history(&mut request, &mut context);
         }
         match self.api {
             Api::Chat => {
                 let mut body = self.chat_body(&request, params, policy.strict);
                 if let Some(parts) = parts {
                     parts.apply(&request.messages, &mut body)?;
+                }
+                for (&index, input) in &context.parts {
+                    if !matches!(request.messages[index], ChatMessage::User { .. }) {
+                        return Err(ModelError::Config(
+                            "Chat Completions tool results support only text".into(),
+                        ));
+                    }
+                    let mut row = ChatContent::new(index);
+                    for part in input {
+                        row = match part {
+                            ContentPart::Text(text) => row.text(text),
+                            ContentPart::File(file) => {
+                                let url = crate::files::encode(&context, file, true).await?;
+                                if file.mime_type == "application/pdf" {
+                                    row.file_data(&file.name, url)
+                                } else {
+                                    row.image_url(url)
+                                }
+                            }
+                        };
+                    }
+                    row.bind(&request.messages)?
+                        .apply(&request.messages, &mut body)?;
                 }
                 self.send(
                     &body,
@@ -376,20 +432,26 @@ impl OpenAiCompatible {
                             .map_or_default(|config| config.protected_values(&self.api_key)),
                         ..ChunkReader::default()
                     },
+                    !context.parts.is_empty(),
                 )
                 .await
             }
             #[cfg(feature = "openai-responses")]
             Api::Responses => {
-                let (body, reader) =
-                    responses::prepare(self, &request, params, context, selection, policy.strict)?;
-                self.send(&body, reader).await
+                let (body, reader, files) =
+                    responses::prepare(self, &request, params, context, selection, policy.strict)
+                        .await?;
+                self.send(&body, reader, files).await
             }
         }
     }
 }
 
 impl ModelProvider for OpenAiCompatible {
+    fn supports_files(&self, _: &str) -> bool {
+        true
+    }
+
     fn name(&self) -> &str {
         &self.name
     }

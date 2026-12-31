@@ -18,9 +18,11 @@ from ._resources import AgentResources, CatalogInventory, ToolRequirements
 from ._records import (
     AcceptedMessage,
     ExternalMessage,
+    MessagePage,
     OutputCursor,
     OutputPage,
     Author,
+    Call,
     CallOrigin,
     DispatchPlan,
     DispatchSnapshot,
@@ -33,6 +35,7 @@ from ._records import (
     PendingQuestion,
     PostedQuestion,
     Received,
+    Reply,
     RunProgress,
     RunRef,
     RunToolOutcome,
@@ -57,6 +60,7 @@ from ._records import (
     TaskToolOutcome,
     TaskUsage,
     TeamLink,
+    Text,
     ThreadActivity,
     RunSnapshot,
     ThreadSnapshot,
@@ -88,9 +92,11 @@ __all__ = [
     "Collaboration",
     "Compaction",
     "ContextPolicy",
+    "FileRef",
     "GateDecision",
     "McpToolset",
     "MemoryStore",
+    "MessageCursor",
     "ModelParams",
     "ModelSpec",
     "MysqlStore",
@@ -126,6 +132,7 @@ __all__ = [
     "ToolContext",
     "ToolTarget",
     "ToolEvent",
+    "ToolOutput",
     "WatchSubscription",
     "_call_soon",
     "_finalize",
@@ -174,7 +181,36 @@ def _finalize() -> None: ...
 
 # ---- messages ----
 
-def message_user(content: str, author: _AuthorLike | None = None, id: str | None = None) -> Message: ...
+@final
+class MessageCursor:
+    """Exclusive boundary in a host-authorized conversation."""
+
+    @staticmethod
+    def after(seq: int) -> MessageCursor: ...
+    @staticmethod
+    def before(seq: int) -> MessageCursor: ...
+
+@final
+class FileRef:
+    """A pinned edition of a host-owned file."""
+
+    def __new__(cls, id: str, revision: int, name: str, mime_type: str, size: int) -> FileRef: ...
+    @property
+    def id(self) -> str: ...
+    @property
+    def revision(self) -> int: ...
+    @property
+    def name(self) -> str: ...
+    @property
+    def mime_type(self) -> str: ...
+    @property
+    def size(self) -> int: ...
+    def __hash__(self) -> int: ...
+
+def message_user(
+    content: str | Sequence[str | FileRef], author: _AuthorLike | None = None,
+    id: str | None = None, attachments: Sequence[FileRef] | None = None,
+) -> Message: ...
 def message_assistant(content: str, author: _AuthorLike | None = None, id: str | None = None) -> Message: ...
 def message_tool(tool_call_id: str, content: str, id: str | None = None) -> Message: ...
 def message_reasoning(content: str, id: str | None = None) -> Message: ...
@@ -350,6 +386,8 @@ class OpenAiCompatible:
         thinking_field: str | None = None,
         responses: bool = False,
     ) -> OpenAiCompatible: ...
+    def image_generation(self, model: str) -> OpenAiCompatible:
+        """Enable the Responses image generation tool for one model on a copy."""
 
 def openai(*, models: Mapping[str, ModelSpec] | None = None) -> OpenAiCompatible:
     """OpenAI Chat Completions, using `OPENAI_API_KEY`. Raises `ModelFailedError` if missing."""
@@ -360,7 +398,7 @@ def openai_responses(*, models: Mapping[str, ModelSpec] | None = None) -> OpenAi
 def qwen_cloud(*, models: Mapping[str, ModelSpec] | None = None) -> OpenAiCompatible:
     """Qwen Cloud, from `QWEN_API_KEY` (and `QWEN_BASE_URL`). Without a key: `ModelFailedError`."""
 
-_ScriptItem = Any  # Text | Call | Reply (stonetread.testing)
+_ScriptItem = Text | FileRef | Call | Reply
 
 @final
 class Pause:
@@ -698,12 +736,31 @@ class ToolTarget:
     def key(self) -> str: ...
 
 @final
+class ToolOutput:
+    """Keep final answer candidates separate from files for the next model call."""
+
+    __hash__: ClassVar[None]  # type: ignore[assignment]
+    def __new__(
+        cls, content: str, *, attachments: Sequence[FileRef] | None = None,
+        model_files: Sequence[FileRef] | None = None,
+    ) -> ToolOutput: ...
+    @property
+    def content(self) -> str: ...
+    @property
+    def attachments(self) -> tuple[FileRef, ...]: ...
+    @property
+    def model_files(self) -> tuple[FileRef, ...]: ...
+
+@final
 class ToolContext:
+    @property
+    def files_enabled(self) -> bool: ...
+    def save_artifact(self, name: str, mime_type: str, data: bytes) -> Coroutine[Any, Any, FileRef]:
+        """Save a private file through the runtime's file_store."""
     def activities(self, kind: str) -> Coroutine[Any, Any, list[tuple[str,dict[str,Any]]]]: ...
     def _prepare_arguments(self, kwargs: dict[str, Any], fingerprint: str) -> None: ...
     def _prepared_arguments(self) -> dict[str, Any] | None: ...
-    """What a tool and a gate read about the call. A plain `def` tool may use everything but the
-    two awaitable methods, which are for `async def` tools."""
+    """What a tool and a gate read about the call. Use awaitable methods in async tools."""
 
     @property
     def connection(self) -> ToolConnection | None: ...
@@ -1054,6 +1111,8 @@ class NativeRuntime:
         skills: Sequence[str], output_speed: OutputSpeed | None, starts_after: str | None,
     ) -> Awaitable[list[str]]: ...
     def accept_message(self, thread: str, agent: str, message: ExternalMessage, by: _AuthorLike) -> Awaitable[AcceptedMessage]: ...
+    def read_file(self, thread: str, file: FileRef, by: _AuthorLike) -> Awaitable[bytes]: ...
+    def read_message_page(self, thread: str, cursor: MessageCursor | None, by: _AuthorLike, scan_limit: int) -> Awaitable[MessagePage]: ...
     def read_output_page(self, thread: str, cursor: OutputCursor | None, scan_limit: int) -> Awaitable[OutputPage]: ...
     def start_task(
         self, thread: str, agent: str, instruction: str | Message, by: _AuthorLike,
@@ -1061,6 +1120,7 @@ class NativeRuntime:
         refuse_questions: bool, reuse_thread_grants: bool,
         skills: Sequence[str], task_timeout: _Seconds | None = None,
         subtree_limits: dict[str, Collaboration] | None = None,
+        delegate_attachments: dict[str, Sequence[FileRef]] | None = None,
     ) -> Awaitable[TaskHandle]: ...
     def wait_tasks(self, thread: str, tasks: Sequence[str], by: _AuthorLike) -> Awaitable[list[TaskSnapshot]]: ...
     def task_for_request(self, thread: str, request_id: str, by: _AuthorLike) -> Awaitable[TaskHandle | None]: ...

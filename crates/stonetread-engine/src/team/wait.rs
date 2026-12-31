@@ -14,6 +14,7 @@ impl AsRef<str> for TaskHandle {
 
 impl TaskHandle {
     /// Wait for this task, independently of other work in the conversation.
+    /// As with [`Self::snapshot`], this is a trusted host view.
     pub async fn wait(&self) -> Result<TaskSnapshot> {
         let mut waiter = Waiter::tasks(&self.inner);
         loop {
@@ -36,7 +37,33 @@ impl Engine {
         ids: &[String],
         by: &Author,
     ) -> Result<Vec<TaskSnapshot>> {
-        wait_for_tasks(&self.inner, thread, ids, by, false).await
+        let tasks = wait_for_tasks(&self.inner, thread, ids, by, false).await?;
+        self.check_task_files(thread, by, &tasks).await?;
+        Ok(tasks)
+    }
+
+    /// Recheck files after filtering for the requester, just before delivering
+    /// a snapshot. A watch can contain many answers, each with its own limit.
+    #[doc(hidden)]
+    pub async fn check_task_files(
+        &self,
+        thread: &ThreadId,
+        by: &Author,
+        tasks: &[TaskSnapshot],
+    ) -> Result<()> {
+        let mut checked = false;
+        for task in tasks {
+            let files: Vec<_> = task.attachments().cloned().collect();
+            if !files.is_empty() {
+                self.check_file_access(thread, by, &files).await?;
+                checked = true;
+            }
+        }
+        if checked {
+            // The thread may have been deleted while the host checked access.
+            crate::visibility::ensure_thread(&*self.inner.store, thread).await?;
+        }
+        Ok(())
     }
 }
 

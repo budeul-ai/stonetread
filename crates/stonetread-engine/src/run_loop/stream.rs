@@ -7,8 +7,8 @@ use futures::StreamExt;
 use serde_json::json;
 use stonetread_core::model::ModelToolContext;
 use stonetread_core::{
-    Error, ErrorCode, FinishReason, Message, MessageId, ModelEvent, ModelRequest, RunEvent,
-    ToolCallId, Usage,
+    ContentPart, Error, ErrorCode, FinishReason, Message, MessageId, ModelEvent, ModelRequest,
+    RunEvent, ToolCallId, Usage,
 };
 use tracing::Instrument;
 
@@ -33,6 +33,7 @@ pub(super) struct Response {
     pub(super) reasoning: Vec<(MessageId, String)>,
     pub(super) text_id: MessageId,
     pub(super) text: String,
+    pub(super) parts: Vec<ContentPart>,
     pub(super) calls: Vec<Streamed>,
     pub(super) finish: FinishReason,
 }
@@ -43,6 +44,7 @@ struct Open {
     input_estimate: Option<u64>,
     text_id: MessageId,
     text: String,
+    files: Vec<(usize, stonetread_core::FileRef)>,
     in_text: bool,
     text_started: bool,
     reasoning: Vec<(MessageId, String)>,
@@ -62,6 +64,26 @@ struct Open {
 }
 
 impl Open {
+    // Offsets refer to the final unmarked text. Avoid copying each token delta.
+    fn parts(&mut self) -> Vec<ContentPart> {
+        if self.files.is_empty() {
+            return vec![];
+        }
+        let mut at = 0;
+        let mut parts = Vec::new();
+        for (end, file) in self.files.drain(..) {
+            if at < end {
+                parts.push(ContentPart::Text(self.text[at..end].into()));
+            }
+            parts.push(ContentPart::File(file));
+            at = end;
+        }
+        if at < self.text.len() {
+            parts.push(ContentPart::Text(self.text[at..].into()));
+        }
+        parts
+    }
+
     /// What of a text piece goes out now (D34). While the text's first characters can still be
     /// a mark they are held back; a mark followed by more text is dropped; anything else goes
     /// out as it came. `None`: held.
@@ -150,6 +172,7 @@ pub(super) async fn read(
         input_estimate,
         text_id: MessageId::for_server(),
         text: String::new(),
+        files: Vec::new(),
         in_text: false,
         text_started: false,
         reasoning: Vec::new(),
@@ -186,7 +209,7 @@ pub(super) async fn read(
     }
     // Share one accounting path across successful, failed and stopped streams.
     let estimated = open.reported_usage.is_none();
-    let (open, usage) = match open.reported_usage {
+    let (mut open, usage) = match open.reported_usage {
         Some(usage) => (open, usage),
         None => live
             .tokenizer
@@ -217,6 +240,7 @@ pub(super) async fn read(
     };
     match end {
         Ok(finish) => Ok(Response {
+            parts: open.parts(),
             reasoning: open.reasoning,
             text_id: open.text_id,
             text: open.text,
@@ -314,6 +338,21 @@ async fn receive(
         seen += 1;
         let port = &live.owned.port;
         match event {
+            ModelEvent::File(file) => {
+                open.close_reasoning(live, false);
+                if !open.held.is_empty() {
+                    let held = std::mem::take(&mut open.held);
+                    open.text.push_str(&held);
+                    port.emit(RunEvent::TextDelta {
+                        message: open.text_id.clone(),
+                        delta: held,
+                    });
+                }
+                open.marks.clear();
+                open.files.push((open.text.len(), file));
+                stonetread_core::validate_files(open.files.iter().map(|(_, file)| file))
+                    .map_err(|_| Cut::Failed("invalid or excessive file output".into()))?;
+            }
             ModelEvent::Reasoning(piece) => {
                 if !open.in_reasoning {
                     let id = MessageId::for_server();

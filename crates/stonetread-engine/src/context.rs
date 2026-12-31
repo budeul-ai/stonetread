@@ -21,6 +21,7 @@ pub(crate) struct ContextInput<'a> {
     pub(crate) run_id: &'a stonetread_core::RunId,
     pub(crate) compaction: Option<&'a CompactionRecord>,
     /// Messages in model order, including the input restored across a summary.
+    pub(crate) file_inputs: &'a [u64],
     pub(crate) messages: &'a [&'a StoredMessage],
     /// Tool messages by seq, wherever they are in the thread (a call's result is read with its
     /// call).
@@ -41,7 +42,10 @@ pub(crate) struct ContextInput<'a> {
 
 /// The model request of one step, with the marks it put on others' messages: each "[name] "
 /// once, which the agent's own text must not begin with (D32, D34).
-pub(crate) fn build_request(input: &ContextInput<'_>) -> (ModelRequest, Vec<String>) {
+pub(crate) fn build_request(
+    input: &ContextInput<'_>,
+) -> (ModelRequest, Vec<String>, crate::files::Parts) {
+    let mut parts = crate::files::Parts::new();
     // The system message goes first; it is written last, once it is known whether any message
     // carries a name in brackets (D32).
     let mut messages = vec![ChatMessage::system(String::new())];
@@ -111,12 +115,16 @@ pub(crate) fn build_request(input: &ContextInput<'_>) -> (ModelRequest, Vec<Stri
                 if linked && !message.incomplete {
                     questions.insert(message.id.as_str(), message);
                 }
-                messages.push(ChatMessage::user(format!(
-                    "{}{}{}",
-                    mark(message),
-                    answering_prefix(input, stored),
-                    message.content
-                )));
+                let prefix = format!("{}{}", mark(message), answering_prefix(input, stored));
+                if input.file_inputs.contains(&stored.seq) && message.attachments().next().is_some()
+                {
+                    let mut ordered = message.parts.clone();
+                    if !prefix.is_empty() {
+                        ordered.insert(0, stonetread_core::ContentPart::Text(prefix.clone()));
+                    }
+                    parts.insert(messages.len(), ordered);
+                }
+                messages.push(ChatMessage::user(format!("{prefix}{}", message.content)));
             }
             Role::System | Role::Developer => {
                 messages.push(ChatMessage::user(message.content.clone()));
@@ -141,7 +149,7 @@ pub(crate) fn build_request(input: &ContextInput<'_>) -> (ModelRequest, Vec<Stri
                 .cloned(),
         )
         .params(input.params.clone());
-    (request, marks)
+    (request, marks, parts)
 }
 
 /// Reconstructed messages do not carry local group membership. Use the persisted call's

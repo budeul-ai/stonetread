@@ -85,6 +85,7 @@ impl Gemini {
         key.set_sensitive(true);
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
             .connect_timeout(transport::CONNECT_TIMEOUT)
             .read_timeout(transport::READ_TIMEOUT)
             .build()
@@ -129,6 +130,10 @@ impl Gemini {
 }
 
 impl ModelProvider for Gemini {
+    fn supports_files(&self, _: &str) -> bool {
+        true
+    }
+
     fn name(&self) -> &'static str {
         "gemini"
     }
@@ -163,7 +168,19 @@ impl ModelProvider for Gemini {
                 .history
                 .retain(|_, turn| turn["endpoint"] == endpoint);
             let params = transport::params(&request, self.models.get(&request.model));
-            let (body, parallel) = request::encode(&request, params, &context)?;
+            crate::files::validate_inputs(&request, &context)?;
+            let (body, parallel) = request::encode(&request, params, &context).await?;
+            let images = ["responseModalities", "response_modalities"]
+                .iter()
+                .any(|key| {
+                    body["generationConfig"][*key]
+                        .as_array()
+                        .is_some_and(|modes| modes.iter().any(|m| m == "IMAGE"))
+                });
+            let files = images || !context.parts.is_empty();
+            if images {
+                context.guard_file_output().await?;
+            }
             let post = self
                 .http
                 .post(url)
@@ -171,7 +188,7 @@ impl ModelProvider for Gemini {
                 .header("accept", "text/event-stream")
                 .json(&body);
             let reader = stream::Reader::new(context, parallel, endpoint);
-            transport::send(self.name(), post, self.max_retries, reader).await
+            transport::send(self.name(), post, self.max_retries, reader, files).await
         })
     }
 }

@@ -110,6 +110,22 @@ impl Write {
                 .await
             }
             Self::CommitStep(mut step, reply) => {
+                // Publish a refresh signal only inside the durable write. The
+                // client must re-read the authorized message to see its files.
+                if run.scope.conversation_id().is_some()
+                    && let Some(answer) = step.messages.last()
+                    && answer.role == stonetread_core::Role::Assistant
+                    && answer.visible
+                    && answer.for_agent.is_none()
+                    && !answer.incomplete
+                    && answer.tool_calls.is_empty()
+                    && answer.attachments().next().is_some()
+                {
+                    events.extend(translate(&RunEvent::Custom {
+                        name: "stonetread.attachments".into(),
+                        value: serde_json::json!({"messageId":answer.id}),
+                    }));
+                }
                 events.append(&mut step.events);
                 step.events = events;
                 // Production waits only for the commit. Never reload the conversation for an ack.

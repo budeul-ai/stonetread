@@ -414,6 +414,9 @@ async fn task_news_is_committed_once_and_excluded_from_the_request(backend: Back
     let reply = Message::assistant("Shared answer")
         .author("lead")
         .id("st-msg-task-other")
+        .attachment(
+            stonetread_core::FileRef::new("private", 2, "private.csv", "text/csv", 10).unwrap(),
+        )
         .metadata("taskId", "other");
     let mut finished = team.team("other").await.unwrap().unwrap();
     finished.active = false;
@@ -430,6 +433,11 @@ async fn task_news_is_committed_once_and_excluded_from_the_request(backend: Back
     let published = written_after(&log, before).await;
     assert_eq!(published[0]["value"]["content"], "Another question");
     assert_eq!(published[2]["value"]["content"], "Shared answer");
+    assert_eq!(
+        published[2]["value"]["metadata"]["stonetread"]["hasAttachments"],
+        true
+    );
+    assert!(!published[2].to_string().contains("private"));
     log.finish(run, RunStatus::Succeeded, vec![]).await;
     let (_tailer, subscriptions) = subscriptions(&log.store);
     let mut response = subscriptions

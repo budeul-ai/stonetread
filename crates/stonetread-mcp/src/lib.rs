@@ -35,6 +35,12 @@
 //! for that attempt. A new model call has its own ID. Applications still
 //! need to reconcile uncertain effects with the original service.
 //!
+//! A runtime with a [file store](stonetread_core::files::FileStore) saves supported
+//! PNG, JPEG and WebP blocks privately after the result check. Their references
+//! are for the model only. Unsupported, oversized or invalid binary content
+//! fails the result without replay. Without a store, the text includes the
+//! existing omission notice. Raw calls still return the server's response.
+//!
 //! ```no_run
 //! use std::time::Duration;
 //!

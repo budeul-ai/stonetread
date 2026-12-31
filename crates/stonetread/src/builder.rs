@@ -280,6 +280,11 @@ impl RuntimeBuilder {
         self
     }
 
+    /// Install the host file store. The host checks each use of a pinned reference.
+    pub fn file_store(self, store: impl crate::files::FileStore) -> Self {
+        self.data(Arc::new(store) as Arc<dyn crate::files::FileStore>)
+    }
+
     /// A value tools read with `cx.data::<T>()`. A second value of a type replaces the first.
     pub fn data<T: Send + Sync + 'static>(mut self, value: T) -> Self {
         self.data = std::mem::take(&mut self.data).with(value);

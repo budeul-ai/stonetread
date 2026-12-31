@@ -39,6 +39,10 @@ pub struct RunSnapshot {
     pub merged_into: Option<stonetread_core::RunId>,
     pub error_code: Option<String>,
     pub text: String,
+    /// Re-read this message's ordered parts with current viewer authorization.
+    /// No file metadata is included in this projection.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attachments_message_id: Option<stonetread_core::MessageId>,
     pub tool_calls: Vec<RunToolCall>,
     #[serde(serialize_with = "serialize_pending")]
     pub pending_questions: Vec<PendingQuestion>,
@@ -78,6 +82,7 @@ pub async fn run_snapshot(
         merged_into: record.merged_into,
         error_code: record.error.map(|e| e.code().as_str().to_owned()),
         text: String::new(),
+        attachments_message_id: None,
         tool_calls: Vec::new(),
         pending_questions: Vec::new(),
     };
@@ -108,11 +113,12 @@ pub async fn run_snapshot(
                 })
                 .collect();
         }
-        view.text = messages
-            .into_iter()
-            .rev()
-            .find(|m| !m.incomplete)
-            .map_or_else(String::new, |m| m.message.content);
+        if let Some(last) = messages.into_iter().rev().find(|m| !m.incomplete) {
+            if wire::has_attachments(&last.message) {
+                view.attachments_message_id = Some(last.message.id);
+            }
+            view.text = last.message.content;
+        }
         view.pending_questions = store
             .questions(
                 &QuestionQuery::new(&run.scope)
@@ -143,7 +149,8 @@ pub async fn run_snapshot(
 pub struct ThreadSnapshot {
     /// The thread.
     pub thread_id: stonetread_core::ThreadId,
-    /// Every visible message in order; a card's activity content is made from its question.
+    /// Visible rows for the trusted host. Check file access before using raw
+    /// parts. The serialized AG-UI snapshot exposes only an attachment marker.
     pub messages: Vec<StoredMessage>,
     /// Every pending question of the thread, blocking or not.
     pub pending_questions: Vec<PendingQuestion>,

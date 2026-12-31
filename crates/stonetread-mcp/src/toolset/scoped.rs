@@ -13,7 +13,7 @@ use stonetread_core::{
 };
 
 use super::{McpCheckPhase, McpToolset, ProtocolRevision};
-use crate::render::{MAX_RESULT_BYTES, render};
+use crate::render::render;
 
 const REFUSED: &str = "MCP operation is not authorized for this account";
 
@@ -279,6 +279,34 @@ impl McpToolset {
             .is_ok_and(|result| result.is_ok())
     }
 
+    pub(super) async fn check_result(
+        &self,
+        call: &ToolsetCall,
+        cx: &ToolContext,
+    ) -> std::result::Result<(), ToolsetCallError> {
+        // The service already saw the request. Withhold the result, retain
+        // the original grant on the call and never offer to send it again.
+        if !self.current(McpCheckPhase::BeforeResult, call, cx).await {
+            cx.forbid_unknown_retry();
+            return Err(ToolsetCallError::Unknown("MCP result withheld".into()));
+        }
+        Ok(())
+    }
+
+    pub(super) async fn render_result(
+        &self,
+        call: &ToolsetCall,
+        cx: &ToolContext,
+        result: &CallToolResult,
+    ) -> std::result::Result<ToolsetOutput, ToolsetCallError> {
+        let output = render(result, cx).await;
+        if !output.model_files.is_empty() {
+            // Account access can end while the host is writing an image.
+            self.check_result(call, cx).await?;
+        }
+        Ok(output)
+    }
+
     pub(super) async fn private_call(
         &self,
         call: ToolsetCall,
@@ -306,14 +334,9 @@ impl McpToolset {
             std::future::ready(true),
         ))
         .await?;
-        // The service already saw the request. Withhold the result, retain
-        // the original grant on the call and never offer to send it again.
-        if !self.current(McpCheckPhase::BeforeResult, &call, cx).await {
-            cx.forbid_unknown_retry();
-            return Err(ToolsetCallError::Unknown("MCP result withheld".into()));
-        }
+        self.check_result(&call, cx).await?;
         let result: CallToolResult = serde_json::from_value(value)
             .map_err(|_| ToolsetCallError::Unknown("MCP tool outcome unknown".into()))?;
-        Ok(render(&result, MAX_RESULT_BYTES))
+        self.render_result(&call, cx, &result).await
     }
 }

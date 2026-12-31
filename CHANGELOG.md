@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.0 (unreleased)
+
+- Send ordered file references in a Run or Task, return files from a model or tool, and reauthorize selected editions at each use. See the [attachment guide](docs/components/attachments.mdx).
+- Rust callers constructing public message, output and task records directly must account for the new fields. Exhaustive model event matches must handle `ModelEvent::File`. Existing text builders remain valid.
+- No new SQL tables are needed. Upgrade all workers sharing an execution store before accepting files. Older workers cannot preserve the new fields.
+
 ## 0.4.5
 
 **Breaking patch release for Rust and Python.** Cargo requirements such as `stonetread = "0.4"` can resolve to this version on a fresh build or lockfile update. Projects using the old API should pin `stonetread = "=0.4.4"` in Cargo or `stonetread==0.4.4` in Python until they follow the [migration guide](docs/development/upgrade-0.4.5.md).

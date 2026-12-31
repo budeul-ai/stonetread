@@ -260,6 +260,52 @@ pub(crate) fn queued_run(
     }
 }
 
+/// Bind only this admission's newly inserted user files. An echoed message
+/// in history cannot add its file to a new model request.
+pub(crate) fn bind_files(request: &mut StoredRunRequest, rows: &[stonetread_core::StoredMessage]) {
+    request.file_inputs.extend(rows.iter().filter_map(|row| {
+        (row.role == stonetread_core::Role::User && row.attachments().next().is_some())
+            .then_some(row.seq)
+    }));
+}
+
+/// R3: two admissions share a model turn. Neither message is its sole
+/// source. Each admission keeps its own immutable replay proof.
+pub(crate) fn absorb_request(kept: &mut StoredRunRequest, request: &StoredRunRequest) {
+    kept.source = None;
+    kept.file_inputs.extend_from_slice(&request.file_inputs);
+    for skill in &request.skills {
+        if !kept.skills.contains(skill) {
+            kept.skills.push(skill.clone());
+        }
+    }
+    // The latest screen's offer wins, an empty one included; not given leaves them.
+    if let Some(tools) = &request.client_tools {
+        kept.client_tools = Some(tools.clone());
+    }
+}
+
+/// C1: a queued carrier may already have files of its own. Repeated
+/// answers to the same asking run must not duplicate the inherited inputs.
+pub(crate) fn carry_inputs(queued: &mut RunRecord, asking: &RunRecord) {
+    if queued.continues.as_ref() != Some(&asking.run_id) {
+        queued.request.source = None;
+        let files = &mut queued.request.file_inputs;
+        files.extend_from_slice(&asking.request.file_inputs);
+        files.sort_unstable();
+        files.dedup();
+    }
+}
+
+/// B2: the worker already owns a prepared request. A queued run with its
+/// own file selection must get a separate turn.
+pub(crate) fn mergeable(queued: &RunRecord) -> bool {
+    queued.starts_after.is_none()
+        && queued.request.skills.is_empty()
+        && queued.request.file_inputs.is_empty()
+        && queued.continues.is_none()
+}
+
 /// Reject a repeated node while tracing an effective queue dependency.
 pub(crate) fn check_dependency(
     seen: &mut std::collections::HashSet<RunId>,
@@ -679,6 +725,25 @@ pub(crate) fn check_message_owner(
             "message id `{}` is reserved for server messages",
             incoming.id
         )));
+    }
+    Ok(())
+}
+
+/// K4 leaves the first text body in place. When a file is involved, require
+/// the original sequence of text and file editions, including private results.
+pub(crate) fn check_message_files(
+    incoming: &Message,
+    parts: &[stonetread_core::ContentPart],
+    deliverables: &[stonetread_core::FileRef],
+) -> Result<()> {
+    if incoming.deliverables != deliverables
+        || (incoming.parts != parts
+            && (incoming.attachments().next().is_some()
+                || parts.iter().any(|part| part.as_file().is_some())))
+    {
+        return Err(Error::invalid_argument(
+            "message ID already identifies different file content",
+        ));
     }
     Ok(())
 }

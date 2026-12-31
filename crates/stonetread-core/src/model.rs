@@ -384,6 +384,8 @@ impl ModelParams {
 /// One piece of a model's streamed response, in the order it arrived.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ModelEvent {
+    /// A private edition produced by this call, validated again before publication.
+    File(crate::FileRef),
     /// A piece of the model's thinking.
     Reasoning(String),
     /// A piece of the answer.
@@ -714,6 +716,9 @@ pub type ModelStream = Pin<Box<dyn Stream<Item = Result<ModelEvent, ModelError>>
 #[derive(Clone, Default)]
 #[non_exhaustive]
 pub struct ModelToolContext {
+    /// Selected parts, indexed in the final request before provider-specific filtering.
+    pub parts: std::collections::BTreeMap<usize, Vec<crate::ContentPart>>,
+    pub(crate) files: Option<crate::files::ModelFiles>,
     /// Visible local tools, keyed by the name used by the engine.
     pub members: std::collections::BTreeMap<String, crate::tool::ToolMember>,
     /// Provider-specific replay data for earlier assistant turns, keyed by the first
@@ -820,6 +825,11 @@ impl ModelToolContext {
 
 /// A service that runs models.
 pub trait ModelProvider: Send + Sync {
+    /// Opt into ordered parts. Wrappers must forward the full context with the request.
+    fn supports_files(&self, _model: &str) -> bool {
+        false
+    }
+
     /// The provider's name, as it is recorded with each request.
     fn name(&self) -> &str;
 

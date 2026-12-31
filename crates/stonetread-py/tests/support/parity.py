@@ -22,6 +22,7 @@ INVENTORY = TESTS / "parity.toml"
 
 # Each Python file and the Rust file its twins are in (None: twins anywhere in the suite).
 FILES = {
+    "test_files.py": None,
     "test_example_quickstart.py": "example_quickstart.rs",
     "test_example_tools.py": "example_tools.rs",
     "test_example_server.py": "example_server.rs",

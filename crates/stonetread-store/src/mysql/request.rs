@@ -138,11 +138,15 @@ pub(super) async fn request_in(
     // This transaction holds the scope lock even on the first admission. Workers can
     // therefore compare and persist the original input without racing an initial insert.
     let admission = crate::rules::standalone_admission(&request)?;
+    let files = crate::receipt::RunFiles::new(&request);
     // R2: asking again with a run id the thread has attaches to that run.
     if let Some(existing) = tx.run(&request.run_id).await? {
         if let Some(admission) = admission {
             let stored = stored_admission(tx).await?;
             crate::rules::check_standalone_replay(&request, admission, stored)?;
+        } else {
+            let prior = super::input::read_entry(tx, &files.key).await?;
+            files.verify(prior.as_ref())?;
         }
         return Ok(RunRequested {
             how: RequestOutcome::Existing,
@@ -170,6 +174,7 @@ pub(super) async fn request_in(
     };
     let single = request.scope.conversation_id().is_some() && request.messages.len() == 1;
     let stored = tx.store_messages(request.messages, None).await?;
+    crate::rules::bind_files(&mut request.request, &stored);
     if single {
         request.request.source = crate::rules::input_source(request.requested_by.as_ref(), &stored);
     }
@@ -210,6 +215,11 @@ pub(super) async fn request_in(
         tx.insert_run(&run, links).await?;
         (RequestOutcome::Queued, run.run_id)
     };
+    if (request.run_id_given || how == RequestOutcome::Queued)
+        && let Some((key, entry)) = files.into_entry()
+    {
+        super::input::save_receipt(tx, &key, &entry).await?;
+    }
     // R6.
     let shown: Vec<_> = stored.iter().filter(|m| m.visible).cloned().collect();
     if !shown.is_empty() {
@@ -238,16 +248,7 @@ async fn absorb(
     starts_after: Option<&RunRow>,
 ) -> Res<()> {
     let mut kept = queued.run.request.clone();
-    kept.source = None;
-    for skill in &request.skills {
-        if !kept.skills.contains(skill) {
-            kept.skills.push(skill.clone());
-        }
-    }
-    // The latest screen's offer wins, an empty one included; not given leaves them.
-    if let Some(tools) = &request.client_tools {
-        kept.client_tools = Some(tools.clone());
-    }
+    crate::rules::absorb_request(&mut kept, request);
     let dependency =
         starts_after.filter(|after| queued.run.continues.is_none() && after.id != queued.id);
     if let Some(after) = dependency {

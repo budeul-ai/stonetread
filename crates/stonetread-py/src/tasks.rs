@@ -424,6 +424,7 @@ fn receipt_to_py(py: Python<'_>, receipt: TaskInputReceipt) -> PyResult<Bound<'_
 
 pub(crate) fn snapshot_to_py(py: Python<'_>, snapshot: TaskSnapshot) -> PyResult<Bound<'_, PyAny>> {
     Record::new(py)
+        .set("parts", crate::files::parts_to_py(py, &snapshot.parts)?)?
         .set("id", snapshot.id)?
         .set("root_id", snapshot.root_id)?
         .set("instance_id", snapshot.instance_id)?

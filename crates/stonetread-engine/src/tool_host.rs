@@ -109,6 +109,17 @@ fn fits(shared: &mut Shared, what: &str, value: &Value) -> bool {
 }
 
 impl ToolHost for Host {
+    fn guard_file_write(&self) -> BoxFuture<'_, ToolResult<()>> {
+        Box::pin(async move {
+            let inactive = || ToolError::new("the tool call is no longer active");
+            let id = self.binding.upgrade().ok_or_else(inactive)?.id.clone();
+            crate::files::mark_output(&self.port, Some(&id))
+                .await
+                .map_err(|_| inactive())?;
+            self.recheck_grant().await
+        })
+    }
+
     fn inspect_admission<'a>(
         &'a self,
         cx: &'a ToolContext,
@@ -133,6 +144,9 @@ impl ToolHost for Host {
 
     fn recheck_grant(&self) -> BoxFuture<'_, ToolResult<()>> {
         Box::pin(async move {
+            if self.binding.upgrade().is_none() {
+                return Err(ToolError::new("the tool call is no longer active"));
+            }
             if self.allowed_by != AllowedBy::Grant {
                 return Ok(());
             }

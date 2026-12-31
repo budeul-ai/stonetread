@@ -13,14 +13,17 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use stonetread_core::{
-    AgentKey, ClientToolResult, Error, ExternalMessageAccepted, ExternalMessageAdmission,
-    InputOutcome, Message, NewRun, ResponseRecorded, ResponseSubmission, Result, RunId, RunRecord,
-    RunRequested, StoredRunRequest, ThreadInput,
+    AgentKey, Error, ExternalMessageAccepted, ExternalMessageAdmission, InputOutcome, Message,
+    NewRun, ResponseRecorded, ResponseSubmission, Result, RunId, RunRecord, RunRequested,
+    StoredRunRequest, ThreadInput,
 };
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub(crate) enum Entry {
+    RunFiles {
+        run_files: String,
+    },
     Control {
         control: String,
     },
@@ -140,15 +143,85 @@ struct Proof {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     delegated: Option<String>,
     users: BTreeSet<String>,
+    /// Ordered, accepted user messages carrying files. Keep only their digests.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    files: Vec<(String, String)>,
     replies: BTreeMap<String, String>,
     answers: BTreeMap<String, String>,
     tools: BTreeMap<String, String>,
+}
+
+impl Proof {
+    /// A screen may echo older history or retry only a subset of accepted
+    /// messages. Compare the shared messages in the order they were sent.
+    fn same_files(&self, other: &Self) -> bool {
+        self.files
+            .iter()
+            .filter(|(id, _)| other.users.contains(id))
+            .eq(other.files.iter().filter(|(id, _)| self.users.contains(id)))
+    }
 }
 
 /// Digests avoid duplicating potentially private input in the receipt index.
 fn fingerprint(mut value: Value) -> String {
     value.sort_all_objects();
     hex::encode(Sha256::digest(value.to_string().as_bytes()))
+}
+
+/// R2: a thread's queued run may absorb another request and lose its
+/// single-message source. Keep each admission separate, including merged IDs.
+/// Standalone roots already fingerprint all messages. Legacy and plain text
+/// admissions have no file receipt.
+pub(crate) struct RunFiles {
+    pub key: String,
+    proof: Option<String>,
+}
+
+impl RunFiles {
+    pub fn new(request: &NewRun) -> Self {
+        let mut files = Vec::new();
+        if request.scope.standalone_root() != Some(&request.run_id) {
+            for (index, message) in request.messages.iter().enumerate() {
+                if message.attachments().next().is_some() {
+                    files.push((
+                        index,
+                        &message.id,
+                        message.author.as_ref().map(stonetread_core::Author::id),
+                        &message.for_agent,
+                        message.role,
+                        &message.question_id,
+                        &message.parts,
+                    ));
+                }
+            }
+        }
+        Self {
+            key: format!("f:{}", request.run_id),
+            proof: (!files.is_empty()).then(|| {
+                fingerprint(serde_json::json!([
+                    request.agent,
+                    request
+                        .requested_by
+                        .as_ref()
+                        .map(stonetread_core::Author::id),
+                    files,
+                ]))
+            }),
+        }
+    }
+
+    pub fn verify(&self, stored: Option<&Entry>) -> Result<()> {
+        match (&self.proof, stored) {
+            (None, None) => Ok(()),
+            (Some(proof), Some(Entry::RunFiles { run_files })) if proof == run_files => Ok(()),
+            _ => Err(conflict()),
+        }
+    }
+
+    pub fn into_entry(self) -> Option<(String, Entry)> {
+        self.proof
+            .map(|run_files| (self.key, Entry::RunFiles { run_files }))
+    }
 }
 
 struct Offered {
@@ -164,7 +237,7 @@ fn conflict() -> Error {
 }
 
 impl Offered {
-    fn new(submission: ResponseSubmission, pending: &[ClientToolResult]) -> Result<Self> {
+    fn new(submission: ResponseSubmission, input: &ThreadInput) -> Result<Self> {
         let mut all = Proof::default();
         let retry = submission
             .answers
@@ -174,6 +247,14 @@ impl Offered {
             .or_else(|| submission.user_ids.last().map(|id| format!("m:{id}")));
         all.users
             .extend(submission.user_ids.iter().map(ToString::to_string));
+        for message in &input.messages {
+            if message.attachments().next().is_some() {
+                all.files.push((
+                    message.id.to_string(),
+                    fingerprint(serde_json::json!(message.parts)),
+                ));
+            }
+        }
         for (message, question, text) in submission.question_replies {
             all.replies
                 .entry(message.to_string())
@@ -203,7 +284,11 @@ impl Offered {
         Ok(Self {
             all,
             retry,
-            pending_tools: pending.iter().map(|t| t.tool_call_id.to_string()).collect(),
+            pending_tools: input
+                .tool_results
+                .iter()
+                .map(|t| t.tool_call_id.to_string())
+                .collect(),
         })
     }
 
@@ -272,7 +357,7 @@ impl Offered {
     }
 
     fn accepted(&self, input: &InputOutcome) -> Proof {
-        let users = input
+        let users: BTreeSet<_> = input
             .messages
             .iter()
             .chain(&input.answer_messages)
@@ -302,6 +387,13 @@ impl Offered {
         Proof {
             options: self.all.options.clone(),
             delegated: self.all.delegated.clone(),
+            files: self
+                .all
+                .files
+                .iter()
+                .filter(|(id, _)| users.contains(id))
+                .cloned()
+                .collect(),
             users,
             replies,
             answers: self.all.answers.clone(),
@@ -379,7 +471,10 @@ impl Receipt {
             return Err(conflict());
         }
         let kept = self.proof.as_mut().ok_or_else(conflict)?;
-        if kept.options != offered.all.options || kept.delegated != offered.all.delegated {
+        if kept.options != offered.all.options
+            || kept.delegated != offered.all.delegated
+            || !kept.same_files(&offered.all)
+        {
             return Err(conflict());
         }
         if offered
@@ -415,6 +510,7 @@ impl Receipt {
         kept.tools
             .retain(|id, _| offered.all.tools.contains_key(id));
         kept.users.retain(|id| offered.all.users.contains(id));
+        kept.files.retain(|(id, _)| offered.all.users.contains(id));
         Ok(self)
     }
 
@@ -425,6 +521,7 @@ impl Receipt {
             || proof.options != offered.all.options
             || proof.delegated != offered.all.delegated
             || !proof.users.is_subset(&offered.all.users)
+            || !proof.same_files(&offered.all)
             || proof
                 .replies
                 .iter()
@@ -463,11 +560,19 @@ impl ResponseInput {
         let tracked = input
             .submission
             .take()
-            .map(|s| Offered::new(s, &input.tool_results))
+            .map(|s| Offered::new(s, input))
             .transpose()?
             .map(|mut offered| {
                 offered.all.options = options.map(|value| fingerprint(serde_json::json!(value)));
-                offered.all.delegated = delegated;
+                // A delegated retry is verified before consulting the parent
+                // journal. Its original proof must also cover echoed files.
+                offered.all.delegated = delegated.map(|prior| {
+                    if offered.all.files.is_empty() {
+                        prior
+                    } else {
+                        fingerprint(serde_json::json!([prior, offered.all.files]))
+                    }
+                });
                 (format!("r:{}", request.run_id), offered)
             });
         Ok(Self { request, tracked })
@@ -488,6 +593,7 @@ impl ResponseInput {
         crate::checks::new_run(&self.request)?;
         let mut run = self.request.clone();
         run.request.source = crate::rules::input_source(run.requested_by.as_ref(), &input.messages);
+        crate::rules::bind_files(&mut run.request, &input.messages);
         Ok(Some(run))
     }
 
@@ -688,9 +794,12 @@ impl Writes {
 pub(crate) fn lookup(entries: &BTreeMap<String, Entry>, key: &str) -> Result<Option<Receipt>> {
     match entries.get(key) {
         None => Ok(None),
-        Some(Entry::External(_) | Entry::Control { .. } | Entry::Invocation { .. }) => {
-            Err(Error::internal("unexpected external receipt"))
-        }
+        Some(
+            Entry::External(_)
+            | Entry::Control { .. }
+            | Entry::Invocation { .. }
+            | Entry::RunFiles { .. },
+        ) => Err(Error::internal("unexpected external receipt")),
         Some(Entry::Request(receipt)) => Ok(Some(receipt.as_ref().clone())),
         Some(Entry::Effect { request }) => match entries.get(request) {
             Some(Entry::Request(receipt)) => Ok(Some(receipt.as_ref().clone())),
@@ -715,7 +824,7 @@ mod tests {
         let Entry::Request(prior) = entry else {
             panic!("expected a request receipt");
         };
-        let attempt = Offered::new(ResponseSubmission::default(), &[]).unwrap();
+        let attempt = Offered::new(ResponseSubmission::default(), &ThreadInput::new("t")).unwrap();
         let replay = prior
             .as_ref()
             .clone()
@@ -733,7 +842,7 @@ mod tests {
         let prior: Receipt =
             serde_json::from_value(serde_json::json!({"agent":"a","author":"sam","runs":["r"]}))
                 .unwrap();
-        let attempt = Offered::new(ResponseSubmission::default(), &[]).unwrap();
+        let attempt = Offered::new(ResponseSubmission::default(), &ThreadInput::new("t")).unwrap();
         assert!(prior.clone().replay(&prior, &attempt, &[]).is_err());
         assert!(prior.clone().follow(&prior, &attempt, "m:x").is_err());
     }

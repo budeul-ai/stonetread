@@ -19,6 +19,7 @@ from collections.abc import Awaitable, Callable
 from typing import Any, Protocol, TypeVar
 
 from ._errors import StoneTreadError, ToolError
+from ._records import FileContext
 
 log = logging.getLogger("stonetread")
 
@@ -229,12 +230,15 @@ async def invoke(f: Callable[..., Any], is_async: bool, args: tuple[Any, ...], d
         if inspect.isawaitable(result):
             result = await result
         return result
-    except (SystemExit, KeyboardInterrupt) as error:
-        log.error("%s raised %s", hook_name(f), type(error).__name__, exc_info=True)
-        raise RuntimeError(f"{type(error).__name__} raised in the hook") from error
     except asyncio.CancelledError:
         raise
     except BaseException as error:
+        if args and isinstance(args[0], FileContext):
+            # Store errors can contain raw bytes, provider IDs and signed URLs.
+            raise RuntimeError("file store operation failed") from None
+        if isinstance(error, (SystemExit, KeyboardInterrupt)):
+            log.error("%s raised %s", hook_name(f), type(error).__name__, exc_info=True)
+            raise RuntimeError(f"{type(error).__name__} raised in the hook") from error
         log_failure(f, error)
         raise
 

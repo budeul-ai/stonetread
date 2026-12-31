@@ -124,7 +124,7 @@ impl Pending {
     ) -> Result<Vec<StoredCall>, Exit> {
         let boundary = live.progress.boundary();
         let mut window = read_window(live, boundary, std::mem::take(history)).await?;
-        let (mut request, mut marks) = request_of(live, &window);
+        let (mut request, mut marks, mut parts) = request_of(live, &window);
         let mut input_estimate = None;
         if !matches!(live.compaction, CompactionMode::Off) {
             let (measured, tokens) = live
@@ -134,7 +134,7 @@ impl Pending {
                 .map_err(Exit::Failed)?;
             if compactor::maybe_compact(live, &window, tokens).await? {
                 window = read_window(live, boundary, window.into_history()).await?;
-                (request, marks) = request_of(live, &window);
+                (request, marks, parts) = request_of(live, &window);
             } else {
                 request = measured;
                 input_estimate = Some(tokens);
@@ -145,12 +145,17 @@ impl Pending {
         let context = tool_history
             .context(live, &window, &request, capture.clone())
             .await?;
+        let (context, deliverables) =
+            crate::files::prepare(live, &window, &request, context, &mut parts, self.id()).await?;
         *history = window.into_history();
         may_start(live)?;
         // Compaction may have consumed the remaining token budget.
         live.progress.check_tokens()?;
         let response = stream::read(live, request, marks, self, input_estimate, context).await?;
-        let (messages, calls, reason) = messages_for(live, response);
+        let (mut messages, calls, reason) = messages_for(live, response);
+        if let Some(answer) = messages.last_mut() {
+            crate::files::complete(live, answer, deliverables).await?;
+        }
         self.finish.detail = Some(tool_history.finish(live, &reason, calls.first(), &capture)?);
         self.commit(live, messages, &calls).await?;
         Ok(calls)
@@ -419,7 +424,10 @@ async fn kept_input(
 }
 
 /// The step's request, with the name marks it put on others' messages (D34).
-pub(crate) fn request_of(live: &Live, window: &Window) -> (ModelRequest, Vec<String>) {
+pub(crate) fn request_of(
+    live: &Live,
+    window: &Window,
+) -> (ModelRequest, Vec<String>, crate::files::Parts) {
     let mut messages: Vec<_> = window.kept.iter().chain(&window.messages).collect();
     if let Some(turns) = &live.progress.turns {
         turns.order(&mut messages);
@@ -429,6 +437,7 @@ pub(crate) fn request_of(live: &Live, window: &Window) -> (ModelRequest, Vec<Str
         agent: live.key(),
         run_id: &live.owned.record.run_id,
         compaction: window.compaction.as_ref(),
+        file_inputs: &live.owned.record.request.file_inputs,
         messages: &messages,
         results: &window.results,
         calls: &window.calls,
@@ -465,6 +474,7 @@ fn messages_for(live: &Live, response: Response) -> (Vec<Message>, Vec<StoredCal
         })
         .collect();
     let mut assistant = Message::assistant(response.text)
+        .with_parts(response.parts)
         .id(response.text_id)
         .author(live.author.clone());
     assistant.tool_calls = calls

@@ -313,6 +313,11 @@ pub fn check_json(what: &str, value: &Value) -> Result<()> {
             "{what} is nested at most {MAX_JSON_DEPTH} deep, not {depth}"
         )));
     }
+    check_json_size(what, value)
+}
+
+/// Check a typed payload of known nesting depth without allocating another copy.
+pub(crate) fn check_json_size(what: &str, value: &impl serde::Serialize) -> Result<()> {
     let mut size = SizeLimit { bytes: 0 };
     if serde_json::to_writer(&mut size, value).is_err() {
         return Err(Error::invalid_argument(format!(

@@ -10,6 +10,14 @@
 //! reply from selected Chat Completions models. Invalid UTF-8 or an SSE line longer than
 //! [`stonetread_core::limits::MAX_PAYLOAD_BYTES`] fails the request.
 //!
+//! Host-authorized PDF, PNG, JPEG and WebP inputs are opened only for the
+//! selected messages in [`stonetread_core::model::ModelToolContext`]. Tool images
+//! require Responses or Gemini 3 and later. Chat Completions accepts files
+//! only on user messages. File inputs and explicit image generation requests
+//! disable automatic retries. Generated images and Responses file citations
+//! become [`stonetread_core::ModelEvent::File`] only after a successful finish
+//! and a private save or import through [`stonetread_core::files::FileStore`].
+//!
 //! ```no_run
 //! # async fn example() -> Result<(), stonetread_core::model::ModelError> {
 //! use futures::StreamExt;
@@ -31,6 +39,7 @@
 //! # }
 //! ```
 
+mod files;
 mod gemini;
 mod openai;
 mod transport;

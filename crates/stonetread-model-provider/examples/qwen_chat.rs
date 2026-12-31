@@ -46,6 +46,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     while let Some(event) = response.next().await {
         let at = started.elapsed().as_secs_f32();
         match event? {
+            ModelEvent::File(file) => println!("{at:6.2}s  file       {}", file.name),
             ModelEvent::Reasoning(piece) => println!("{at:6.2}s  reasoning  {piece:?}"),
             ModelEvent::Text(piece) => println!("{at:6.2}s  text       {piece:?}"),
             ModelEvent::ToolCallStart { index, id, name } => {

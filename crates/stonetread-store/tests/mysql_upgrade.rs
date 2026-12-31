@@ -49,6 +49,7 @@ async fn previous_database(prefix: &str) -> Option<TestDatabase> {
 )]
 #[tokio::test]
 async fn upgrading_the_original_schema_preserves_keys_state_leases_and_the_saved_cursor() {
+    use stonetread_core::{Message, MessageQuery, RunRef, Store};
     let Some(database) = previous_database("st_upgrade").await else {
         return;
     };
@@ -87,6 +88,17 @@ async fn upgrading_the_original_schema_preserves_keys_state_leases_and_the_saved
     assert_eq!(row.get::<u64, _>("seq"), 9);
     assert_eq!(row.get::<String, _>("question_key"), "ask");
     assert_eq!(row.get::<String, _>("grant_key"), "keep");
+    // Fetch the original JSON through today's typed reader. Missing file
+    // fields must not change old text or select any historical message.
+    let prior = store.messages(&MessageQuery::new("kept")).await.unwrap();
+    assert_eq!(prior.len(), 1);
+    assert_eq!(prior[0].message, Message::assistant("hello").id("m"));
+    let run = store
+        .run(&RunRef::new("kept", "worker"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(run.request.file_inputs, Vec::<u64>::new());
 }
 
 #[cfg_attr(

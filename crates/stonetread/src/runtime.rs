@@ -523,7 +523,7 @@ impl Runtime {
 
     /// Read visible user and assistant text, with source metadata, for a trusted host.
     /// The application must authorize `by` for this thread on every read, then apply
-    /// its disclosure policy. The reader ID scopes continuation cursors only. Neither a
+    /// its disclosure policy. File references are reauthorized for this reader. Neither a
     /// cursor nor a thread ID establishes membership in the application.
     ///
     /// Use [`crate::output::MessageCursor::after`] or [`crate::output::MessageCursor::before`] to start.
@@ -539,10 +539,46 @@ impl Runtime {
         scan_limit: u32,
     ) -> Result<crate::output::MessagePage> {
         self.open()?;
-        crate::output::message_page(self.inner.store.as_ref(), thread, by, cursor, scan_limit).await
+        let page =
+            crate::output::message_page(self.inner.store.as_ref(), thread, by, cursor, scan_limit)
+                .await?;
+        for message in &page.messages {
+            if !message.parts.is_empty() {
+                self.inner
+                    .engine
+                    .check_file_access(
+                        thread,
+                        by,
+                        &message.attachments().cloned().collect::<Vec<_>>(),
+                    )
+                    .await?;
+            }
+        }
+        if page
+            .messages
+            .iter()
+            .any(|m| m.attachments().next().is_some())
+        {
+            stonetread_engine::visibility::ensure_thread(self.inner.store.as_ref(), thread).await?;
+        }
+        Ok(page)
     }
 
-    /// Reads committed public assistant text in a conversation the application has authorized.
+    /// Download one exact file edition after the host authorized this thread.
+    /// The file store must verify membership, ownership and current read access.
+    pub async fn read_file(
+        &self,
+        thread: &ThreadId,
+        by: &Author,
+        file: &crate::FileRef,
+    ) -> Result<Vec<u8>> {
+        self.open()?;
+        self.inner.engine.read_file(thread, by, file).await
+    }
+
+    /// Reads committed public answers for a trusted host. Authorize the thread before
+    /// calling and recheck file access before exposing references to a reader. For
+    /// a reader-specific page use [`Self::read_message_page`].
     ///
     /// Start with `None`. Pass the returned cursor to continue through the same snapshot;
     /// once it is exhausted, passing it again begins a new scan after the saved position.

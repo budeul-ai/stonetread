@@ -58,6 +58,9 @@ pub use runtime::agui;
 #[cfg(feature = "a2ui")]
 pub use stonetread_agui::a2ui;
 pub mod artifact;
+pub use stonetread_core::{
+    ContentPart, FileRef, MAX_FILE_BYTES, MAX_FILE_COUNT, MAX_FILE_TOTAL, files,
+};
 pub mod callbacks;
 pub mod jobs;
 #[cfg(feature = "mcp")]
