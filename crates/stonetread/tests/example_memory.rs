@@ -10,6 +10,7 @@ mod app;
 mod support;
 
 use std::time::Duration;
+use stonetread::agui;
 
 use serde_json::json;
 use stonetread::prelude::*;
@@ -150,7 +151,7 @@ async fn what_a_heard_reaches_b_as_a_hidden_message() -> stonetread::Result<()> 
     assert!(texts[summary].contains("1+1을 3으로 둡니다"), "{texts:?}");
 
     let b = ThreadId::parse("t-b")?;
-    let snapshot = runtime.snapshot(&b).await?;
+    let snapshot = agui::snapshot(&runtime, &b).await?;
     assert!(
         snapshot
             .messages

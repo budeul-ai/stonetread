@@ -2,6 +2,7 @@
 #![allow(clippy::unwrap_used)]
 mod support;
 use std::{sync::Arc, time::Duration};
+use stonetread::agui;
 use stonetread::{
     ClientToolResult, Compaction, ContextError, ContextPolicy, ErrorCode, Outcome,
     dispatch::{DispatchPlan, DispatchSnapshot, DispatchStatus, StepStatus},
@@ -119,10 +120,7 @@ async fn check_resume(
     let waiting = job.wait().await.unwrap();
     assert_eq!(waiting.status, DispatchStatus::WaitingInput);
     let first = waiting.steps[0].run_id.clone().unwrap();
-    let handle = rt
-        .run_handle(&RunRef::new(&thread, first.clone()))
-        .await
-        .unwrap();
+    let handle = rt.run_handle(&RunRef::new(&thread, first.clone()));
     let Outcome::Interrupted(asks) = handle.wait().await.unwrap().outcome else {
         panic!("question expected")
     };
@@ -144,8 +142,6 @@ async fn check_resume(
     // approval continuation belongs to the reconnected request.
     let progress = rt
         .run_handle(&RunRef::new(&thread, &first))
-        .await
-        .unwrap()
         .progress(&Author::user("sam"))
         .await
         .unwrap();
@@ -245,14 +241,14 @@ async fn batch(store: Arc<dyn Store>) {
     let one = json!({"id":"m1","role":"user","content":"one"});
     let two = json!({"id":"m2","role":"user","content":"two"});
     let req = support::request(&thread, json!([one, two]), json!([]), json!([]));
-    let failed = rt
-        .dispatch_agui(&thread, &req, &me, |msg, _| (msg.id == "m1").then(plan))
-        .await;
+    let failed = agui::dispatch(&rt, &thread, &req, &me, |msg, _| {
+        (msg.id == "m1").then(plan)
+    })
+    .await;
     assert_eq!(failed.unwrap_err().code(), ErrorCode::InvalidArgument);
     assert_eq!(store.runs(&RunQuery::new(&thread)).await.unwrap().len(), 0);
     let req = support::request(&thread, json!([one]), json!([]), json!([]));
-    let jobs = rt
-        .dispatch_agui(&thread, &req, &me, |_, _| plan())
+    let jobs = agui::dispatch(&rt, &thread, &req, &me, |_, _| plan())
         .await
         .unwrap();
     assert_eq!(jobs.len(), 1);
@@ -261,12 +257,11 @@ async fn batch(store: Arc<dyn Store>) {
         "b"
     );
     let req = support::request(&thread, json!([one, two]), json!([]), json!([]));
-    let jobs = rt
-        .dispatch_agui(&thread, &req, &me, |msg, _| {
-            (msg.id == "m2").then(|| DispatchPlan::start("summary"))
-        })
-        .await
-        .unwrap();
+    let jobs = agui::dispatch(&rt, &thread, &req, &me, |msg, _| {
+        (msg.id == "m2").then(|| DispatchPlan::start("summary"))
+    })
+    .await
+    .unwrap();
     assert_eq!(jobs.len(), 1);
     assert_eq!(jobs[0].message_id().as_str(), "m2");
     assert_eq!(
@@ -274,7 +269,7 @@ async fn batch(store: Arc<dyn Store>) {
         "c"
     );
     assert!(
-        rt.dispatch_agui(&thread, &req, &me, |_, _| None)
+        agui::dispatch(&rt, &thread, &req, &me, |_, _| None)
             .await
             .unwrap()
             .is_empty()
@@ -310,8 +305,6 @@ async fn multiple_inputs(store: Arc<dyn Store>) {
     let run = RunRef::new(&thread, waiting.steps[0].run_id.clone().unwrap());
     assert_eq!(
         rt.run_handle(&run)
-            .await
-            .unwrap()
             .dispatch()
             .await
             .unwrap()
@@ -319,7 +312,7 @@ async fn multiple_inputs(store: Arc<dyn Store>) {
             .message_id(),
         job.message_id()
     );
-    let handle = rt.run_handle(&run).await.unwrap();
+    let handle = rt.run_handle(&run);
     let output = handle.wait().await.unwrap();
     assert_eq!(output.client_tool_calls.len(), 2);
     let mut carriers = vec![];
@@ -455,7 +448,10 @@ async fn queued_turns(store: Arc<dyn Store>, compact: bool) {
     rt.shutdown().await;
     // Reconstruct the projection on another worker, including the interrupted step.
     let rt = turn_host(store, &model, compact).await;
-    let pending = rt.snapshot(&thread).await.unwrap().pending_questions;
+    let pending = agui::snapshot(&rt, &thread)
+        .await
+        .unwrap()
+        .pending_questions;
     rt.answer(&thread, [Answer::approve(&pending[0].id)], &author)
         .await
         .unwrap();
@@ -543,7 +539,10 @@ async fn cancelled_turn(store: Arc<dyn Store>) {
         )
         .await
         .unwrap();
-    let pending = rt.snapshot(&thread).await.unwrap().pending_questions;
+    let pending = agui::snapshot(&rt, &thread)
+        .await
+        .unwrap()
+        .pending_questions;
     rt.answer(&thread, [Answer::approve(&pending[0].id)], &author)
         .await
         .unwrap();

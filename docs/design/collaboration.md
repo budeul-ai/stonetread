@@ -55,7 +55,7 @@ Runtime에 `delegated_approvals`를 켜면 승인·호출 정책의 입력·재�
 
 ## Task의 전체 기한과 실행 시간 {#time-limits}
 
-외부 검사를 두 시간 동안 기다릴 수 있어도 Agent의 실제 실행은 3분으로 제한할 수 있다. Runtime을 만들 때 `limits.operation_timeout`을 3분으로 설정한다. Rust의 `TaskRequest::options`에는 `TaskOptions::new().task_timeout(Duration::from_hours(2))`를 전달한다. Python은 `start_task`의 `task_timeout=7200`으로 같은 시간을 지정한다.
+외부 검사를 두 시간 동안 기다릴 수 있어도 Agent의 실제 실행은 3분으로 제한할 수 있다. Runtime을 만들 때 `limits.operation_timeout`을 3분으로 설정한다. Rust에서는 `request.task_timeout(Duration::from_hours(2))`를 지정한다. Python은 `start_task`의 `task_timeout=7200`으로 같은 시간을 지정한다.
 
 | 설정 | 시계가 흐르는 구간 |
 |---|---|
@@ -140,7 +140,9 @@ if observed is not None:
 **앱이 대화 접근권과 요청자 신원을 확인한 뒤 서버에서만 읽는다.** 다른 요청자의 작업과 없는 작업은 모두 `INVALID_ARGUMENT`다. 이벤트에는 도구 인자, 결과, 추론이 포함될 수 있다. 화면에 허용한 항목만 골라 전달한다. 이 기록에는 대화용 `RUN_STARTED`, `RUN_FINISHED`, `RUN_ERROR`가 없으므로 AG-UI 응답으로 그대로 전송하지 않는다.
 
 ```rust
-let mut events = rt.subscribe_task(&thread, task.id(), &owner, Subscribe::beginning()).await?;
+use stonetread::agui;
+
+let mut events = agui::subscribe_task(&rt, &thread, task.id(), &owner, agui::Subscribe::beginning()).await?;
 while let Some(frame) = events.next().await {
     let frame = frame?;
     // 이 작업에서 화면에 반영한 마지막 frame.seq를 보관한다.
@@ -149,7 +151,9 @@ let status = task.usage(&owner).await?.status;
 ```
 
 ```python
-events = rt.subscribe_task(thread, task.id, by=owner)
+from stonetread import agui
+
+events = agui.subscribe_task(rt, thread, task.id, by=owner)
 try:
     async for frame in events:
         # 이 작업에서 화면에 반영한 마지막 frame.seq를 보관한다.

@@ -76,9 +76,9 @@ for text in ["배포는 금요일이야.", "배포일이 언제였지?"]:
 let revision_id = "minutes-42-v1";
 let request = RunRequest::threadless("writer")
     .run_id(revision_id)
-    .message(Message::user("회의 원문: 금요일에 배포한다."));
+    .message("회의 원문: 금요일에 배포한다.");
 runtime.run(request.clone()).await?;
-let reopened = runtime.run_handle(&RunRef::threadless(revision_id)).await?;
+let reopened = runtime.run_handle(&RunRef::threadless(revision_id));
 let result = reopened.wait().await?;
 assert_eq!(result.outcome, Outcome::Succeeded);
 println!("{revision_id} → {}", result.text());
@@ -93,7 +93,7 @@ println!("{revision_id} → {}", result.text());
 revision_id = "minutes-42-v1"
 source = [Message.user("회의 원문: 금요일에 배포한다.")]
 await runtime.run(agent="writer", threadless=True, run_id=revision_id, messages=source)
-reopened = await runtime.run_handle(RunRef(None, revision_id))
+reopened = runtime.run_handle(RunRef(None, revision_id))
 result = await reopened.wait()
 assert result.outcome == "succeeded", result.error
 print(f"{revision_id} → {result.text}")
@@ -106,15 +106,26 @@ print(f"{revision_id} → {result.text}")
 
 같은 키와 동일한 입력을 재접수하면 기존 run을 돌려준다. 같은 키에 원문이나 실행 옵션을 바꾸면 `INVALID_ARGUMENT`가 발생한다. 독립 작업에는 대화 이력, 대화 구독, Client Tool이 연결되지 않는다. 승인에 답하면 후속 run이 반환된다. 그 참조를 Rust의 `run.run_ref()`, Python의 `run.run_ref`로 얻어 보관한다. Store를 공유하는 워커는 최초 요청을 다시 보내지 않고 그 run에 접근할 수 있다. [Store](./store.mdx)
 
-### Rust에서 승인 후 진행 상태 읽기
+### 승인 후 진행 상태 읽기
 
 대화와 독립 실행에서 모두 원래 `RunRef`로 현재 실행과 사용량을 다시 읽을 수 있다. 호스트는 먼저 대화 또는 독립 업무에 대한 접근 권한을 확인한다. SDK는 저장된 요청자가 `by`와 일치하는지 검사한다.
 
 ```rust
-let progress = rt.run_handle(&original).await?.progress(&member).await?;
+let progress = rt.run_handle(&original).progress(&member).await?;
 let status = progress.current.status;
 let tokens = progress.usage.input_tokens;
 ```
+
+Rust와 Python의 `run_handle`은 저장소를 읽지 않는다. 재접속한 핸들의 `status`는 `None`이다. 해당 실행 자체의 저장 상태는 Rust에서 `run.current_status().await?`, Python에서 `await run.current_status()`로 확인한다.
+
+```python
+progress = await runtime.run_handle(run.run_ref).progress(by=by)
+assert progress.origin == run.run_ref
+assert progress.current.run_ref == continued.run_ref
+assert progress.current.status == "succeeded"
+```
+
+[팀 목록 공유 승인 전체 예제](../../examples/handbook/python/export-permission.py)
 
 `origin`은 병합된 별칭을 해석한 뒤 실제 첫 실행을 가리킨다. `current`는 차단 질문이 남아 있으면 그 실행을, 응답이 모두 접수되면 멈춘 단계를 이어받은 첫 후속 실행을 따른다. 위임한 자식의 작업을 기다리는 동안 부모의 실행이 이미 끝났어도 진행 상태는 `Running`이다. 답변을 기다리는 경우에는 `Interrupted`로 표시한다. 대기가 취소되면 화면용 상태가 `Cancelled`가 될 수 있다. 원래 상태는 `current.current_status()`로 읽는다.
 

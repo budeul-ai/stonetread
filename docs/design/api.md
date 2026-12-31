@@ -2,7 +2,7 @@
 
 두 SDK는 같은 `Engine`과 저장 형식을 사용한다. 이 페이지에서 호출 이름, 반환값, 기본 설정과 오류를 찾을 수 있다. 실행할 코드는 [Components](../components/index.mdx)에서 언어 탭을 선택한다. Rust 타입과 trait의 전체 시그니처는 저장소 루트에서 `cargo doc -p stonetread --all-features --open`으로 확인한다. Python 시그니처와 예제는 [Python API 레퍼런스](python-api.html)에 있다.
 
-[설치와 첫 실행](../examples/quickstart.md)에 두 언어의 준비 명령이 있다. Rust 앱은 `stonetread`를 추가한다. `mcp`와 `openai-responses`는 선택 기능이다. Cargo에서 `st = { package = "stonetread", version = "0.1" }`처럼 의존성 이름을 바꿔도 `st::tool`과 `st::toolset`을 사용할 수 있다. Python 배포판과 import 이름은 모두 `stonetread`다. `stonetread-py`는 Rust 확장을 빌드하는 저장소 내부 패키지 이름이다.
+[설치와 첫 실행](../examples/quickstart.md)에 두 언어의 준비 명령이 있다. Rust 앱은 `stonetread`를 추가한다. `mcp`와 `openai-responses`는 선택 기능이다. Cargo에서 `st = { package = "stonetread", version = "0.4.5" }`처럼 의존성 이름을 바꿔도 `st::tool`과 `st::toolset`을 사용할 수 있다. Python 배포판과 import 이름은 모두 `stonetread`다. `stonetread-py`는 Rust 확장을 빌드하는 저장소 내부 패키지 이름이다.
 
 ## 공개 import 경로 {#imports}
 
@@ -20,20 +20,20 @@ Rust는 `use stonetread::prelude::*;`로 Agent 생성·도구 선언·실행과 
 | 순차 실행 | `use stonetread::dispatch::DispatchPlan;` | `from stonetread.dispatch import DispatchPlan` |
 | 독립 작업 간 의존성 | `use stonetread::task::TaskGraph;` | `from stonetread.task import TaskGraph` |
 | 공개 출력 | `use stonetread::output::OutputCursor;` | `from stonetread.output import OutputCursor` |
-| AG-UI | `use stonetread::agui::AguiRunOptions;` | `from stonetread.agui import AguiRunOptions` |
+| AG-UI | `use stonetread::agui::AguiRunOptions;` | `from stonetread import agui` |
 | 특정 오류 | `use stonetread::ErrorCode;` | `from stonetread.errors import InvalidArgumentError` |
 
-Rust의 `AgentStore`와 `AgentSource` 같은 trait은 해당 메서드를 사용하는 스코프에 가져온다. `mysql`은 기본 기능이고 `mcp`, `telemetry`, `otlp`, `openai-responses`는 선택 기능이다. MCP와 관측 설정은 각각 `stonetread::mcp`, `stonetread::telemetry`에서 가져온다.
+Rust prelude는 `AgentStore`, `AgentSource`, `Store` trait과 `WorkerSettings`, `ExecutionLimits`, `Outcome`, `TaskStatus`를 포함한다. 위의 명시적 경로는 필요한 이름만 고를 때 쓴다. `mysql`은 기본 기능이고 `mcp`, `telemetry`, `otlp`, `openai-responses`는 선택 기능이다. MCP와 관측 설정은 각각 `stonetread::mcp`, `stonetread::telemetry`에서 가져온다.
 
 ## 순차 실행 계획
 
-[DispatchPlan](multi-agent.md)은 메시지와 실행 순서를 함께 저장한다. `dispatch`로 시작하고 `dispatch_handle`로 다시 연다. `wait`는 입력을 기다리는 중에도 반환하고 `cancel`은 후속 단계까지 중단한다. 화면 요청에는 메시지별로 계획을 지정하는 `dispatch_agui`를 사용한다.
+[DispatchPlan](multi-agent.md)은 메시지와 실행 순서를 함께 저장한다. `dispatch`로 시작하고 `dispatch_handle`로 다시 연다. `wait`는 입력을 기다리는 중에도 반환하고 `cancel`은 후속 단계까지 중단한다. 화면 요청에는 메시지별로 계획을 지정하는 `agui::dispatch`를 사용한다.
 
 ## Runtime
 
 앱이 시작할 때 `Store`, `ModelProvider`와 `Agent` 또는 `AgentResolver`를 등록하고 `Runtime`을 시작한다. Rust에서는 `Runtime::builder().build().await?`, Python에서는 `async with Runtime(...) as runtime`을 쓴다. 고정 agent는 Rust의 `.agent(agent)` 또는 Python의 `agents=[agent]`로 등록한다.
 
-아래 표는 비동기 호출의 인자를 비교한다. Rust 호출은 `.await?`, Python 코루틴은 `await`로 완료를 기다린다. Python의 `subscribe`, `sse`, `watch`는 구독 객체를 즉시 반환하므로 표에 등록을 기다리는 `.open()`까지 표시했다. `thread`는 Rust에서 `ThreadId`, Python에서 대화 ID 문자열이다. `user`는 **앱이 인증한 사용자**다.
+아래 표는 비동기 호출의 인자를 비교한다. Rust 호출은 `.await?`, Python 코루틴은 `await`로 완료를 기다린다. Python의 `agui.subscribe`, `agui.sse`, `agui.watch`는 구독 객체를 즉시 반환하므로 표에 등록을 기다리는 `.open()`까지 표시했다. `thread`는 Rust에서 `ThreadId`, Python에서 대화 ID 문자열이다. `user`는 **앱이 인증한 사용자**다.
 
 | 작업 | Rust | Python |
 | --- | --- | --- |
@@ -47,7 +47,7 @@ Rust의 `AgentStore`와 `AgentSource` 같은 trait은 해당 메서드를 사용
 | 기존 run 열기 | `run_handle(&RunRef::new(&thread, id))` | `run_handle(RunRef(thread, id))` |
 | 독립 작업의 루트 run 열기 | `run_handle(&RunRef::threadless(id))` | `run_handle(RunRef(None, id))` |
 | 독립 작업의 후속 run 열기 | `run_handle(&RunRef::standalone_child(root, id))` | `run_handle(RunRef(None, id, root))` |
-| 원 실행과 후속 실행 진행 확인 | `run.progress(&user)` | Rust 전용 |
+| 원 실행과 후속 실행 진행 확인 | `run.progress(&user)` | `await run.progress(by=user)` |
 | run 중지 요청 | `run.cancel()` | `run.cancel()` |
 | 대화의 대기·실행 작업 중지 | `cancel_thread(&thread)` | `cancel_thread(thread)` |
 | 메시지만 추가 | `append(&thread, messages)` | `append(thread, messages)` |
@@ -57,7 +57,7 @@ Rust의 `AgentStore`와 `AgentSource` 같은 trait은 해당 메서드를 사용
 | 질문·답변과 요청 ID를 함께 접수 | `answer_once(&thread, request_id, answers, &user)` 또는 `run.answer_once(request_id, answers, &user)` | `run.answer_once(answers, by=user, request_id=request_id)` 또는 `answer_once(thread, answers, by=user, request_id=request_id)` |
 | 브라우저 도구 결과 제출 | `submit_tool_results(&thread, results)` | `submit_tool_results(thread, results)` |
 
-`run()`과 `run_handle()`은 `RunHandle`을 반환한다. `run.wait()`는 해당 실행의 결과를 기다린다. 대화 run은 같은 thread의 메시지를 읽고 실행 순서를 공유한다. 독립 작업은 고유한 루트 ID로 이력을 구분한다. 접수 응답이 유실될 수 있는 작업은 호출 전에 `run_id`를 정한 뒤 재시도할 때 같은 입력과 ID를 사용한다. [실행 범위와 재접속](../components/runtime.mdx)
+`run()`은 접수 시점의 상태를 담은 `RunHandle`을 반환한다. `run_handle()`은 저장소를 읽지 않고 같은 실행의 식별자로 핸들을 만든다. 이때 `status`는 `None`이고, `current_status()`를 호출하면 해당 실행이 있는지와 현재 상태를 확인한다. `run.wait()`는 해당 실행의 결과를 기다린다. 대화 run은 같은 thread의 메시지를 읽고 실행 순서를 공유한다. 독립 작업은 고유한 루트 ID로 이력을 구분한다. 접수 응답이 유실될 수 있는 작업은 호출 전에 `run_id`를 정한 뒤 재시도할 때 같은 입력과 ID를 사용한다. [실행 범위와 재접속](../components/runtime.mdx)
 
 ### 대화에 속한 독립 작업
 
@@ -66,8 +66,8 @@ Rust의 `AgentStore`와 `AgentSource` 같은 trait은 해당 메서드를 사용
 | 작업 | Rust | Python |
 | --- | --- | --- |
 | 새 작업 접수 또는 동일한 요청 재전송 | `start_task(TaskRequest::new(&thread, key, &user, request_id, text))` | `start_task(thread, key, text, by=user, request_id=request_id)` |
-| 대화 상속과 결과 공개를 선택해 시작 | `start_task(TaskRequest::new(&thread, key, &user, request_id, text).options(options))` | `start_task(thread, key, text, by=user, request_id=request_id, inherit_context=True, publish_result=True)` |
-| 새 공개 질문과 Task의 원자적 접수 | `start_task(TaskRequest::for_message(&thread, key, &user, message).options(options))` | `start_task(thread, key, message, by=user, inherit_context=True, publish_result=True)` |
+| 대화 상속과 결과 공개를 선택해 시작 | `start_task(TaskRequest::new(&thread, key, &user, request_id, text).inherit_context(true).publish_result(true))` | `start_task(thread, key, text, by=user, request_id=request_id, inherit_context=True, publish_result=True)` |
+| 새 공개 질문과 Task의 원자적 접수 | `start_task(TaskRequest::for_message(&thread, key, &user, message).inherit_context(true).publish_result(true))` | `start_task(thread, key, message, by=user, inherit_context=True, publish_result=True)` |
 | 완료된 답변 게시 | `task.publish_result(&user)` | `task.publish_result(by=user)` |
 | 여러 작업의 종료 상태 확인 | `wait_tasks(&thread, [&a, &b], &user)` | `wait_tasks(thread, [a, b], by=user)` |
 | 모두 성공한 뒤 다음 질문 접수 | `run(request.wait_for([&a, &b]))` | `run(thread, key, messages=[message], requested_by=user, wait_for=[a, b])` |
@@ -94,12 +94,12 @@ Rust의 `AgentStore`와 `AgentSource` 같은 trait은 해당 메서드를 사용
 | 작업과 그 하위 작업 중지 | `task.cancel()` | `task.cancel()` |
 | [독립 작업 간 의존·중단 판단](task-and-run.md#task-graph) | `TaskGraph::new(nodes)?.plan(states, limit)?` | `TaskGraph(nodes).plan(states, max_active=limit)` |
 | 요청자별 작업 목록 구독 | `watch_tasks(&thread, &user)` | `watch_tasks(thread, by=user)` |
-| [한 작업의 비공개 이벤트 재생](collaboration.md#task-events) | `subscribe_task(&thread, task_id, &user, Subscribe::after(seq))` | `subscribe_task(thread, task_id, by=user, after=seq)` |
+| [한 작업의 비공개 이벤트 재생](collaboration.md#task-events) | `agui::subscribe_task(&runtime, &thread, task_id, &user, agui::Subscribe::after(seq))` | `agui.subscribe_task(runtime, thread, task_id, by=user, after=seq)` |
 | 작업별 실행 ID와 사용량 조회 | `task.usage(&user)` | `task.usage(by=user)` |
 
-독립 Task에서 질문이 열리면 상태가 `waiting_input`이 된다. `task.wait()`는 종료를 기다린다. 승인 화면을 띄우려면 `wait_for_questions`나 `questions_for`를 사용한다. `TaskOptions::new().refuse_questions(true)`로 질문을 막을 수 있다. `.reuse_thread_grants(true)`로 원래 대화의 허용을 재사용할 수 있다. Python은 두 시작 API의 같은 이름의 키워드 인자를 받는다. 두 옵션의 기본값은 `false`다. [위임 승인](delegated-approvals.md)
+독립 Task에서 질문이 열리면 상태가 `waiting_input`이 된다. `task.wait()`는 종료를 기다린다. 승인 화면을 띄우려면 `wait_for_questions`나 `questions_for`를 사용한다. `request.refuse_questions(true)`로 질문을 막을 수 있다. `.reuse_thread_grants(true)`로 원래 대화의 허용을 재사용할 수 있다. Python은 `start_task`에서 같은 이름의 키워드 인자를 받는다. 두 옵션의 기본값은 `false`다. [위임 승인](delegated-approvals.md)
 
-독립 Task별 전체 기한은 [Task의 전체 기한과 실행 시간](collaboration.md#time-limits)에서 정한다. Rust는 `TaskOptions::new().task_timeout(Duration::from_hours(2))`, Python은 `task_timeout=7200`으로 2시간을 지정한다. 같은 요청을 재전송할 때도 최초 옵션을 유지한다.
+독립 Task별 전체 기한은 [Task의 전체 기한과 실행 시간](collaboration.md#time-limits)에서 정한다. Rust는 `request.task_timeout(Duration::from_hours(2))`, Python은 `task_timeout=7200`으로 2시간을 지정한다. 같은 요청을 재전송할 때도 최초 옵션을 유지한다.
 
 ### 외부 메시지 재전송
 
@@ -137,30 +137,32 @@ assert first.message_seq == retry.message_seq
 
 ### AG-UI 요청 받기
 
+Rust는 `use stonetread::agui;`, Python은 `from stonetread import agui`로 가져온다. HTTP 요청과 화면 구독 함수에는 실행 중인 `runtime`을 첫 인자로 넘긴다. 앱은 대화와 요청자 권한을 먼저 검사한다.
+
 | 작업 | Rust | Python |
 | --- | --- | --- |
-| 단일 요청의 응답만 구독 | `respond_run(&thread, key, &request, &user)` | `respond_run(thread, key, request, by=user)` |
-| 대화 전체를 유휴 상태까지 구독 | `respond_thread(&thread, key, &request, &user, after)` | `respond_thread(thread, key, request, by=user, after=after)` |
-| [응답 범위 자동 선택](../components/streaming.mdx) | `respond(&thread, key, &request, &user, after)` | `respond(thread, key, request, by=user, after=after)` |
-| [실행 옵션을 지정하고 응답 구독](runtime.md#skill을-선택해-접수하기) | `respond_with(&thread, key, &request, &user, after, options)` | `respond_with(thread, key, request, by=user, after=after, options=options)` |
-| 구독 없이 응답 하나 예약 | `accept_agui(&thread, key, &request, &user)` | `accept_agui(thread, key, request, by=user)` |
-| 실행 옵션을 지정하고 예약된 Run ID 조회 | `accept_agui_with(&thread, key, &request, &user, options)` | `accept_agui_with(thread, key, request, by=user, options=options)` |
-| 새 메시지마다 계획 예약 | `dispatch_agui(&thread, &request, &user, route)` | `dispatch_agui(thread, request, by=user, plans=plans)` |
-| 앱에서 응답할 agent를 선택 | `receive(&thread, &request, &user)` | `receive(thread, request, by=user)` |
-| 대화 구독 | `subscribe(&thread, Subscribe::after(seq))` | `await runtime.subscribe(thread, after=seq).open()` |
-| SSE 응답 | `agui::sse(subscription)` | `subscription.as_sse()` (`respond` 결과) 또는 `await runtime.sse(thread, after=seq).open()` |
+| 단일 요청의 응답만 구독 | `agui::respond_run(&runtime, &thread, key, &request, &user)` | `agui.respond_run(runtime, thread, key, request, by=user)` |
+| 대화 전체를 유휴 상태까지 구독 | `agui::respond_thread(&runtime, &thread, key, &request, &user, after)` | `agui.respond_thread(runtime, thread, key, request, by=user, after=after)` |
+| [응답 범위 자동 선택](../components/streaming.mdx) | `agui::respond(&runtime, &thread, key, &request, &user, after)` | `agui.respond(runtime, thread, key, request, by=user, after=after)` |
+| [실행 옵션을 지정하고 응답 구독](runtime.md#skill을-선택해-접수하기) | `agui::respond_with(&runtime, &thread, key, &request, &user, after, options)` | `agui.respond_with(runtime, thread, key, request, by=user, after=after, options=options)` |
+| 구독 없이 응답 하나 예약 | `agui::accept(&runtime, &thread, key, &request, &user)` | `agui.accept(runtime, thread, key, request, by=user)` |
+| 실행 옵션을 지정하고 예약된 Run ID 조회 | `agui::accept_with(&runtime, &thread, key, &request, &user, options)` | `agui.accept_with(runtime, thread, key, request, by=user, options=options)` |
+| 새 메시지마다 계획 예약 | `agui::dispatch(&runtime, &thread, &request, &user, route)` | `agui.dispatch(runtime, thread, request, by=user, plans=plans)` |
+| 앱에서 응답할 agent를 선택 | `agui::receive(&runtime, &thread, &request, &user)` | `agui.receive(runtime, thread, request, by=user)` |
+| 대화 구독 | `agui::subscribe(&runtime, &thread, agui::Subscribe::after(seq))` | `await agui.subscribe(runtime, thread, after=seq).open()` |
+| SSE 응답 | `agui::sse(subscription)` | `subscription.as_sse()` (`agui.respond` 결과) 또는 `await agui.sse(runtime, thread, after=seq).open()` |
 | 삭제되지 않은 대화인지 확인 | `thread_exists(&thread)` | `thread_exists(thread)` |
-| [대화의 특정 실행에서 나온 텍스트 이어 읽기](output.md#run-text) | `subscribe_run_text(&thread, &run_id, &user, after.as_ref())` | `subscribe_run_text(thread, run_id, by=user, after=after)` |
-| 대화의 특정 실행 상태와 질문 조회 | `run_snapshot(&thread, &run_id)` | `run_snapshot(thread, run_id)` |
-| 화면에 표시할 대화 조회 | `snapshot(&thread)` | `snapshot(thread)` |
+| [대화의 특정 실행에서 나온 텍스트 이어 읽기](output.md#run-text) | `agui::subscribe_run_text(&runtime, &thread, &run_id, &user, after.as_ref())` | `agui.subscribe_run_text(runtime, thread, run_id, by=user, after=after)` |
+| 대화의 특정 실행 상태와 질문 조회 | `agui::run_snapshot(&runtime, &thread, &run_id)` | `agui.run_snapshot(runtime, thread, run_id)` |
+| 화면에 표시할 대화 조회 | `agui::snapshot(&runtime, &thread)` | `agui.snapshot(runtime, thread)` |
 | 대화의 공개 메시지 한 건 대조 | `public_message(&thread, &message_id)` | — |
 | 숨은 메시지까지 저장 순서로 조회 | `stored_messages(&thread)` | `stored_messages(thread)` |
 | 마지막 이벤트 순번 조회 | `last_event_seq(&thread)` | `last_event_seq(thread)` |
-| 여러 대화의 변경 알림 받기 | `watch(threads)` | `await runtime.watch(threads).open()` |
+| 여러 대화의 변경 알림 받기 | `agui::watch(&runtime, threads)` | `await agui.watch(runtime, threads).open()` |
 
 `respond`는 새 사용자 메시지와 응답 run의 예약을 같은 트랜잭션에 기록한다. 이미 접수된 메시지 ID를 재전송하면 입력을 다시 저장하거나 새 응답 run을 추가하지 않는다. `receive`는 접수 결과 `Received`를 반환한다. 앱은 새 메시지를 보고 응답할 agent를 선택하고, 클라이언트 도구 목록을 해당 run에 전달한다. 승인 답이나 브라우저 도구 결과가 이어가는 실행은 접수 결과에 포함될 수 있다. [원자적 접수](runtime.md#respond의-입력-접수와-run-예약) · [HTTP 서버 예제](../examples/server.md)
 
-`dispatch_agui`의 Rust `route` 함수는 메시지와 클라이언트 도구 목록을 받는다. Python `plans`에는 메시지 ID를 키로, `DispatchPlan`을 값으로 넣는다. [메시지별 실행 계획](multi-agent.md)
+`agui::dispatch`의 Rust `route` 함수는 메시지와 클라이언트 도구 목록을 받는다. Python `plans`에는 메시지 ID를 키로, `DispatchPlan`을 값으로 넣는다. [메시지별 실행 계획](multi-agent.md)
 
 ### 조회와 관리
 
@@ -226,7 +228,7 @@ v0.1.0 이후 추가된 [도구 호출 한도](../components/agents.mdx#tool-cal
 
 ## 런타임 Agent 정의
 
-`RuntimeBuilder::catalog`로 구현 목록을 등록하고 `agent_source`로 정의를 불러온다. `agent_resolver`와 함께 등록할 수 없다. 앱이 조회를 허용한 뒤 `Runtime::lookup_agent`로 저장된 정의와 버전을 읽는다. `Runtime::check_agent`로 정적 구성을 확인하고 `CheckedAgent::resources`로 실제 대상을 검사한다. [`agent_policy`](agent-definitions.md#execution-policy)는 고정·소스·사용자 지정 Agent의 실행 권한을 확인한다. `source_layer`는 소스의 정의에만 앱 설정을 더한다. [파일과 DB 정의](agent-definitions.md)
+`RuntimeBuilder::catalog`로 구현 목록을 등록하고 `agent_source`로 정의를 불러온다. `agent_resolver`와 함께 등록할 수 없다. 앱이 조회를 허용한 뒤 `Runtime::lookup_agent`로 저장된 정의와 버전을 읽는다. `runtime.validator()?.check(spec).await?`로 정적 구성을 확인하고 `CheckedAgent::resources`로 실제 대상을 검사한다. [`agent_policy`](agent-definitions.md#execution-policy)는 고정·소스·사용자 지정 Agent의 실행 권한을 확인한다. `source_layer`는 소스의 정의에만 앱 설정을 더한다. [파일과 DB 정의](agent-definitions.md)
 
 ## ModelProvider {#model-provider}
 
@@ -286,7 +288,7 @@ Rust `Skill::from_dir(path)?.approval(Approval::new().remember_by_name()).pin_co
 | 전체 범위까지 제안 | `PermissionDecision::approval("공유?").remember("share").upto(Remember::Always)` | `PermissionDecision.approval("공유?", remember="share", upto="always")` |
 | 질문의 상한 | `question.remember.as_ref().map(|r| r.upto)` | `question.remember.upto if question.remember else None` |
 
-`may_view_question(question, by)`는 질문을 볼 수 있는지, `may_answer(question, answer, by)`는 실제 제출한 답을 허용할지 결정한다. 위임된 질문에 답하려면 두 검사를 모두 통과해야 한다. Rust `agui::interrupt(&question)`와 Python `agui_interrupt(question)`은 질문을 AG-UI 카드로 변환한다.
+`may_view_question(question, by)`는 질문을 볼 수 있는지, `may_answer(question, answer, by)`는 실제 제출한 답을 허용할지 결정한다. 위임된 질문에 답하려면 두 검사를 모두 통과해야 한다. Rust `agui::interrupt(&question)`와 Python `agui.interrupt(question)`은 질문을 AG-UI 카드로 변환한다.
 
 기본 상한 `thread`는 해당 범위에만 동의를 만든다. 하위 Agent와 `reuse_thread_grants`를 켠 Task는 원래 대화의 허용을 쓴다. 이 옵션이 꺼진 Task는 새 승인에 기억 선택지를 제공하지 않는다. [기억 키와 범위](declarative-permissions.md#upto)
 
@@ -300,7 +302,7 @@ Rust `Skill::from_dir(path)?.approval(Approval::new().remember_by_name()).pin_co
 | 부모 대화 사본 전달 | `.context(SubagentContext::Conversation)` | `context="conversation"` |
 | 해당 자식의 질문 금지 | `.refuse_questions(true)` | `Subagent("researcher", "자료 조사", refuse_questions=True)` |
 | 위임 내역 조회 | `runtime.subagent_runs(&thread).await?` | `await runtime.subagent_runs(thread)` |
-| 자식의 메시지 조회 | `runtime.run_handle(&run_ref).await?.messages().await?` | `await (await runtime.run_handle(run_ref)).messages()` |
+| 자식의 메시지 조회 | `runtime.run_handle(&run_ref).messages().await?` | `await runtime.run_handle(run_ref).messages()` |
 | 대화 상태 확인 | `runtime.thread_activity(&thread).await?` | `await runtime.thread_activity(thread)` |
 
 자식만 기다릴 때 `wait()`는 결과를 읽는 후속 run까지 따라간다. 자식이 승인을 요청하면 `Interrupted`로 돌아와 앱이 답할 수 있다. 승인이나 Client Tool 결과도 필요하면 현재 run의 결과를 반환한다. 자식이 작업 중이면 `subagents_pending`이 참이고 `is_idle()`은 거짓이다. 기본 제한은 자식당 30분(`limits.subagent_timeout`), 단계당 8건(`limits.max_subagents_per_step`)이다. [부모 추적과 복구](subagents.md)
@@ -310,7 +312,7 @@ Rust `Skill::from_dir(path)?.approval(Approval::new().remember_by_name()).pin_co
 | 객체 | 확인할 값 |
 | --- | --- |
 | `Message` | 메시지 ID, 발신 역할, 작성자, 내용. 화면 표시 여부와 모델 입력 포함 여부는 각각 `visible`, `in_context`로 구분한다. |
-| `RunHandle` | run ID와 실행 참조. `status`는 핸들을 만들었을 때의 상태이고, `current_status()`는 최신 상태를 조회한다. 병합된 run의 `wait()`는 작업을 이어받은 run의 결과를 반환한다. |
+| `RunHandle` | run ID와 실행 참조. `status`는 접수 또는 진행 확인 시 관측한 상태다. 재접속 핸들에는 `None`이 들어가며, `current_status()`는 최신 상태를 조회한다. 병합된 run의 `wait()`는 작업을 이어받은 run의 결과를 반환한다. |
 | `RunResult` | 마지막 완성 답변, 메시지, 사용량, 대기 중인 질문과 클라이언트 도구 호출. Rust는 `result.text()`, Python은 `result.text`로 답변을 읽는다. |
 | `Frame` | Rust는 `text()`, `kind()`, `event()?`를 제공한다. 모르는 종류는 `None`이다. Python은 `event` 딕셔너리를 제공한다. 선택적 `seq`가 있다. 재접속 커서는 화면에 적용한 마지막 순번이다. |
 

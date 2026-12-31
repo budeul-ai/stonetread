@@ -11,6 +11,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 from stonetread import (
+    agui,
     Agent,
     Answer,
     Author,
@@ -25,7 +26,6 @@ from stonetread import (
     qwen_cloud,
     tool,
 )
-from stonetread.agui import SSE_HEADERS
 from stonetread.errors import AnswerNotAllowedError, QuestionNotPendingError
 from stonetread.testing import Call, ScriptedProvider, Text
 
@@ -146,11 +146,11 @@ async def submit(request_id: UUID, slot: Slot, request: Request, user: User):
         "threadId": thread, "runId": thread, "state": {}, "context": [], "forwardedProps": {}, "tools": [],
         "messages": [{"role": "user", "id": f"request-{thread}", "content": f"{slot.label()} 예약을 신청합니다."}],
     }
-    response = await runtime.respond(thread, "booking", body, by=user)
+    response = await agui.respond(runtime, thread, "booking", body, by=user)
     return StreamingResponse(
         response.as_sse(),
         media_type="text/event-stream",
-        headers=SSE_HEADERS,
+        headers=agui.SSE_HEADERS,
     )
 
 
@@ -166,7 +166,7 @@ async def inspect_request(request_id: UUID, request: Request, user: User):
     runtime: Runtime = request.app.state.runtime
     return {
         "slot": slot, "confirmed": reservation is not None and reservation[0] == thread,
-        "snapshot": await runtime.snapshot(thread),
+        "snapshot": await agui.snapshot(runtime, thread),
     }
 
 

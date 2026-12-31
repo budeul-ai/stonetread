@@ -6,6 +6,7 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
+use stonetread::agui;
 use stonetread::prelude::*;
 use stonetread::testing::{Pause, Reply, ScriptedProvider, tool_context};
 use stonetread::{
@@ -406,7 +407,7 @@ async fn check_turns(store: impl IntoStore) -> anyhow::Result<()> {
     let rt = runtime(store, &model, lead).agent(desk).build().await?;
     let thread = ThreadId::generate();
     let task = rt
-        .start_task(stonetread::TaskRequest::new(
+        .start_task(TaskRequest::new(
             &thread,
             "lead",
             &owner(),
@@ -504,7 +505,7 @@ async fn late_reply(store: impl IntoStore) -> anyhow::Result<()> {
             .await?;
         assert_eq!(dispatch.wait().await?.status, DispatchStatus::Succeeded);
     }
-    let questions = rt.snapshot(&thread).await?.pending_questions;
+    let questions = agui::snapshot(&rt, &thread).await?.pending_questions;
     assert_eq!(questions.len(), 1);
     assert!(!questions[0].blocking);
     let reader = rt

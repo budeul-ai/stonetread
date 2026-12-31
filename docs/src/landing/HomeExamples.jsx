@@ -21,13 +21,13 @@ function excerpt(source, first, last = first) {
 
 export const chapters = [
   {scene: 'request', tab: '요청 접수', title: '요청을 받고 이벤트 스트리밍하기',
-    text: '예약 앱이 인증한 사용자의 메시지를 런타임에 전달합니다. respond()로 얻은 구독을 SSE 응답으로 보내면 화면이 실행 이벤트를 받습니다.',
-    anchor: 'booking-request', api: 'Runtime.respond',
+    text: '예약 앱은 인증된 사용자와 요청을 agui.respond()에 전달합니다. 앱이 구독한 이벤트를 SSE로 보내면 화면에서 진행 상황을 볼 수 있습니다.',
+    anchor: 'booking-request', api: 'agui.respond',
     code: [
       'from fastapi.responses import StreamingResponse',
-      'from stonetread import SSE_HEADERS',
+      'from stonetread import agui',
       '',
-      excerpt(booking, 'response = await runtime.respond', ')'),
+      excerpt(booking, 'response = await agui.respond', ')'),
     ].join('\n'),
     result: trace.request.startEvent, resultLabel: '실행 시작'},
   {scene: 'approval', tab: '승인 조건', title: '도구에 승인 조건 선언하기',
@@ -70,7 +70,7 @@ const patterns = [
   {title: 'ID로 독립 작업 다시 열기', language: 'rust', label: 'Rust',
     text: '작업을 접수할 때 지정한 ID로 핸들을 다시 얻고 완료 결과를 읽습니다.',
     code: [
-      excerpt(standalone, 'use stonetread::prelude::'),
+      excerpt(standalone, 'use stonetread::'),
       '',
       excerpt(standalone, 'let revision_id ='),
       excerpt(standalone, 'let reopened =', 'let result = reopened.wait')].join('\n'),
@@ -80,7 +80,7 @@ const patterns = [
     code: [
       'from fastapi import Request',
       'from fastapi.responses import StreamingResponse',
-      'from stonetread import Runtime, last_event_id',
+      'from stonetread import Runtime, agui',
       '',
       excerpt(streaming, 'async def events(', 'return sse_response(stream)'),
     ].join('\n'),

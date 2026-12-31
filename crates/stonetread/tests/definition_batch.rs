@@ -55,7 +55,7 @@ async fn check_store(store: impl AgentStore + Clone) -> anyhow::Result<()> {
     group.spec.description = None;
     for record in [&guide, &group, &lead] {
         store
-            .create(rt.check_agent(record.spec.clone()).await?, &author)
+            .create(rt.validator()?.check(record.spec.clone()).await?, &author)
             .await?;
     }
     let start = run_start("desk", &"room".into());
@@ -81,7 +81,7 @@ async fn check_store(store: impl AgentStore + Clone) -> anyhow::Result<()> {
     let mut updated = guide.spec.clone();
     updated.instructions = "new".into();
     let second = store
-        .update(rt.check_agent(updated).await?, "1", &author)
+        .update(rt.validator()?.check(updated).await?, "1", &author)
         .await?;
     let pins = [
         (key.clone(), "2".into()),
@@ -260,7 +260,8 @@ async fn only_an_absent_batch_falls_back_to_get() -> anyhow::Result<()> {
     assert_eq!(run("individual").await?.text(), "two");
     assert_eq!(source.0.load(Ordering::SeqCst), 3);
     // Publication and administrative reads still use get.
-    rt.check_agent(row("draft", json!([{"key":"a"}])).spec)
+    rt.validator()?
+        .check(row("draft", json!([{"key":"a"}])).spec)
         .await?;
     rt.lookup_agent(&"a".into()).await?;
     assert_eq!(source.0.load(Ordering::SeqCst), 5);
@@ -315,7 +316,9 @@ async fn selected_child_is_resolved_again_after_the_roster_read() -> anyhow::Res
         row("child", json!([])),
         row("lead", json!([{"key":"child"}])),
     ] {
-        roles.create(rt.check_agent(role.spec).await?, &by).await?;
+        roles
+            .create(rt.validator()?.check(role.spec).await?, &by)
+            .await?;
     }
     let thread = ThreadId::generate();
     let handle = rt

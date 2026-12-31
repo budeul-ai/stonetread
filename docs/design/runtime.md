@@ -9,7 +9,7 @@
 | 앱이 Agent 한 명에게 작업을 맡김 | `run`에 메시지를 함께 전달 | 새 메시지, 이벤트, 실행 예약 또는 기존 대기 Run에 합치기 |
 | 화면 요청에 Agent 한 명이 응답 | `respond` | 입력 전체, 이어가기, 새 일반 메시지에 대한 응답 예약. 커밋 뒤 구독을 연다. |
 | 외부 채널에서 고정 키로 한 건 접수 | `accept_message` | 메시지, 예약, 외부 키와 접수 순번의 연결. |
-| 메시지별 Agent와 순서를 미리 결정 | `dispatch` 또는 `dispatch_agui` | 접수와 전체 순서, 첫 대기 Run. 성공한 단계가 끝날 때 다음 단계의 Run이 생긴다. |
+| 메시지별 Agent와 순서를 미리 결정 | `dispatch` 또는 `agui::dispatch` | 접수와 전체 순서, 첫 대기 Run. 성공한 단계가 끝날 때 다음 단계의 Run이 생긴다. |
 | 앱이 새 메시지를 보고 여러 Agent를 선택 | `receive` 후 각 `run` | `receive`는 입력과 필요한 이어가기를 함께 처리한다. 새 일반 메시지에 대한 각 `run`은 별도 커밋이다. |
 | 대화에 기록만 추가 | `append` | 메시지를 저장한다. 일반 입력에 대한 실행은 예약하지 않는다. |
 | 대화 없이 독립 실행 | Rust `RunRequest::threadless`, Python `threadless=True` | 루트 Run ID별 실행 범위에 요청을 기록한다. 일반 대기열 병합을 적용하지 않는다. |
@@ -20,11 +20,11 @@
 
 | 시점 | 기록과 관찰 방법 |
 | --- | --- |
-| 접수 | `run`은 핸들을 반환한다. `status`는 반환 당시의 값이고 `current_status()`가 저장된 상태를 새로 읽는다. |
+| 접수 | `run`은 핸들을 반환한다. `status`는 접수 시점의 상태다. `current_status()`가 저장된 상태를 새로 읽는다. |
 | 시작 | 워커가 담당 기한과 `attempt`를 갱신하고 대화 Run이면 `RUN_STARTED`도 같은 트랜잭션에 기록한다. 준비를 마치면 AgentSnapshot과 입력 경계를 저장한다. |
 | 실행 | 모델 호출과 도구 결과를 기록한다. Store는 `attempt`와 `write_seq`를 검사한다. 워커가 바뀌어도 같은 쓰기 순번을 중복 적용하지 않는다. |
 | 종료 | 종료 상태, 이벤트, 요약, 질문, 완료 알림 행을 함께 기록한다. 다음 Run의 시작과 알림 전달은 별도다. |
-| 재조회 | `run_handle`로 다시 연다. `wait()`는 병합 대상을 따라가지만 질문으로 끝난 뒤 생긴 후속 Run이나 Observer 전달 완료까지 기다리지는 않는다. |
+| 재조회 | `run_handle`은 저장소를 읽지 않고 원 실행에 연결할 핸들을 만든다. 이 핸들의 `status`는 Rust와 Python 모두 `None`이다. 존재 여부와 상태는 `current_status()`로 확인한다. `wait()`는 병합 대상을 따라가지만 질문으로 끝난 뒤 생긴 후속 Run이나 Observer 전달 완료까지 기다리지는 않는다. |
 
 `run`을 요청한 사람이 명시되지 않으면 첫 사용자 메시지의 작성자를 사용한다. 메시지 없이 시작하고 요청자도 지정하지 않으면 요청자는 없다. 이어가는 Run은 원래 요청의 표시 이름을 물려받는다. [RunHandle](../../crates/stonetread-engine/src/handle.rs) · [이어가기 예제](../examples/multi-agent.md)
 
@@ -45,21 +45,22 @@
 
 ### Skill을 선택해 접수하기
 
-화면에서 Skill을 고르고 기존 구독을 계속 쓸 때는 `accept_agui_with`를 호출한다. 사용자 메시지, 승인 답변, Client Tool 결과, 응답 예약과 접수 기록이 한 트랜잭션에 들어간다. 예약에 실패하면 입력과 이벤트도 함께 롤백된다.
+화면에서 Skill을 고르고 기존 구독을 계속 쓸 때는 `agui::accept_with`를 호출한다. 사용자 메시지, 승인 답변, Client Tool 결과, 응답 예약과 접수 기록이 한 트랜잭션에 들어간다. 예약에 실패하면 입력과 이벤트도 함께 롤백된다.
 
 ```rust
-let options = AguiRunOptions::new()
+use stonetread::agui;
+
+let options = agui::AguiRunOptions::new()
     .skills(["brief", "formal"])
     .output_speed(OutputSpeed::Unlimited);
-let runs = runtime
-    .accept_agui_with(&thread, "lead", &request, &author, options)
+let runs = agui::accept_with(&runtime, &thread, "lead", &request, &author, options)
     .await?;
 ```
 
 - 새 일반 메시지가 있으면 선택한 Skill을 순서대로 한 번씩 적용한다. 기존 대기 Run이 요청을 흡수하면 Skill은 합치고 출력 속도는 기존 값을 유지한다. `starts_after(run_id)`도 [대기 Run의 순서 규칙](scheduling.md)을 따른다.
 - 승인 답변이나 도구 결과만 보내면 기존 실행이 이어진다. 반환값은 실제 실행을 맡은 Run ID 목록이다. 새로 예약할 일도 기존 접수 기록도 없으면 빈 목록일 수 있다.
 - 경로의 대화 ID와 본문의 `threadId`를 일치시킨다. 새 요청마다 고유한 `runId`를 주고 재전송 때는 입력 ID와 실행 옵션을 그대로 유지한다. 같은 요청에 새 메시지나 다른 옵션을 실으면 `INVALID_ARGUMENT`가 반환된다.
-- 구독도 함께 열 때는 `respond_with(&thread, "lead", &request, &author, after, options)`를 쓴다. 구독 방식은 `respond`와 같고 대화 커서를 사용하는 경우에도 요청 ID와 실행 옵션을 확인한다.
+- 구독도 함께 열 때는 `agui::respond_with(&runtime, &thread, "lead", &request, &author, after, options)`를 쓴다. 구독 방식은 `respond`와 같고 대화 커서를 사용하는 경우에도 요청 ID와 실행 옵션을 확인한다.
 
 ### 저장 순서
 

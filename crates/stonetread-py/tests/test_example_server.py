@@ -27,6 +27,7 @@ from app.testing import Hold
 from app.tools import send_mail
 from app.web import User
 from stonetread import (
+    agui,
     WorkerSettings,
     Agent,
     PermissionDecision,
@@ -394,7 +395,7 @@ async def test_a_resume_answer_by_someone_who_may_not_is_403_and_stores_nothing(
         )
         assert refused.status_code == 403
         assert len(await s.runtime.stored_messages("t2")) == before
-        assert len((await s.runtime.snapshot("t2"))["pendingQuestions"]) == 1
+        assert len((await agui.snapshot(s.runtime, "t2"))["pendingQuestions"]) == 1
         assert s.mailer.sent == []
 
 
@@ -406,7 +407,7 @@ async def test_remember_on_a_question_that_offered_none_is_400() -> None:
             "/threads/t1/runs", "user:1", body("t1", [], resume(ask, {"approved": True, "remember": "thread"}))
         )
         assert refused.status_code == 400
-        assert len((await s.runtime.snapshot("t1"))["pendingQuestions"]) == 1
+        assert len((await agui.snapshot(s.runtime, "t1"))["pendingQuestions"]) == 1
 
 
 @pytest.mark.asyncio
@@ -639,14 +640,14 @@ async def test_the_one_agent_handler_answers_403_to_an_answer_that_is_not_allowe
     async with server(ScriptedProvider().script("one", [send_mail_call()]), app=single_app) as s:
         messages = [user_message("u1", "메일 보내 줘")]
         frames(await s.post("/threads/t2/runs", "user:1", body("t2", messages, [])))
-        question = (await s.runtime.snapshot("t2"))["pendingQuestions"][0]
+        question = (await agui.snapshot(s.runtime, "t2"))["pendingQuestions"][0]
         position = await s.runtime.last_event_seq("t2")
         messages.append(user_message("u2", "내가 승인한다"))
         reply = [{"interruptId": question["id"], "status": "resolved", "payload": {"approved": True}}]
         refused = await s.post("/threads/t2/runs", "user:2", body("t2", messages, reply))
         assert refused.status_code == 403
         assert await s.runtime.last_event_seq("t2") == position
-        assert len((await s.runtime.snapshot("t2"))["pendingQuestions"]) == 1
+        assert len((await agui.snapshot(s.runtime, "t2"))["pendingQuestions"]) == 1
         assert s.mailer.sent == []
 
 
@@ -654,9 +655,11 @@ async def test_the_one_agent_handler_answers_403_to_an_answer_that_is_not_allowe
 async def test_the_one_agent_messages_handler_stores_and_starts_a_run() -> None:
     async with server(ScriptedProvider().script("one", [Text("받았습니다")]), app=single_app) as s:
         request = body("t1", [user_message("u1", "안녕")], [])
-        response = await s.post("/threads/t1/messages", "user:1", request)
-        assert (response.status_code, response.content) == (202, b"")
-        events = [frame.event async for frame in s.runtime.subscribe("t1", beginning=True, until_idle=True)]
+        for _ in range(2):
+            response = await s.post("/threads/t1/messages", "user:1", request)
+            assert (response.status_code, response.content) == (202, b"")
+        events = [frame.event async for frame in agui.subscribe(s.runtime, "t1", beginning=True, until_idle=True)]
         assert events[-1]["type"] == "RUN_FINISHED"
+        assert len(await s.runtime.run_summaries(threads=["t1"])) == 1
         rows = await s.runtime.stored_messages("t1")
         assert [row.content for row in rows] == ["안녕", "받았습니다"]

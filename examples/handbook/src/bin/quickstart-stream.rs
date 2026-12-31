@@ -1,8 +1,6 @@
 use serde_json::json;
-use stonetread::Subscribe;
-use stonetread::agui::Event;
-use stonetread::prelude::*;
-use stonetread::testing::ScriptedProvider;
+use stonetread::agui::{Event, Subscribe};
+use stonetread::{agui, prelude::*, testing::ScriptedProvider};
 
 /// 예제 도시의 날씨를 반환한다.
 #[tool]
@@ -28,11 +26,10 @@ async fn main() -> stonetread::Result<()> {
         .await?;
 
     let thread = ThreadId::generate();
-    let mut frames = runtime
-        .subscribe(&thread, Subscribe::beginning().until_idle())
-        .await?;
+    let mut frames =
+        agui::subscribe(&runtime, &thread, Subscribe::beginning().until_idle()).await?;
     runtime
-        .run(RunRequest::new(&thread, "assistant").message(Message::user("서울 날씨 어때?")))
+        .run(RunRequest::new(&thread, "assistant").message("서울 날씨 어때?"))
         .await?;
 
     while let Some(frame) = frames.next().await {

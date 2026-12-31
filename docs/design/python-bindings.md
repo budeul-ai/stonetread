@@ -16,7 +16,11 @@ StoneTread는 일반 CPython 3.14 이상과 free-threaded CPython 3.14t 이상�
 
 ## 정의 검사와 저장소
 
-앱이 발행할 때는 `agents = store.agents()`로 얻은 쓰기 핸들을 보관한다. `Runtime(agent_source=agents, ...)`에는 조회용으로 전달하고, 실행 중에는 조회 권한을 확인한 뒤 `await runtime.lookup_agent(key)`로 정의와 판본을 받는다. Runtime은 원래 소스 객체를 공개하지 않는다. 기동 전 `await runtime.check_agent(spec)`도 정의를 검사할 수 있다.
+앱이 발행할 때는 `agents = store.agents()`로 얻은 쓰기 핸들을 보관한다. `Runtime(agent_source=agents, ...)`에는 조회용으로 전달하고, 실행 중에는 조회 권한을 확인한 뒤 `await runtime.lookup_agent(key)`로 정의와 판본을 받는다. Runtime은 원래 소스 객체를 공개하지 않는다. 발행 코드는 `validator = await runtime.validator()`로 검증기 한 개를 얻어 여러 정의에 재사용한다. 기동 전에는 실행 워커를 만들지 않고, 기동 후에는 실행 중인 Runtime의 등록 정보를 쓴다.
+
+`await validator.check(spec)`은 직접 위임할 동적 후보를 소스에서 읽는다. 앱이 이미 권한을 확인해 일괄 조회했다면 `await validator.check(spec, candidates=refs)`로 동적 후보별 `CandidateRef`를 하나씩 전달한다. 고정 Agent는 제외한다. 빈 목록도 명시한 후보 목록으로 취급한다. 누락·중복·초과가 있으면 소스에서 보충하지 않고 거부한다. 후보 판본은 이번 검증에만 쓰이며 실행 때 권한을 다시 확인해야 한다.
+
+[인쇄소 예제](https://github.com/budeul-ai/stonetread/blob/main/examples/handbook/python/print-catalog.py)처럼 배포 판본마다 키를 정하고 `await agents.install(drafts, by=editor)`로 검증한 정의들을 설치할 수 있다. 같은 키와 같은 내용은 기존 판본을 재사용한다. 일부 저장 후 중단될 수 있으므로 같은 묶음으로 재시도하고 성공 후에만 앱에서 노출한다.
 
 ## 실행 자원 검사
 
@@ -50,7 +54,22 @@ while True:
 
 `saved_cursor`와 `save_page`는 앱에서 제공한다. 빈 페이지도 조회 위치가 전진할 수 있으므로 커서를 저장한다. 공개 출력은 대화 전체에 대한 결과이며 도구 호출의 진행 문구도 담을 수 있다. `has_more()`는 현재 구간에 남은 순번이 있는지 알려준다. 새 메시지는 구간을 끝낸 커서로 다시 조회한다.
 
-화면에 이미 구독이 열려 있다면 단일 Agent에는 `await runtime.accept_agui(thread, agent, request, by=author)`로 입력만 접수할 수 있다. 멀티 Agent는 메시지별 실행 계획을 `dispatch_agui`에 전달한다. 완료 알림을 처리할 때 `await (await runtime.run_handle(RunRef(thread_id, run_id))).dispatch()`로 해당 계획을 확인하면 앱이 같은 후속 Agent를 다시 예약하는 일을 피할 수 있다.
+AG-UI는 `from stonetread import agui`로 가져온다. 접수·구독·화면 조회 함수의 첫 인자는 실행 중인 `Runtime`이다.
+
+화면에 이미 구독이 열려 있다면 단일 Agent에는 `await agui.accept(runtime, thread, agent, request, by=author)`로 입력만 접수할 수 있다. 멀티 Agent는 메시지별 실행 계획을 `agui.dispatch`에 전달한다. 완료 알림을 처리할 때 `await runtime.run_handle(RunRef(thread_id, run_id)).dispatch()`로 해당 계획을 확인하면 앱이 같은 후속 Agent를 다시 예약하는 일을 피할 수 있다.
+
+### 승인 후 같은 요청의 진행 상태 읽기
+
+앱이 대화 접근 권한을 확인하고 인증한 요청자를 `by`에 전달한다. `runtime.run_handle(ref)`는 저장소를 조회하지 않으며 핸들의 `status`는 `None`이다. `await handle.current_status()`는 참조한 실행 자체를 읽는다. `await handle.progress(by=owner)`는 병합된 실행과 차단 질문의 후속 실행을 따라간다. 요청자가 다르거나 삭제된 실행의 내용을 반환하지 않는다.
+
+```python
+handle = runtime.run_handle(ref)
+progress = await handle.progress(by=owner)
+status = progress.current.status
+tokens = progress.usage.input_tokens
+```
+
+`progress.origin`은 실제 요청의 첫 실행이다. `progress.usage`는 위임한 자식과 다른 단계의 사용량을 제외한다. 같은 업무의 여러 핸들에서 읽은 값을 더하면 중복 집계된다. [실행 예제](../../examples/handbook/python/export-permission.py)
 
 ### 명시적으로 취소된 실행도 받기
 
@@ -74,9 +93,11 @@ Agent를 해석하거나 문맥을 추가할 때 `start.team`으로 이 실행�
 
 앱이 확인한 알림은 `await task.deliver_event(by=owner, source="reports", event_id="e1", reference="r1")`로 보낸다. [입력 기록](collaboration.md#task-inputs)은 `await task.input_receipt(by=owner, source="reports", event_id="e1")`로 조회한다. 사용자가 `steer`로 보낸 지시는 출처와 사건 ID 대신 `message_id`를 지정한다. 같은 인자로 `await task.input_observation(...)`을 호출하면 수신 기록과 그 실행의 `run_status`, `has_output`을 함께 받는다. 후속 실행의 응답은 포함하지 않는다.
 
-`runtime.subscribe_task(thread, task_id, by=owner, after=cursor)`는 [한 작업의 비공개 기록](collaboration.md#task-events)을 읽는 `Stream[Frame]`을 반환한다. 처음에는 `after`를 생략한다. 대화 구독과 달리 현재 상태를 재구성하지 않는다. `await stream.open()`에서 잘못된 작업이나 보존 범위를 벗어난 커서가 확인되면 `InvalidArgumentError`가 발생한다. 읽기 취소 후 같은 스트림에서 다음 프레임을 받을 수 있다. 더 읽지 않을 때는 `await stream.aclose()`로 닫는다.
+`agui.subscribe_task(runtime, thread, task_id, by=owner, after=cursor)`는 [한 작업의 비공개 기록](collaboration.md#task-events)을 읽는 `Stream[Frame]`을 반환한다. 처음에는 `after`를 생략한다. 대화 구독과 달리 현재 상태를 재구성하지 않는다. `await stream.open()`에서 잘못된 작업이나 보존 범위를 벗어난 커서가 확인되면 `InvalidArgumentError`가 발생한다. 읽기 취소 후 같은 스트림에서 다음 프레임을 받을 수 있다. 더 읽지 않을 때는 `await stream.aclose()`로 닫는다.
 
 ## 독립 Task와 하위 Agent의 도구 승인
+
+`await rt.start_task(thread, agent, message, by=owner)`는 `Message.user(..., id=...)`와 비공개 업무를 함께 접수한다. 문자열 지시에는 `request_id`를 명시한다. 두 형태 모두 필요한 키워드만 선택한다. [회의실 예제](../../examples/handbook/python/runtime-tasks.py)에서 첫 업무만 공개 대화를 읽고 결과를 자동 게시한다.
 
 `Runtime(..., delegated_approvals=True)`로 위임 승인을 켠다. `start_task`의 `refuse_questions=True`는 무인 작업을 위한 선택이다. `reuse_thread_grants=True`로 특정 Task가 원래 대화에서 받은 허용을 재사용하게 할 수 있다. 하위 Agent의 질문을 막을 때는 `Subagent(..., refuse_questions=True)`를 쓴다.
 
@@ -92,7 +113,7 @@ Agent를 해석하거나 문맥을 추가할 때 `start.team`으로 이 실행�
 
 ```python
 ref = pointer.run
-run = await runtime.run_handle(ref)
+run = runtime.run_handle(ref)
 same = await pointer.resolve(run, by=owner)
 links = await run.relations()
 predecessors = links.ancestors(run.run_id)
@@ -103,30 +124,30 @@ affected = links.downstream([run.run_id])
 
 ## 구독과 재접속
 
-[한 Run의 텍스트](output.md#run-text)만 읽을 때는 `runtime.subscribe_run_text(thread, run_id, by=user, after=cursor)`를 호출한다. `Stream[RunTextEvent]`의 `kind`는 `start`, `delta`, `end`, `finished`다. `after`는 처음에 생략하고, 다시 연결할 때는 이 Run에 마지막으로 적용한 `RunTextCursor`를 넘긴다. `item.cursor`가 `None`이면 이전 위치를 유지한다. [문서 색인 예제](../components/streaming.mdx#run-text)는 본문 중간에 구독을 닫고 이어 읽는다.
+[한 Run의 텍스트](output.md#run-text)만 읽을 때는 `agui.subscribe_run_text(runtime, thread, run_id, by=user, after=cursor)`를 호출한다. `Stream[RunTextEvent]`의 `kind`는 `start`, `delta`, `end`, `finished`다. `after`는 처음에 생략하고, 다시 연결할 때는 이 Run에 마지막으로 적용한 `RunTextCursor`를 넘긴다. `item.cursor`가 `None`이면 이전 위치를 유지한다. [문서 색인 예제](../components/streaming.mdx#run-text)는 본문 중간에 구독을 닫고 이어 읽는다.
 
-`subscribe()`, `sse()`, `watch()`는 구독 등록을 예약한다. ASGI 핸들러는 `await stream.open()`으로 등록을 끝낸 뒤 응답 헤더를 보낼 수 있다. 서버 예제는 삭제된 대화의 등록 오류(`THREAD_DELETED`)를 HTTP 410으로, 종료 중인 Runtime의 오류(`SHUT_DOWN`)를 503으로 반환한다. 커서가 이미 정리된 이벤트를 가리키면 서버는 현재 대화 상태로 다시 합류하는 프레임을 보낸다. 첫 읽기와 여러 `open()`은 같은 등록 작업을 기다린다. 소비를 끝내면 `aclose()`로 구독을 닫는다.
+`agui.subscribe()`, `agui.sse()`, `agui.watch()`는 구독 등록을 예약한다. ASGI 핸들러는 `await stream.open()`으로 등록을 끝낸 뒤 응답 헤더를 보낼 수 있다. 서버 예제는 삭제된 대화의 등록 오류(`THREAD_DELETED`)를 HTTP 410으로, 종료 중인 Runtime의 오류(`SHUT_DOWN`)를 503으로 반환한다. 커서가 이미 정리된 이벤트를 가리키면 서버는 현재 대화 상태로 다시 합류하는 프레임을 보낸다. 첫 읽기와 여러 `open()`은 같은 등록 작업을 기다린다. 소비를 끝내면 `aclose()`로 구독을 닫는다.
 
 ```python
 @app.get("/threads/{thread}/events")
 async def events(thread: str, request: Request, after: int | None = None) -> StreamingResponse:
     runtime: Runtime = request.app.state.runtime
-    cursor = after if after is not None else last_event_id(request.headers.get("Last-Event-ID"))
-    stream = await runtime.sse(thread, after=cursor).open()
+    cursor = after if after is not None else agui.last_event_id(request.headers.get("Last-Event-ID"))
+    stream = await agui.sse(runtime, thread, after=cursor).open()
     return sse_response(stream)
 ```
 
 [전체 코드](../../examples/handbook/python/streaming-server.py)
 
-`await runtime.respond_run(...)`은 요청 하나, `respond_thread(...)`는 대화 전체의 `ResponseStream`을 반환한다. `respond(...)`의 [자동 선택 기준](../components/streaming.mdx)은 Rust와 같다. 호출한 loop에서 스트림을 읽거나 SSE로 변환하고 닫는다. [HTTP 서버에 붙이기](../examples/server.md) · [원자적 접수](runtime.md#respond의-입력-접수와-run-예약)
+`await agui.respond_run(runtime, ...)`은 요청 하나, `await agui.respond_thread(runtime, ...)`는 대화 전체의 `agui.ResponseStream`을 반환한다. `agui.respond(runtime, ...)`의 [자동 선택 기준](../components/streaming.mdx)은 Rust와 같다. 호출한 loop에서 스트림을 읽거나 SSE로 변환하고 닫는다. [HTTP 서버에 붙이기](../examples/server.md) · [원자적 접수](runtime.md#respond의-입력-접수와-run-예약)
 
-Skill, 출력 속도, 선행 Run을 지정하면서 구독을 열려면 `respond_with()`에 `AguiRunOptions`를 전달한다. 이미 구독이 열려 있으면 같은 옵션으로 `accept_agui_with()`를 호출해 실행 ID 목록만 받을 수 있다.
+Skill, 출력 속도, 선행 Run을 지정하면서 구독을 열려면 `agui.respond_with()`에 `agui.AguiRunOptions`를 전달한다. 이미 구독이 열려 있으면 같은 옵션으로 `agui.accept_with()`를 호출해 실행 ID 목록만 받을 수 있다.
 
 ```python
-from stonetread.agui import AguiRunOptions
+from stonetread import agui
 
-options = AguiRunOptions(skills=["notice"])
-stream = await runtime.respond_with(thread, "guide", request, by=author, after=cursor, options=options)
+options = agui.AguiRunOptions(skills=["notice"])
+stream = await agui.respond_with(runtime, thread, "guide", request, by=author, after=cursor, options=options)
 ```
 
 AG-UI 1.0에서 `cursor=None`이면 요청별 응답을 받는다. 대화 전체를 처음부터 읽으려면 `0`, 이어받으려면 마지막으로 적용한 대화 이벤트의 `seq`를 보낸다. 어느 경우에도 경로와 본문의 `threadId`가 일치해야 한다. 재시도에서는 작성자, `runId`, 입력과 옵션을 유지한다. [산책로 안내판 재접속 예제](../../examples/handbook/python/trail-notice.py)

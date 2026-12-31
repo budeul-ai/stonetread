@@ -3,6 +3,7 @@ use super::*;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use stonetread::TaskStatus;
+use stonetread::agui;
 
 fn mail(counter: Arc<AtomicUsize>) -> Tool {
     Tool::builder("send_mail")
@@ -124,7 +125,7 @@ async fn suspend_resume_and_replay_over_http() {
     assert_eq!(open.len(), 1);
     assert_eq!(open[0].id.as_str(), card.id);
     assert_eq!(
-        rt.snapshot(&thread)
+        agui::snapshot(&rt, &thread)
             .await
             .unwrap()
             .pending_questions

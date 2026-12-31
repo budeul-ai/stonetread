@@ -1,10 +1,8 @@
 //! Two readers use the same desk definition and separate calendars.
 use anyhow::{Result, ensure};
 use serde_json::json;
-use stonetread::definition::AgentStore;
 use stonetread::prelude::*;
 use stonetread::testing::{ScriptedProvider, ScriptedToolset};
-use stonetread::{TaskStatus, ToolsetPolicy, definition::MemoryAgents};
 
 const DESK: &str = r"
 key: desk
@@ -74,22 +72,12 @@ async fn main() -> Result<()> {
         .delegated_approvals(true)
         .build()
         .await?;
-    let checked = rt.check_agent(AgentSpec::from_yaml(DESK)?).await?;
+    let checked = rt.validator()?.check(AgentSpec::from_yaml(DESK)?).await?;
     roles.create(checked, &Author::user("editor")).await?;
 
     // Free rooms are visible without a skill. Booking still needs the booking skill.
-    let query = rt
-        .start_task(
-            TaskRequest::new(
-                &ThreadId::from("east-desk"),
-                "desk",
-                &sam,
-                "q1",
-                "Which rooms are free?",
-            )
-            .options(TaskOptions::new()),
-        )
-        .await?;
+    let request = TaskRequest::new("east-desk", "desk", &sam, "q1", "Which rooms are free?");
+    let query = rt.start_task(request).await?;
     ensure!(query.wait().await?.status == TaskStatus::Completed);
     ensure!(east.calls().len() == 1 && west.calls().is_empty());
     ensure!(!model.requests()[0].tool_names().contains(&"calendar__book"));
@@ -98,7 +86,7 @@ async fn main() -> Result<()> {
     let task = rt
         .start_task(
             TaskRequest::for_message(&room, "desk", &lee, Message::user("Book Maple").id("q2"))
-                .options(TaskOptions::new().skills(["lookup", "booking"])),
+                .skills(["lookup", "booking"]),
         )
         .await?;
     let questions = task

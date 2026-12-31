@@ -134,7 +134,10 @@ async fn an_unavailable_source_cannot_fall_back_to_a_client_or_another_layer() -
             .build()
             .await?;
         roles
-            .create(runtime.check_agent(spec).await?, &Author::user("sam"))
+            .create(
+                runtime.validator()?.check(spec).await?,
+                &Author::user("sam"),
+            )
             .await?;
         let proposed = stonetread::model::ToolSpec::builder("calendar__free")
             .parameters(json!({"type":"object"}))
@@ -195,7 +198,13 @@ async fn inactive_calls_are_blocked_and_two_active_skills_share_a_single_member(
         .build()
         .await?;
     roles
-        .create(runtime.check_agent(AgentSpec::from_yaml(SPEC)?).await?, &by)
+        .create(
+            runtime
+                .validator()?
+                .check(AgentSpec::from_yaml(SPEC)?)
+                .await?,
+            &by,
+        )
         .await?;
     assert_eq!(attempts.load(Ordering::SeqCst), 0);
     let done = runtime
@@ -262,7 +271,9 @@ async fn explicit_defaults_and_skill_members_share_one_scoped_connection() -> an
     let spec = AgentSpec::from_yaml(format!(
         "{SPEC}toolsets: [{{use: calendar, account: first, tools: [free]}}]"
     ))?;
-    roles.create(runtime.check_agent(spec).await?, &by).await?;
+    roles
+        .create(runtime.validator()?.check(spec).await?, &by)
+        .await?;
     assert_eq!(count.load(Ordering::SeqCst), 0);
     let result = runtime
         .run(RunRequest::new("room", "desk").requested_by(&by))
@@ -320,7 +331,13 @@ async fn an_implicit_connection_is_authorized_before_the_model_request() -> anyh
         .await?;
     let by = Author::user("sam");
     roles
-        .create(runtime.check_agent(AgentSpec::from_yaml(SPEC)?).await?, &by)
+        .create(
+            runtime
+                .validator()?
+                .check(AgentSpec::from_yaml(SPEC)?)
+                .await?,
+            &by,
+        )
         .await?;
     let done = runtime
         .run(RunRequest::new("room", "desk").requested_by(&by))
@@ -380,7 +397,7 @@ async fn check_approval(variant: AgentSpec) -> anyhow::Result<()> {
         let thread = ThreadId::generate();
         let rt = runtime(registry).await?;
         roles
-            .create(rt.check_agent(variant.clone()).await?, &by)
+            .create(rt.validator()?.check(variant.clone()).await?, &by)
             .await?;
         let result = rt
             .run(

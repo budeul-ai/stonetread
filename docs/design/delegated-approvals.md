@@ -69,14 +69,13 @@ show_result(done, calls);
 여러 사람이 쓰는 서버는 `questions_for`로 로그인한 사람의 목록을 조회한다. 질문을 볼 수 있는 사람과 작업을 맡긴 사람이 다를 수 있다. 요청자와 다른 계정 소유자에게는 승인 카드만 제공하고, 업무 이력과 실행 결과는 요청자에게만 제공한다.
 
 ```python
-from stonetread import Answer
-from stonetread.agui import agui_interrupt
+from stonetread import Answer, agui
 
 # me는 서버가 인증한 사용자다.
 async def task_approvals(thread, me):
     questions = await rt.questions_for(thread, by=me)
     return {
-        q.id: agui_interrupt(q) for q in questions
+        q.id: agui.interrupt(q) for q in questions
         if q.origin.task_id is not None and q.kind == "approval"
     }
 
@@ -104,13 +103,13 @@ async def decide(thread, me, question_id, approved):
 | 켜짐 | 켜짐 | 실행 | 질문 |
 
 - **일반 대화와 하위 Agent**는 기존 대화 범위를 유지한다. 하위 Agent는 자신에게 발급된 허용만 사용한다. 부모 Agent의 허용이 자식에게 넘어가지 않는다. 대화 없이 실행한 경우에도 기존 실행 범위를 유지한다.
-- **독립 Task**는 앱이 `TaskRequest::options`로 대화 허용 재사용을 선택할 수 있다. 선택은 그 Task 트리 안에서만 유효하다. 모델이 부르는 `start_task`로는 켤 수 없다. 새 루트 Task는 매번 기본값으로 시작한다.
+- **독립 Task**는 앱이 `request.reuse_thread_grants(true)`로 대화 허용 재사용을 선택할 수 있다. 선택은 그 Task 트리 안에서만 유효하다. 모델이 부르는 `start_task`로는 켤 수 없다. 새 루트 Task는 매번 기본값으로 시작한다.
 - **일반 승인 기억 선택지**는 Task에서 대화 허용 재사용을 끄면 이번 한 번만 제공한다. 켜면 해당 도구가 제안한 상한까지 선택할 수 있다. `Remember::Thread`는 일을 맡긴 원래 대화에 저장해 `grants`와 `revoke_grant`에서 관리한다. 저장한 정책 원문과 화면에 제안할 선택지를 구분해 실행 직전에는 원래 정책과 대조한다. 제안하지 않은 기억 범위는 `REMEMBER_NOT_OFFERED`로 거절한다. 이미 발급된 `always`는 두 설정과 무관하게 기존 일치 조건을 따른다.
-- **자원별 승인**은 Rust의 `TaskOptions::reuse_resource_grants(true)`와 `RememberOffer::for_resource`를 함께 사용한다. 동일 대화의 루트 Task만 이 승인을 사용할 수 있다. 일반 대화 승인과 독립적으로 선택하며 기본값은 꺼짐이다. [적용 조건과 예제](permissions.md#resource-grants)
-- **무인 작업**에는 `TaskOptions::refuse_questions(true)` 또는 `Subagent::refuse_questions(true)`를 적용한다. 자식은 상위의 거절 설정을 풀 수 없다. `delegate_task`, `spawn_agent`, `followup_task`에서 대상 설정도 확인한다. 이 옵션은 질문만 차단한다. 특정 행동 자체를 막으려면 `gate`에서 거절한다.
+- **자원별 승인**은 Rust의 `request.reuse_resource_grants(true)`와 `RememberOffer::for_resource`를 함께 사용한다. 동일 대화의 루트 Task만 이 승인을 사용할 수 있다. 일반 대화 승인과 독립적으로 선택하며 기본값은 꺼짐이다. [적용 조건과 예제](permissions.md#resource-grants)
+- **무인 작업**에는 `request.refuse_questions(true)` 또는 `Subagent::refuse_questions(true)`를 적용한다. 자식은 상위의 거절 설정을 풀 수 없다. `delegate_task`, `spawn_agent`, `followup_task`에서 대상 설정도 확인한다. 이 옵션은 질문만 차단한다. 특정 행동 자체를 막으려면 `gate`에서 거절한다.
 - **허용 재검사**는 [기존 승인 규칙](permissions.md)을 따른다. 도구와 Runtime 정책 중 더 엄한 판단을 적용한다. 기억 가능한 승인에만 Grant를 조회한다. 키·대상·요청자·기간·철회를 확인하고 `any_requester`는 명시한 경우에만 적용한다. 사람의 입력값과 재실행 결정은 Grant로 대신할 수 없다. 실행 직전 일반 Grant가 사라지면 같은 질문 허용 규칙을 다시 적용한다. 이미 선택한 자원 Grant가 실행 대기 중 만료·철회되면 해당 호출은 재질문 없이 거절한다.
 
-예를 들어 야간 보고에는 `TaskOptions::new().refuse_questions(true)`를 쓴다. 사람이 그 대화에서 미리 허용한 호출까지 사용하려면 앱이 여기에 `.reuse_thread_grants(true)`를 명시한다. 설정을 바꿔도 이미 열린 질문을 저절로 승인하지 않는다.
+예를 들어 야간 보고에는 `request.refuse_questions(true)`를 쓴다. 사람이 그 대화에서 미리 허용한 호출까지 사용하려면 앱이 여기에 `.reuse_thread_grants(true)`를 명시한다. 설정을 바꿔도 이미 열린 질문을 저절로 승인하지 않는다.
 
 ## 공개 API {#api}
 
@@ -125,7 +124,7 @@ impl RuntimeBuilder {
         Fut: Future + Send + 'static,
         Fut::Output: MayAnswerOutput;
 }
-impl TaskOptions {
+impl TaskRequest {
     pub const fn refuse_questions(self, enabled: bool) -> Self;
     pub const fn reuse_thread_grants(self, enabled: bool) -> Self;
     pub const fn reuse_resource_grants(self, enabled: bool) -> Self;
@@ -160,7 +159,7 @@ impl PendingQuestion {
 - `PendingQuestion.origin`과 `ToolContext::origin()`은 엔진이 저장한 출처를 사용한다. `thread`는 일을 맡긴 원래 대화, `task`는 실제로 물은 Task ID, `subagent`는 하위 Agent의 첫 Run ID다. `path`는 위임한 순서대로 Agent 키를 담는다. 앱이 직접 맡기면 `[mail]`, 비서가 맡기면 `[assistant, mail]`이다. 모델 입력이나 화면의 메타데이터로 출처를 바꾸지 않는다.
 - 위임된 실행에서 `conversation_id()`는 계속 `None`이다. 원래 대화를 확인하는 도구와 `gate`는 `cx.origin().thread.as_ref()`를 쓴다. 대화 ID만으로 도구 접근을 허용하지 않는다.
 - `questions_for`는 대화와 그 대화에서 맡긴 작업의 열린 질문을 생성 시각과 질문 ID 순으로 돌려준다. `blocking && gates_call`인 승인, 정책 입력, 재실행 질문만 포함한다. `wait_for_questions`는 해당 Task와 그 자식에서 볼 수 있는 질문을 기다린다. 답하지 않고 다시 부르면 같은 질문을 주고 Task 종료 시 `None`을 준다. `task.wait()`와 `wait_tasks`는 종료까지, `RunRequest::wait_for`는 기존 선행 작업 조건이 결정될 때까지 기다린다.
-- Python은 `Runtime(..., delegated_approvals=False, may_view_question=...)`, `questions_for`, `wait_for_questions`, `tool_outcomes`, `q.origin`, `ctx.origin`, `q.default_may_answer(by)`, `agui_interrupt(q)`를 제공한다. 두 Task 시작 API에 `refuse_questions`와 `reuse_thread_grants`를, `Subagent`에 `refuse_questions`를 추가한다. Python의 출처 필드는 `thread_id`, `task_id`, `subagent_run_id`, `path`, `is_delegated`다.
+- Python은 `Runtime(..., delegated_approvals=False, may_view_question=...)`, `questions_for`, `wait_for_questions`, `tool_outcomes`, `q.origin`, `ctx.origin`, `q.default_may_answer(by)`, `agui.interrupt(q)`를 제공한다. 두 Task 시작 API에 `refuse_questions`와 `reuse_thread_grants`를, `Subagent`에 `refuse_questions`를 추가한다. Python의 출처 필드는 `thread_id`, `task_id`, `subagent_run_id`, `path`, `is_delegated`다.
 
 ## 누가 볼 수 있고 누가 답할 수 있나 {#security}
 
@@ -391,8 +390,8 @@ Run C                                      대기 ────── 재검사�
 ### 전송 경로
 
 - **하위 Agent**의 질문은 `respond_run`과 커서 없는 AG-UI 1.0 `respond`에서 전달한다. 한 응답에는 하위 Agent 하나의 한 Run에서 나온 질문만 담는다. 여러 자식이 물으면 열람할 수 있는 질문을 생성 시각과 ID 순으로 고르고 나머지는 다음 응답이나 목록에서 받는다. 부모가 직접 물은 질문이 있으면 기존 부모 카드가 먼저다.
-- **독립 Task**는 `WaitingInput` 상태를 알리고, 실제 카드와 답변은 `questions_for`와 `answer`로 처리한다. `agui::interrupt(&question)`와 Python `agui_interrupt`가 카드 모양을 만든다. Task 질문을 대화 `resume`에 넣으면 `INVALID_ARGUMENT`다.
-- **하위 Agent에 대한 답**은 새 `runId`의 `resume`으로 보낸다. `cancelled` 항목은 건너뛰고 열린 질문을 유지한다. 거절은 `resolved`와 `approved: false`다. 기존 이력은 다시 보낼 수 있다. 위임 답과 다른 실행 범위의 답, 새 사용자 메시지나 새 Client Tool 결과를 한 요청에 섞으면 쓰기 전에 거절한다. `receive`, `accept_agui`, `accept_agui_with`, `respond_thread`, `dispatch_agui`도 위임 답을 해석할 때 같은 검사와 원자적 저장을 거친다.
+- **독립 Task**는 `WaitingInput` 상태를 알리고, 실제 카드와 답변은 `questions_for`와 `answer`로 처리한다. `agui::interrupt(&question)`와 Python `agui.interrupt`가 카드 모양을 만든다. Task 질문을 대화 `resume`에 넣으면 `INVALID_ARGUMENT`다.
+- **하위 Agent에 대한 답**은 새 `runId`의 `resume`으로 보낸다. `cancelled` 항목은 건너뛰고 열린 질문을 유지한다. 거절은 `resolved`와 `approved: false`다. 기존 이력은 다시 보낼 수 있다. 위임 답과 다른 실행 범위의 답, 새 사용자 메시지나 새 Client Tool 결과를 한 요청에 섞으면 쓰기 전에 거절한다. `receive`, `agui::accept`, `agui::accept_with`, `respond_thread`, `agui::dispatch`도 위임 답을 해석할 때 같은 검사와 원자적 저장을 거친다.
 
 ```text
 요청 A     RUN_STARTED

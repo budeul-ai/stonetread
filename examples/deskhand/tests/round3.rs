@@ -6,11 +6,11 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
+use stonetread::agui;
 
 use serde_json::json;
-use stonetread::prelude::*;
 use stonetread::testing::{Reply, ScriptedProvider};
-use stonetread::{ClientToolResult, Outcome, PendingQuestion, QuestionKind};
+use stonetread::{ClientToolResult, PendingQuestion, prelude::*};
 
 /// How often each tool ran, shared by the runtimes of one test (cx.data).
 #[derive(Clone, Default)]
@@ -70,15 +70,15 @@ async fn process(
         .model_provider(model.clone())
         .agent(agent())
         .data(ran.clone())
-        .worker(stonetread::WorkerSettings {
+        .worker(WorkerSettings {
             lease_duration: Duration::from_millis(600),
             flush_interval: Duration::from_millis(20),
             name: name.to_owned(),
-            ..stonetread::WorkerSettings::default()
+            ..WorkerSettings::default()
         })
-        .limits(stonetread::ExecutionLimits {
+        .limits(ExecutionLimits {
             client_tool_timeout: Duration::from_millis(500),
-            ..stonetread::ExecutionLimits::default()
+            ..ExecutionLimits::default()
         })
         .build()
         .await?)
@@ -145,7 +145,7 @@ async fn r3_an_expired_approval_is_told_and_not_run() -> anyhow::Result<()> {
     println!("expired: the model read {told:?}");
     assert_eq!(ran.pay.load(Ordering::SeqCst), 0);
     assert!(told.to_lowercase().contains("expire"), "{told}");
-    assert!(rt.snapshot(&t).await?.pending_questions.is_empty());
+    assert!(agui::snapshot(&rt, &t).await?.pending_questions.is_empty());
     rt.shutdown().await;
     Ok(())
 }
@@ -212,8 +212,7 @@ async fn r3_kill_mid_call_then_the_retry_question() -> anyhow::Result<()> {
         let mut retry = None;
         let start = Instant::now();
         while retry.is_none() && start.elapsed() < Duration::from_secs(15) {
-            retry = two
-                .snapshot(&t)
+            retry = agui::snapshot(&two, &t)
                 .await?
                 .pending_questions
                 .into_iter()
@@ -290,7 +289,7 @@ async fn r3_two_approvals_in_one_step() -> anyhow::Result<()> {
             .await?
         } else {
             let first = rt.answer(&t, [Answer::approve(&asks[0].id)], &a).await?;
-            let mid = rt.snapshot(&t).await?.pending_questions.len();
+            let mid = agui::snapshot(&rt, &t).await?.pending_questions.len();
             let second = rt
                 .answer(&t, [Answer::reject(&asks[1].id).reason("not yet")], &a)
                 .await?;
@@ -357,7 +356,7 @@ async fn r3_a_stop_racing_an_answer() -> anyhow::Result<()> {
         let after = ran.pay.load(Ordering::SeqCst);
         assert!(after <= 1, "round {round}: ran {after} times");
         assert!(
-            two.snapshot(&t).await?.pending_questions.is_empty(),
+            agui::snapshot(&two, &t).await?.pending_questions.is_empty(),
             "round {round}: a question stayed open"
         );
         // A later run of the agent does not run a call that did not run.

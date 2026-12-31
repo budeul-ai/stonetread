@@ -47,23 +47,19 @@ async fn task_picks_are_ordered_deduplicated_and_scoped_to_the_root() -> anyhow:
         .build()
         .await?;
     let thread = ThreadId::generate();
-    let start = |o| {
-        rt.start_task(stonetread::TaskRequest::new(&thread, "lead", &by, "one", "Check").options(o))
-    };
-    let selected = TaskOptions::new()
-        .skill("second")
-        .skills(["first", "second"]);
+    let request = TaskRequest::new(&thread, "lead", &by, "one", "Check");
+    let selected = request.clone().skill("second").skills(["first", "second"]);
     let (task, replay) = tokio::try_join!(
-        start(selected),
-        start(TaskOptions::new().skills(["second", "first"]))
+        rt.start_task(selected),
+        rt.start_task(request.clone().skills(["second", "first"]))
     )?;
     assert_eq!(task.id(), replay.id());
     assert!(
-        start(TaskOptions::new().skills(["first", "second"]))
+        rt.start_task(request.clone().skills(["first", "second"]))
             .await
             .is_err()
     );
-    assert!(start(TaskOptions::new()).await.is_err());
+    assert!(rt.start_task(request).await.is_err());
     assert_eq!(task.wait().await?.status, TaskStatus::Completed);
     let child = model.requests_for("reader");
     assert_eq!(child.len(), 1);
@@ -75,19 +71,14 @@ async fn task_picks_are_ordered_deduplicated_and_scoped_to_the_root() -> anyhow:
         assert!(text.find("TWO") < text.find("ONE"));
     }
     let plain = rt
-        .start_task(stonetread::TaskRequest::new(
-            &thread, "lead", &by, "two", "Brief",
-        ))
+        .start_task(TaskRequest::new(&thread, "lead", &by, "two", "Brief"))
         .await?;
     assert_eq!(plain.wait().await?.result.as_deref(), Some("plain"));
     let requests = model.requests_for("lead");
     let plain = requests.last().expect("plain input").instructions();
     assert!(!plain.contains("ONE") && !plain.contains("TWO"));
     let absent = rt
-        .start_task(
-            stonetread::TaskRequest::new(&thread, "lead", &by, "missing", "Read")
-                .options(TaskOptions::new().skill("unknown")),
-        )
+        .start_task(TaskRequest::new(&thread, "lead", &by, "missing", "Read").skill("unknown"))
         .await?;
     assert_eq!(absent.wait().await?.status, TaskStatus::Failed);
     assert_eq!(model.requests_for("lead").len(), requests.len());
@@ -152,12 +143,12 @@ async fn submission(
     let rt = reservation_runtime(store, service.clone(), "RESERVE A ROOM", &model, &roles)
         .build()
         .await?;
-    roles.create(rt.check_agent(agent).await?, &owner).await?;
-    let selected = || TaskOptions::new().skill("booking");
+    roles
+        .create(rt.validator()?.check(agent).await?, &owner)
+        .await?;
     let task = rt
         .start_task(
-            stonetread::TaskRequest::for_message(&thread, "desk", &owner, question.clone())
-                .options(selected()),
+            TaskRequest::for_message(&thread, "desk", &owner, question.clone()).skill("booking"),
         )
         .await?;
     let pending = task
@@ -172,10 +163,12 @@ async fn submission(
     assert!(initial[0].tool_names().contains(&"calendar__reserve"));
     assert!(!initial[0].tool_names().contains(&"calendar__delete"));
     assert!(
-        rt.start_task(
-            stonetread::TaskRequest::for_message(&thread, "desk", &owner, question.clone())
-                .options(TaskOptions::new())
-        )
+        rt.start_task(TaskRequest::for_message(
+            &thread,
+            "desk",
+            &owner,
+            question.clone()
+        ))
         .await
         .is_err()
     );
@@ -195,10 +188,7 @@ async fn submission(
         .build()
         .await?;
     let resumed = rt
-        .start_task(
-            stonetread::TaskRequest::for_message(&thread, "desk", &owner, question)
-                .options(selected()),
-        )
+        .start_task(TaskRequest::for_message(&thread, "desk", &owner, question).skill("booking"))
         .await?;
     assert_eq!(task.id(), resumed.id());
     let restored = resumed.wait_for_questions(&owner).await?.expect("restored");

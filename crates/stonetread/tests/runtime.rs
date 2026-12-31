@@ -11,6 +11,7 @@ mod support;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
+use stonetread::agui;
 
 use futures::future::BoxFuture;
 use serde_json::json;
@@ -24,7 +25,7 @@ use stonetread::{
 };
 use stonetread::{
     ContextPolicy, ErrorCode, ExecutionScope, FinishedRun, GrantQuery, ModelSpec, NewGrant,
-    ObserverError, Outcome, RunObserver, RunStatus, Subscribe,
+    ObserverError, Outcome, RunObserver, RunStatus, agui::Subscribe,
 };
 use support::{approval_tool, builder, client_tool, request, scripted_agent, wait_until, within};
 
@@ -253,7 +254,7 @@ async fn receive_reads_the_request_and_hands_it_to_the_engine() -> stonetread::R
         json!([{ "interruptId": asks[0].id.as_str(), "status": "resolved", "payload": { "approved": true } }]),
         json!([{ "name": "pick_date", "description": "Picks a date.", "parameters": { "type": "object" } }]),
     );
-    let received = runtime.receive(&thread, &body, &me).await?;
+    let received = agui::receive(&runtime, &thread, &body, &me).await?;
 
     assert_eq!(received.messages.len(), 1);
     assert_eq!(received.messages[0].id, "u-new");
@@ -404,7 +405,7 @@ async fn stored_messages_include_hidden_ones() -> stonetread::Result<()> {
                 .as_ref()
                 .is_some_and(|agent| agent == "assistant")
     }));
-    let snapshot = runtime.snapshot(&thread).await?;
+    let snapshot = agui::snapshot(&runtime, &thread).await?;
     assert_eq!(snapshot.messages.len(), 1);
     assert_eq!(snapshot.messages[0].text(), "보이는 글");
 
@@ -419,7 +420,7 @@ async fn watch_yields_each_thread_that_moved() -> stonetread::Result<()> {
         .build()
         .await?;
     let (a, b) = (ThreadId::generate(), ThreadId::generate());
-    let mut watch = runtime.watch([a.clone(), b.clone(), a.clone()]).await?;
+    let mut watch = agui::watch(&runtime, [a.clone(), b.clone(), a.clone()]).await?;
 
     runtime
         .append(&a, [Message::user("가").author("user:1")])
@@ -454,7 +455,7 @@ async fn a_deleted_thread_is_told_once_and_dropped_from_the_watch() -> stonetrea
             .append(thread, [Message::user("가").author("user:1")])
             .await?;
     }
-    let mut watch = runtime.watch([gone.clone(), kept.clone()]).await?;
+    let mut watch = agui::watch(&runtime, [gone.clone(), kept.clone()]).await?;
 
     runtime.delete_thread(&gone).await?;
     let update = within("the deleted thread's update", watch.next())
@@ -488,7 +489,7 @@ async fn an_empty_watch_stays_open_until_shutdown() -> stonetread::Result<()> {
         .agent(scripted_agent("assistant", vec![]))
         .build()
         .await?;
-    let mut watch = runtime.watch(Vec::<ThreadId>::new()).await?;
+    let mut watch = agui::watch(&runtime, Vec::<ThreadId>::new()).await?;
     assert!(
         tokio::time::timeout(Duration::from_millis(50), watch.next())
             .await
@@ -568,7 +569,7 @@ async fn receive_refuses_a_client_tool_result_the_app_does_not_allow() -> stonet
         json!([]),
         json!([]),
     );
-    let (code, _) = code_of(runtime.receive(&thread, &body, &Author::user("2")).await);
+    let (code, _) = code_of(agui::receive(&runtime, &thread, &body, &Author::user("2")).await);
     assert_eq!(code, ErrorCode::AnswerNotAllowed);
     assert_eq!(runtime.stored_messages(&thread).await?.len(), before);
     assert_eq!(
@@ -982,14 +983,20 @@ fn every_name_of_the_api_is_at_its_path() {
         Grant, GrantId, GrantQuery, Instruction, Interrupt, IntoTool, MayAnswerOutput, MemoryStore,
         Message, MessageId, ModelParams, ModelProvider, ModelSpec, NewGrant, ObserverError,
         OpenAiCompatible, Outcome, OutputSpeed, PendingQuestion, PermissionDecision,
-        PostedQuestion, Question, QuestionId, QuestionKind, QuestionStatus, Received, RecentRuns,
-        Remember, RememberOffer, ResolveError, Role, RunHandle, RunId, RunObserver, RunRef,
-        RunRequest, RunResult, RunStart, RunStatus, RunSummary, RunSummaryQuery, Runtime,
-        RuntimeBuilder, Skill, Store, StoredMessage, Subscribe, SubscribeStart, Subscription,
-        SummaryPolicy, ThreadId, Tool, ToolCall, ToolCallId, ToolContext, ToolContextParts,
-        ToolError, ToolEvent, ToolResult, Toolset, ToolsetTool, Usage, agui::Frame,
-        agui::ThreadSnapshot, agui::ThreadUpdated, agui::ThreadWatch, qwen_cloud,
-        store::MysqlStore, tool,
+        PostedQuestion, Question, QuestionId, QuestionKind, QuestionStatus, RecentRuns, Remember,
+        RememberOffer, ResolveError, Role, RunHandle, RunId, RunObserver, RunRef, RunRequest,
+        RunResult, RunStart, RunStatus, RunSummary, RunSummaryQuery, Runtime, RuntimeBuilder,
+        Skill, Store, StoredMessage, SummaryPolicy, ThreadId, Tool, ToolCall, ToolCallId,
+        ToolContext, ToolContextParts, ToolError, ToolEvent, ToolResult, Toolset, ToolsetTool,
+        Usage,
+        agui::Received,
+        agui::Subscribe,
+        agui::SubscribeStart,
+        agui::Subscription,
+        agui::{Frame, ThreadSnapshot, ThreadUpdated, ThreadWatch},
+        qwen_cloud,
+        store::MysqlStore,
+        tool,
     };
 
     fn named<T: ?Sized>() -> &'static str {
@@ -1152,9 +1159,8 @@ async fn agui_frame_writes_a_frame_as_the_sse_response_does() -> stonetread::Res
         .await?
         .wait()
         .await?;
-    let mut frames = runtime
-        .subscribe(&thread, Subscribe::beginning().until_idle())
-        .await?;
+    let mut frames =
+        agui::subscribe(&runtime, &thread, Subscribe::beginning().until_idle()).await?;
     let first = within("a frame", frames.next()).await.unwrap()?;
     let text = stonetread::agui::frame(&first);
     assert!(
@@ -1311,13 +1317,17 @@ async fn current_status_reads_the_store() -> stonetread::Result<()> {
     let queued = runtime
         .run(RunRequest::new(&thread, "other").message(Message::user("둘").author("user:1")))
         .await?;
-    assert_eq!(queued.status, RunStatus::Queued);
+    assert_eq!(queued.status, Some(RunStatus::Queued));
     assert_eq!(running.current_status().await?, RunStatus::Running);
     assert_eq!(queued.current_status().await?, RunStatus::Queued);
 
     held.release();
     queued.wait().await?;
-    assert_eq!(queued.status, RunStatus::Queued, "the field does not move");
+    assert_eq!(
+        queued.status,
+        Some(RunStatus::Queued),
+        "the field does not move"
+    );
     assert_eq!(queued.current_status().await?, RunStatus::Succeeded);
     assert_eq!(running.current_status().await?, RunStatus::Succeeded);
     runtime.shutdown().await;
@@ -1423,8 +1433,8 @@ async fn a_handle_made_on_another_runtime_waits_to_the_result() -> stonetread::R
         .await?;
     within("the model", held.entered()).await;
 
-    let on_b = b.run_handle(&run.run_ref()).await?;
-    assert_eq!(on_b.status, RunStatus::Running);
+    let on_b = b.run_handle(&run.run_ref());
+    assert_eq!(on_b.current_status().await?, RunStatus::Running);
     assert_eq!(on_b.run_ref(), run.run_ref());
     held.release();
     assert_eq!(within("B's wait", on_b.wait()).await?.text(), "A가 끝냈다");
@@ -1443,7 +1453,7 @@ async fn run_handle_of_an_unknown_run_is_run_not_found() -> stonetread::Result<(
         .build()
         .await?;
     let unknown_thread = RunRef::new(ThreadId::generate(), RunId::generate());
-    let (code, _) = code_of(runtime.run_handle(&unknown_thread).await);
+    let (code, _) = code_of(runtime.run_handle(&unknown_thread).current_status().await);
     assert_eq!(code, ErrorCode::RunNotFound);
 
     let thread = ThreadId::generate();
@@ -1453,7 +1463,7 @@ async fn run_handle_of_an_unknown_run_is_run_not_found() -> stonetread::Result<(
         .wait()
         .await?;
     let unknown_run = RunRef::new(thread, RunId::generate());
-    let (code, _) = code_of(runtime.run_handle(&unknown_run).await);
+    let (code, _) = code_of(runtime.run_handle(&unknown_run).current_status().await);
     assert_eq!(code, ErrorCode::RunNotFound);
     runtime.shutdown().await;
     provider.assert_done();
@@ -1488,8 +1498,8 @@ async fn run_handle_of_a_merged_run_follows_it() -> stonetread::Result<()> {
     })
     .await;
 
-    let handle = runtime.run_handle(&more.run_ref()).await?;
-    assert_eq!(handle.status, RunStatus::Merged);
+    let handle = runtime.run_handle(&more.run_ref());
+    assert_eq!(handle.current_status().await?, RunStatus::Merged);
     step_2.release();
     assert_eq!(
         within("the merged run's wait", handle.wait()).await?.text(),
@@ -1534,10 +1544,10 @@ async fn run_handle_works_after_shutdown() -> stonetread::Result<()> {
     within("the model", held.entered()).await;
     runtime.shutdown().await;
 
-    let done = runtime.run_handle(&finished.run_ref()).await?;
-    assert_eq!(done.status, RunStatus::Succeeded);
+    let done = runtime.run_handle(&finished.run_ref());
+    assert_eq!(done.current_status().await?, RunStatus::Succeeded);
     assert_eq!(done.wait().await?.text(), "끝났다");
-    let cut = runtime.run_handle(&unfinished.run_ref()).await?;
+    let cut = runtime.run_handle(&unfinished.run_ref());
     assert_eq!(code_of(cut.wait().await).0, ErrorCode::ShutDown);
     assert_eq!(
         cut.current_status().await?,
@@ -1548,9 +1558,9 @@ async fn run_handle_works_after_shutdown() -> stonetread::Result<()> {
     Ok(())
 }
 
-/// The handle's `status` is the status at its read; `current_status()` reads again.
+/// Reattaching records only the identity. Each `current_status()` reads the store.
 #[tokio::test]
-async fn run_handle_status_is_the_status_at_the_read() -> stonetread::Result<()> {
+async fn a_reattached_handle_never_caches_status() -> stonetread::Result<()> {
     let held = Pause::new();
     let provider = ScriptedProvider::new()
         .then(Reply::text("하나").pause_after(0, held.clone()))
@@ -1568,13 +1578,14 @@ async fn run_handle_status_is_the_status_at_the_read() -> stonetread::Result<()>
     let queued = runtime
         .run(RunRequest::new(&thread, "other").message(Message::user("둘").author("user:1")))
         .await?;
-    let read = runtime.run_handle(&queued.run_ref()).await?;
-    assert_eq!(read.status, RunStatus::Queued);
+    let read = runtime.run_handle(&queued.run_ref());
+    assert_eq!(read.status, None);
+    assert_eq!(read.current_status().await?, RunStatus::Queued);
 
     held.release();
     first.wait().await?;
     read.wait().await?;
-    assert_eq!(read.status, RunStatus::Queued, "the field does not move");
+    assert_eq!(read.status, None, "reattachment never caches observations");
     assert_eq!(read.current_status().await?, RunStatus::Succeeded);
     runtime.shutdown().await;
     provider.assert_done();
@@ -1760,7 +1771,7 @@ async fn a_run_given_no_client_tools_inherits_the_asking_runs() -> stonetread::R
             RunRequest::new(&thread, "assistant").message(Message::user("이어서").author("user:1")),
         )
         .await?;
-    assert_eq!(queued.status, RunStatus::Queued);
+    assert_eq!(queued.status, Some(RunStatus::Queued));
     runtime
         .answer(&thread, [Answer::approve(&question)], &Author::user("1"))
         .await?;
@@ -1962,7 +1973,7 @@ async fn a_carrier_made_through_receive_only_narrows_the_asking_runs_client_tool
             json!([{ "interruptId": question.as_str(), "status": "resolved", "payload": { "approved": true } }]),
             serde_json::to_value(&request_tools).unwrap(),
         );
-        let received = runtime.receive(&thread, &body, &Author::user("1")).await?;
+        let received = agui::receive(&runtime, &thread, &body, &Author::user("1")).await?;
         assert_eq!(received.continued.len(), 1);
         assert_eq!(
             within("the carrier", received.continued[0].wait())
@@ -2160,7 +2171,7 @@ async fn an_approved_calls_result_is_the_tools_own_output_with_who_allowed_it()
     assert!(support::request_text(&provider, 1).contains(OUTPUT));
 
     // The same message in the snapshot a screen gets.
-    let snapshot = serde_json::to_value(runtime.snapshot(&thread).await?).unwrap();
+    let snapshot = serde_json::to_value(agui::snapshot(&runtime, &thread).await?).unwrap();
     let messages = snapshot["messages"].as_array().unwrap();
     let tool: Vec<_> = messages.iter().filter(|m| m["role"] == "tool").collect();
     assert_eq!(tool.len(), 1, "{messages:?}");

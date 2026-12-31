@@ -81,7 +81,7 @@ skills: [commute, {use: tour, preload: true}, plain]",
         .await?;
     let checked = validator.check_with_candidates(spec, vec![]).await?;
     assert_eq!(checked.resources(), &tools.resources);
-    assert_eq!(checked.tool_requirements(), Some(&tools));
+    assert_eq!(checked.tool_requirements(), &tools);
     Ok(())
 }
 
@@ -211,7 +211,7 @@ async fn selector_becomes_a_connection_only_after_host_binding() -> anyhow::Resu
         })
         .build()
         .await?;
-    let checked = rt.check_agent(spec).await?;
+    let checked = rt.validator()?.check(spec).await?;
     assert_eq!(checked.resources().selectors["books"], "east");
     assert!(checked.resources().connections.is_empty());
     roles.create(checked, &Author::user("editor")).await?;
@@ -292,7 +292,10 @@ async fn policy_sees_layer_skill_members_before_connecting() -> anyhow::Result<(
         }
         let by = Author::user("editor");
         roles
-            .create(rt.check_agent(AgentSpec::from_yaml(yaml)?).await?, &by)
+            .create(
+                rt.validator()?.check(AgentSpec::from_yaml(yaml)?).await?,
+                &by,
+            )
             .await?;
         let result = rt
             .run(RunRequest::threadless("desk").message(Message::user("go")))

@@ -9,7 +9,8 @@ GUIDE = "key: guide\nmodel: local\ninstructions: Answer trail questions."
 
 
 async def publish(runtime: Runtime, store: AgentStore, yaml: str) -> None:
-    checked: CheckedAgent = await runtime.check_agent(AgentSpec.from_yaml(yaml))
+    validator = await runtime.validator()
+    checked: CheckedAgent = await validator.check(AgentSpec.from_yaml(yaml))
     await store.create(checked, by="editor")
 
 

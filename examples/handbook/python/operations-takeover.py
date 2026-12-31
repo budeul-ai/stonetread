@@ -3,7 +3,7 @@ import os
 import sys
 from uuid import uuid4
 
-from stonetread import Agent, Message, RunRef, Runtime, WorkerSettings
+from stonetread import Agent, Message, RunRef, Runtime, WorkerSettings, agui
 from stonetread.store import MysqlStore
 from stonetread.testing import Pause, Reply, ScriptedProvider, Text
 
@@ -24,7 +24,7 @@ async def first_pod(thread: str) -> None:
         [Reply(Text("작성 중인 첫 번째 초안"), in_pieces=2).pause_after(1, Pause())]
     )
     async with await worker("handbook-first", model) as runtime:
-        events = await runtime.subscribe(thread, beginning=True).open()
+        events = await agui.subscribe(runtime, thread, beginning=True).open()
         await runtime.run(
             thread, "writer", run_id="minutes", messages=[Message.user("배포 회의를 정리해 줘.")]
         )
@@ -46,7 +46,7 @@ async def main() -> None:
         raise RuntimeError("첫 번째 워커가 예제를 준비하지 못했습니다.")
     model = ScriptedProvider([Text("두 번째 워커가 회의록을 마쳤습니다.")])
     async with await worker("handbook-second", model) as runtime:
-        run = await runtime.run_handle(RunRef(thread, "minutes"))
+        run = runtime.run_handle(RunRef(thread, "minutes"))
         result = await asyncio.wait_for(run.wait(), 40)
         assert result.outcome == "succeeded", result.error
         stored = await runtime.stored_messages(thread)

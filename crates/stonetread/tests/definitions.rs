@@ -7,6 +7,7 @@ use std::{
         atomic::{AtomicUsize, Ordering},
     },
 };
+use stonetread::agui;
 use stonetread::prelude::*;
 use stonetread::{
     ErrorCode, Instruction, Outcome, PermissionMode, ResolveError, RunStart, ToolGroup,
@@ -148,7 +149,7 @@ async fn lifecycle(store: impl AgentStore, peer: impl AgentStore) -> anyhow::Res
     let (rt, runtime_store, model) = test_runtime(reader).await?;
     let key = AgentKey::from("devops");
     let editor = Author::user("editor");
-    let v1 = rt.check_agent(spec("original")).await?;
+    let v1 = rt.validator()?.check(spec("original")).await?;
     assert!(rt.lookup_agent(&key).await?.is_none());
     let one = peer.create(v1.clone(), &editor).await?;
     let found = rt.lookup_agent(&key).await?.expect("published agent");
@@ -170,7 +171,7 @@ async fn lifecycle(store: impl AgentStore, peer: impl AgentStore) -> anyhow::Res
         .run(RunRequest::new("t", &key).message(Message::user("hi")))
         .await?;
     assert_eq!(handle.wait().await?.text(), "first");
-    let view = rt.run_snapshot(&thread, &handle.run_id).await?;
+    let view = agui::run_snapshot(&rt, &thread, &handle.run_id).await?;
     assert_eq!(view.definition_revision.as_deref(), Some("1"));
     assert_eq!(view.text, "first");
     let snapshot = runtime_store
@@ -188,7 +189,7 @@ async fn lifecycle(store: impl AgentStore, peer: impl AgentStore) -> anyhow::Res
             .map_err(stonetread::Error::from)?
             .expect("found")
     );
-    let v2 = rt.check_agent(spec("updated")).await?;
+    let v2 = rt.validator()?.check(spec("updated")).await?;
     let (a, b) = tokio::join!(
         store.update(v2.clone(), "1", &editor),
         peer.update(v2, "1", &editor)
@@ -261,30 +262,19 @@ async fn published_agent_accepts_tasks_by_opt_in_and_retains_reply_links() -> an
     let lee = Author::user("lee");
     let thread = ThreadId::generate();
     source
-        .create(rt.check_agent(spec("original")).await?, &sam)
+        .create(rt.validator()?.check(spec("original")).await?, &sam)
         .await?;
-    let options = TaskOptions::new().inherit_context(true);
     let a = rt
         .start_task(
-            stonetread::TaskRequest::for_message(
-                &thread,
-                "devops",
-                &sam,
-                Message::user("A").id("first"),
-            )
-            .options(options.clone()),
+            TaskRequest::for_message(&thread, "devops", &sam, Message::user("A").id("first"))
+                .inherit_context(true),
         )
         .await?;
     assert_eq!(a.wait().await?.result.as_deref(), Some("North"));
     let b = rt
         .start_task(
-            stonetread::TaskRequest::for_message(
-                &thread,
-                "devops",
-                &lee,
-                Message::user("B").id("second"),
-            )
-            .options(options.clone()),
+            TaskRequest::for_message(&thread, "devops", &lee, Message::user("B").id("second"))
+                .inherit_context(true),
         )
         .await?;
     assert_eq!(b.wait().await?.result.as_deref(), Some("South"));
@@ -292,19 +282,19 @@ async fn published_agent_accepts_tasks_by_opt_in_and_retains_reply_links() -> an
     b.publish_result(&lee).await?;
     a.publish_result(&sam).await?;
     source
-        .update(rt.check_agent(spec("updated")).await?, "1", &sam)
+        .update(rt.validator()?.check(spec("updated")).await?, "1", &sam)
         .await?;
     rt.shutdown().await;
     let rt = enabled().build().await?;
     let c = rt
         .start_task(
-            stonetread::TaskRequest::for_message(
+            TaskRequest::for_message(
                 &thread,
                 "devops",
                 &sam,
                 Message::user("Combine").id("third"),
             )
-            .options(options),
+            .inherit_context(true),
         )
         .await?;
     assert_eq!(c.wait().await?.result.as_deref(), Some("Summary"));
@@ -362,14 +352,10 @@ async fn task_lead_policy_checks_definitions_published_after_startup() -> anyhow
         .await?;
     let thread = ThreadId::generate();
     let by = Author::user("sam");
-    let submit = |id| {
-        rt.start_task(stonetread::TaskRequest::new(
-            &thread, "devops", &by, id, "Read",
-        ))
-    };
+    let submit = |id| rt.start_task(TaskRequest::new(&thread, "devops", &by, id, "Read"));
     assert!(submit("first").await.is_err());
     let row = source
-        .create(rt.check_agent(spec("published")).await?, &by)
+        .create(rt.validator()?.check(spec("published")).await?, &by)
         .await?;
     let task = submit("first").await?;
     assert_eq!(task.wait().await?.result.as_deref(), Some("Done"));
@@ -522,7 +508,7 @@ async fn toolset_providers_preserve_identity_and_recheck_approval() -> anyhow::R
                 async move { Ok(Some(set)) }
             })
             .build()?;
-        assert_eq!(registry.inventory()["toolsets"][0]["connector"], true);
+        assert!(registry.inventory().toolsets[0].connector);
         let mut model = ScriptedProvider::new().then_call("github__search", json!({}));
         if change != "delete" {
             model = model.then_text("finished");
@@ -540,7 +526,9 @@ async fn toolset_providers_preserve_identity_and_recheck_approval() -> anyhow::R
             "key: devops\nmodel: balanced\ninstructions: hello\ntoolsets: [{use: github, tools: [search], approval: true}]",
         )?;
         let me = Author::user("me");
-        let initial = agents.create(rt.check_agent(draft).await?, &me).await?;
+        let initial = agents
+            .create(rt.validator()?.check(draft).await?, &me)
+            .await?;
         assert_eq!(connects.load(Ordering::SeqCst), 0);
         let t = ThreadId::from("approval");
         let run = rt
@@ -563,7 +551,7 @@ async fn toolset_providers_preserve_identity_and_recheck_approval() -> anyhow::R
                 revised.toolsets.clone_from(&initial.spec.toolsets);
             }
             agents
-                .update(rt.check_agent(revised).await?, "1", &me)
+                .update(rt.validator()?.check(revised).await?, "1", &me)
                 .await?;
         }
         if change == "delete" {
@@ -698,14 +686,18 @@ async fn invalid_provider_and_policy_do_not_call_model() -> anyhow::Result<()> {
     let bad = AgentSpec::from_yaml(
         "key: a\nmodel: {provider: typo, name: other}\ninstructions: hello\ntools: [missing]",
     )?;
-    let err = rt.check_agent(bad).await.expect_err("unknown provider");
+    let err = rt
+        .validator()?
+        .check(bad)
+        .await
+        .expect_err("unknown provider");
     assert!(err.issues.iter().any(|i| i.code == "UNKNOWN_PROVIDER"));
     assert!(err.issues.iter().any(|i| i.code == "UNKNOWN_TOOL"));
     let s = AgentSpec::from_yaml(
         "key: devops\nmodel: balanced\ninstructions: hello\ntoolsets: [github]",
     )?;
     agents
-        .create(rt.check_agent(s).await?, &Author::user("me"))
+        .create(rt.validator()?.check(s).await?, &Author::user("me"))
         .await?;
     let r = rt.run(RunRequest::new("t", "devops")).await?.wait().await?;
     assert!(matches!(r.outcome,Outcome::Failed(e) if e.message().contains("denied")));
@@ -749,7 +741,7 @@ async fn missing_account_timeout_and_panic_are_scoped_to_one_run() -> anyhow::Re
             "key: {account}\nmodel: balanced\ninstructions: hello\ntoolsets: [{selector}]"
         ))?;
         agents
-            .create(rt.check_agent(s).await?, &Author::user("me"))
+            .create(rt.validator()?.check(s).await?, &Author::user("me"))
             .await?;
         let result = rt
             .run(RunRequest::new("t", account).message(Message::user("go")))
@@ -855,7 +847,7 @@ async fn takeover_reauthorizes_the_original_model_before_any_call() -> anyhow::R
         .await?;
     let editor = Author::user("editor");
     agents
-        .create(a.check_agent(spec("original")).await?, &editor)
+        .create(a.validator()?.check(spec("original")).await?, &editor)
         .await?;
     let handle = a
         .run(RunRequest::new("t", "devops").message(Message::user("start")))
@@ -864,7 +856,7 @@ async fn takeover_reauthorizes_the_original_model_before_any_call() -> anyhow::R
     let mut next = spec("updated");
     next.model = ModelRef::Alias("replacement".into());
     agents
-        .update(a.check_agent(next).await?, "1", &editor)
+        .update(a.validator()?.check(next).await?, "1", &editor)
         .await?;
     a.test_control().tick_flush().await;
     a.test_control().kill().await;
@@ -921,7 +913,8 @@ async fn static_keys_conflicts_and_wrong_source_results_fail_closed() -> anyhow:
         .build()
         .await?;
     assert_eq!(
-        app.check_agent(spec("conflict"))
+        app.validator()?
+            .check(spec("conflict"))
             .await
             .expect_err("reserved")
             .issues[0]
@@ -936,7 +929,7 @@ async fn static_keys_conflicts_and_wrong_source_results_fail_closed() -> anyhow:
         .await?;
     agents
         .create(
-            editor.check_agent(spec("published")).await?,
+            editor.validator()?.check(spec("published")).await?,
             &Author::user("editor"),
         )
         .await?;
@@ -975,15 +968,20 @@ async fn a_dynamic_subagent_must_exist_and_supply_a_description() -> anyhow::Res
     let parent = AgentSpec::from_yaml(
         "key: lead\nmodel: balanced\ninstructions: plan\nsubagents: [{key: devops, timeout: 10m}]",
     )?;
-    let missing = rt.check_agent(parent.clone()).await.expect_err("missing");
+    let missing = rt
+        .validator()?
+        .check(parent.clone())
+        .await
+        .expect_err("missing");
     assert_eq!(missing.issues[0].path, "subagents[0].key");
     let editor = Author::user("editor");
     let mut child = spec("work");
     agents
-        .create(rt.check_agent(child.clone()).await?, &editor)
+        .create(rt.validator()?.check(child.clone()).await?, &editor)
         .await?;
     assert_eq!(
-        rt.check_agent(parent.clone())
+        rt.validator()?
+            .check(parent.clone())
             .await
             .expect_err("no description")
             .issues[0]
@@ -992,9 +990,9 @@ async fn a_dynamic_subagent_must_exist_and_supply_a_description() -> anyhow::Res
     );
     child.description = Some("handle operations".to_owned());
     agents
-        .update(rt.check_agent(child).await?, "1", &editor)
+        .update(rt.validator()?.check(child).await?, "1", &editor)
         .await?;
-    let checked = rt.check_agent(parent).await?;
+    let checked = rt.validator()?.check(parent).await?;
     assert!(
         checked
             .resources()
@@ -1043,7 +1041,7 @@ async fn actual_account_is_authorized_before_listing_or_model_execution() -> any
             AgentSpec::from_yaml(yaml.replace("approval: true", &format!("{key}: null"))).is_err()
         );
     }
-    let checked = rt.check_agent(AgentSpec::from_yaml(yaml)?).await?;
+    let checked = rt.validator()?.check(AgentSpec::from_yaml(yaml)?).await?;
     assert!(checked.resources().approval_required.contains("github__*"));
     source.create(checked, &Author::user("me")).await?;
     let result = rt

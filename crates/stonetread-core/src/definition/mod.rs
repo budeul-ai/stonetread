@@ -1,6 +1,7 @@
 //! Serializable agent definitions and storage contracts. No credentials or executable code.
 mod catalog;
 mod execution;
+mod inventory;
 mod narrow;
 #[cfg(test)]
 mod revision_tests;
@@ -9,6 +10,7 @@ mod store;
 use crate::{AgentKey, ResolveError, RunStart};
 pub use catalog::*;
 use futures::future::BoxFuture;
+pub use inventory::*;
 pub use spec::*;
 use std::sync::Arc;
 pub use store::{AgentRevision, AgentStore, StoredAgent};
@@ -101,31 +103,14 @@ impl<S: AgentSource + ?Sized> AgentSource for Arc<S> {
 #[derive(Clone, Debug)]
 pub struct CheckedAgent {
     spec: AgentSpec,
-    resources: CheckedResources,
-}
-
-#[derive(Clone, Debug)]
-enum CheckedResources {
-    Basic(AgentResources),
-    Detailed(ToolRequirements),
+    requirements: ToolRequirements,
 }
 
 impl CheckedAgent {
     #[doc(hidden)]
     #[must_use]
-    pub fn from_validated(spec: AgentSpec, resources: AgentResources) -> Self {
-        Self {
-            spec,
-            resources: CheckedResources::Basic(resources),
-        }
-    }
-    #[doc(hidden)]
-    #[must_use]
-    pub fn from_validated_with_tools(spec: AgentSpec, requirements: ToolRequirements) -> Self {
-        Self {
-            spec,
-            resources: CheckedResources::Detailed(requirements),
-        }
+    pub fn from_validated(spec: AgentSpec, requirements: ToolRequirements) -> Self {
+        Self { spec, requirements }
     }
     #[must_use]
     pub fn spec(&self) -> &AgentSpec {
@@ -133,19 +118,12 @@ impl CheckedAgent {
     }
     #[must_use]
     pub fn resources(&self) -> &AgentResources {
-        match &self.resources {
-            CheckedResources::Basic(resources) => resources,
-            CheckedResources::Detailed(tools) => &tools.resources,
-        }
+        &self.requirements.resources
     }
-    /// Origins captured by the publication validator. Ordinary runtime assembly
-    /// only collects the union available from [`Self::resources`].
+    /// Tool origins from the same check, without reconnecting or revalidating.
     #[must_use]
-    pub fn tool_requirements(&self) -> Option<&ToolRequirements> {
-        match &self.resources {
-            CheckedResources::Detailed(tools) => Some(tools),
-            CheckedResources::Basic(_) => None,
-        }
+    pub fn tool_requirements(&self) -> &ToolRequirements {
+        &self.requirements
     }
     #[must_use]
     pub fn into_spec(self) -> AgentSpec {

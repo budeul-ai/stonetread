@@ -2,8 +2,7 @@
 //! while the account, fixed studio and selected rehearsal slot stay distinct.
 use anyhow::{Context, ensure};
 use serde_json::json;
-use stonetread::prelude::*;
-use stonetread::{ToolConnection, ToolInvocation, ToolTarget};
+use stonetread::{ToolConnection, ToolInvocation, ToolTarget, prelude::*};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {

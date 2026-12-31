@@ -334,6 +334,11 @@ async def test_public_question_retry_never_duplicates_the_message_or_exposes_a_p
         with pytest.raises(TypeError, match="reply_to"):
             await rt.start_task("room", "lead", question, by=owner, reply_to=1)  # type: ignore[call-overload]
 
+        with pytest.raises(TypeError, match="publish_results"):
+            await rt.start_task("room", "lead", question, by=owner, publish_results=True)  # type: ignore[call-overload]
+        assert not await rt.tasks("room")
+        assert not await rt.stored_messages("room")
+
         async def submit() -> str:
             task = await rt.start_task(
                 "room", "lead", question, by=owner, inherit_context=True, publish_result=True,

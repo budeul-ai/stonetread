@@ -2,6 +2,7 @@
 
 mod support;
 
+use stonetread::agui;
 use stonetread::prelude::*;
 use stonetread::testing::{Reply, ScriptedProvider, observers_delivered};
 use stonetread::{ErrorCode, RunRef, Store};
@@ -54,7 +55,6 @@ async fn standalone_journal_is_inaccessible_to_conversation_operations() -> ston
     assert!(
         runtime
             .run_handle(&key)
-            .await?
             .messages()
             .await?
             .iter()
@@ -73,11 +73,12 @@ async fn standalone_journal_is_inaccessible_to_conversation_operations() -> ston
         []
     );
     observers_delivered(&runtime).await?;
-    assert_eq!(runtime.snapshot(&named).await?.messages, []);
+    assert_eq!(agui::snapshot(&runtime, &named).await?.messages, []);
     assert_eq!(runtime.last_event_seq(&named).await?, 0);
     assert_eq!(
         runtime
             .run_handle(&RunRef::new(&named, "article"))
+            .current_status()
             .await
             .expect_err("no named run")
             .code(),
@@ -96,10 +97,7 @@ async fn standalone_journal_is_inaccessible_to_conversation_operations() -> ston
     );
     runtime.cancel_thread(&named).await?;
     runtime.delete_thread(&named).await?;
-    assert_eq!(
-        runtime.run_handle(&key).await?.wait().await?.text(),
-        "draft"
-    );
+    assert_eq!(runtime.run_handle(&key).wait().await?.text(), "draft");
     runtime.shutdown().await;
     provider.assert_done();
     Ok(())
@@ -139,7 +137,6 @@ async fn cancelling_the_root_reaches_an_approval_several_continuations_later()
     let third = current.wait().await?.pending_questions.remove(0);
     runtime
         .run_handle(&RunRef::threadless("revision"))
-        .await?
         .cancel()
         .await?;
     assert_eq!(

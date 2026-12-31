@@ -1,9 +1,7 @@
-use stonetread::prelude::*;
+use stonetread::callbacks::{agent_resolver_fn, context_source_fn, run_observer_fn};
 use stonetread::testing::{ScriptedProvider, observers_delivered};
 use stonetread::{
-    ContextAddition, ContextError, FinishedRun, Instruction, ObserverError, Outcome, ResolveError,
-    RunStart,
-    callbacks::{agent_resolver_fn, context_source_fn, run_observer_fn},
+    ContextAddition, ContextError, FinishedRun, Instruction, ObserverError, prelude::*,
 };
 
 async fn instructions(start: &RunStart) -> Result<ContextAddition, ContextError> {
@@ -36,8 +34,7 @@ async fn main() -> stonetread::Result<()> {
         .observer("minutes", run_observer_fn(show))
         .build()
         .await?;
-    let request = RunRequest::new("meeting", "writer")
-        .message(Message::user("지영이 금요일 배포를 맡기로 했어."));
+    let request = RunRequest::new("meeting", "writer").message("지영이 금요일 배포를 맡기로 했어.");
     let result = rt.run(request).await?.wait().await?;
     assert_eq!(result.outcome, Outcome::Succeeded);
     assert!(

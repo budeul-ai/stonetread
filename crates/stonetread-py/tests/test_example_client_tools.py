@@ -12,6 +12,7 @@ import pytest
 
 from app import server_client_tools
 from stonetread import (
+    agui,
     WorkerSettings,
     Agent,
     ClientToolResult,
@@ -127,7 +128,7 @@ async def test_the_browserless_flow_of_the_page(capsys: pytest.CaptureFixture[st
 @pytest.mark.asyncio
 async def test_the_run_request_stream_ends_when_the_thread_waits_for_the_client() -> None:
     async with setup(opens()) as s:
-        frames_ = s.runtime.subscribe("t-1", until_idle=True)
+        frames_ = agui.subscribe(s.runtime, "t-1", until_idle=True)
         await s.opened("t-1")
 
         async def last() -> Mapping[str, Any] | None:
@@ -139,7 +140,7 @@ async def test_the_run_request_stream_ends_when_the_thread_waits_for_the_client(
         ended_with = await asyncio.wait_for(last(), 5)
         assert ended_with is not None and ended_with["type"] == "RUN_FINISHED", ended_with
         # The call waits for the screen.
-        pending = (await s.runtime.snapshot("t-1"))["pendingQuestions"]
+        pending = (await agui.snapshot(s.runtime, "t-1"))["pendingQuestions"]
         assert [q["kind"] for q in pending] == ["client_tool"], pending
 
 
@@ -147,7 +148,7 @@ async def test_the_run_request_stream_ends_when_the_thread_waits_for_the_client(
 async def test_a_tool_message_in_the_next_request_carries_the_run_on() -> None:
     async with setup(opens(), Text("열었습니다")) as s:
         _, call = await s.opened("t-1")
-        received = await s.runtime.receive(
+        received = await agui.receive(s.runtime,
             "t-1",
             request("t-1", [{"id": "res-1", "role": "tool", "toolCallId": call, "content": "열었다"}], [], []),
             by="user:1",
@@ -191,7 +192,7 @@ async def test_an_approval_and_a_client_tool_in_one_step_carry_on_in_one_run() -
         assert result.outcome == "interrupted", result
         call = result.client_tool_calls[0].id
         # CopilotKit sends both in one request.
-        received = await s.runtime.receive(
+        received = await agui.receive(s.runtime,
             "t-1",
             request(
                 "t-1",
@@ -210,7 +211,7 @@ async def test_cancel_closes_a_waiting_client_tool_call() -> None:
     async with setup(opens()) as s:
         run, call = await s.opened("t-1")
         await run.cancel()
-        assert (await s.runtime.snapshot("t-1"))["pendingQuestions"] == []
+        assert (await agui.snapshot(s.runtime, "t-1"))["pendingQuestions"] == []
         # A result after the stop queues nothing (review-store A.3).
         handles = await s.runtime.submit_tool_results("t-1", [ClientToolResult(call, "늦었다")])
         assert handles == []

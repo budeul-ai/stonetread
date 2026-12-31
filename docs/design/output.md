@@ -263,7 +263,7 @@ run 요청의 응답도 구독이다. 클라이언트가 보낸 위치(`after`)�
   - 화면은 `shutdown`이면 `Last-Event-ID`로 다시 붙고, `thread_deleted`면 멈춘다.
   - 죽는 프로세스는 아무 말도 하지 않는다. 그래서 지켜보던 스트림이 어떻게든 끝나거나 run 요청의 스트림이 run
     도중에 끝나면, 그것도 "다시 붙어라"다.
-- **SSE.** 보낼 것이 15초 동안 없으면 keep-alive 주석을 보낸다. 재접속을 지원하는 핸들러는 Rust의 `agui::last_event_id` 또는 Python의 `last_event_id`로 요청 헤더에서 위치를 읽는다([API](api.md#ag-ui-요청-받기)). 구독이 `STORE_FAILED`로
+- **SSE.** 보낼 것이 15초 동안 없으면 keep-alive 주석을 보낸다. 재접속을 지원하는 핸들러는 Rust의 `agui::last_event_id` 또는 Python의 `agui.last_event_id`로 요청 헤더에서 위치를 읽는다([API](api.md#ag-ui-요청-받기)). 구독이 `STORE_FAILED`로
   끝나면 SSE 응답은 이벤트 없이 끝나고 클라이언트가 다시 붙는다. `RUN_ERROR`는 run이 실패했다고 말하기 때문이다.
 
 **스트림을 확인한다.**
@@ -292,7 +292,7 @@ run 요청의 응답도 구독이다. 클라이언트가 보낸 위치(`after`)�
 순번이 바뀌었으면 새 이벤트를 전달한 뒤 다시 검사한다. 메시지 없이 run을 예약하면 순번이 그대로일 수 있으므로
 같은 pod에서 쓰기 알림을 받아도 확인 중인 유휴 판정을 버린다. 나중에 합류한 구독자는 자신이 기다리기 시작한 뒤의 검사 결과만 쓴다.
 
-앱은 구독 등록을 기다린 뒤 run을 예약하고 스트림을 읽을 수 있다. Rust는 `subscribe(...).await`, Python은 `await runtime.subscribe(...).open()` 또는 `await runtime.sse(...).open()`으로 등록 완료를 기다린다.
+앱은 구독 등록을 기다린 뒤 run을 예약하고 스트림을 읽을 수 있다. Rust는 `agui::subscribe(&runtime, ...).await`, Python은 `await agui.subscribe(runtime, thread).open()` 또는 `await agui.sse(runtime, thread).open()`으로 등록 완료를 기다린다.
 
 구독은 끝내기(`shutdown`)와 thread의 지우기로도 끝나고, 그때는 `stonetread.closing`을 먼저 보낸다(위의
 [닫는 까닭을 알린다](#시작하는-방법)).

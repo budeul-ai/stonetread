@@ -1,6 +1,7 @@
 //! Human decisions can race each other, a cancellation or a change of worker.
 use super::*;
 use stonetread::Usage;
+use stonetread::agui;
 use stonetread::{
     ErrorCode, QuestionKind, ToolOutcomeReason,
     task::{TaskEvent, TaskInputKey, TaskInputStatus},
@@ -17,7 +18,7 @@ async fn mixed_decisions(app: App) {
         ],
     );
     let rt = app.builder(&app.store).build().await.unwrap();
-    let task = app.task(&rt, "both", TaskOptions::new()).await;
+    let task = rt.start_task(app.mail("both")).await.unwrap();
     let asks = task.wait_for_questions(&app.user).await.unwrap().unwrap();
     assert_eq!(asks.len(), 2);
     let approved = asks
@@ -33,7 +34,7 @@ async fn mixed_decisions(app: App) {
     assert!(app.sent().is_empty());
     assert_eq!(app.questions(&rt).await, asks);
     assert!(
-        !serde_json::to_string(&rt.snapshot(&app.thread).await.unwrap())
+        !serde_json::to_string(&agui::snapshot(&rt, &app.thread).await.unwrap())
             .unwrap()
             .contains("first")
     );
@@ -103,9 +104,9 @@ async fn mixed_decisions(app: App) {
 async fn answers_are_bound_to_one_task(app: App) {
     let rt = app.builder(&app.store).build().await.unwrap();
     app.script("mail", [send("one"), send("two")]);
-    let first = app.task(&rt, "one", TaskOptions::new()).await;
+    let first = rt.start_task(app.mail("one")).await.unwrap();
     let a = app.question(&first).await;
-    let second = app.task(&rt, "two", TaskOptions::new()).await;
+    let second = rt.start_task(app.mail("two")).await.unwrap();
     let b = app.question(&second).await;
     let other = ThreadId::generate();
     rt.append(&other, [Message::user("Hi").author(&app.user)])
@@ -144,7 +145,7 @@ async fn concurrent_answers_on_two_workers(app: App) {
     app.script("mail", [send("once"), Reply::text("Done")]);
     let a = app.builder(&app.store).build().await.unwrap();
     let b = app.builder(&app.peer).build().await.unwrap();
-    let task = app.task(&a, "once", TaskOptions::new()).await;
+    let task = a.start_task(app.mail("once")).await.unwrap();
     let q = app.question(&task).await;
     let by = &app.user;
     let thread = &app.thread;
@@ -180,7 +181,7 @@ async fn cancellation_closes_a_partly_answered_step(app: App) {
     );
     let first = app.builder(&app.store).build().await.unwrap();
     let second = app.builder(&app.peer).build().await.unwrap();
-    let task = app.task(&first, "cancel", TaskOptions::new()).await;
+    let task = first.start_task(app.mail("cancel")).await.unwrap();
     let asks = task.wait_for_questions(&app.user).await.unwrap().unwrap();
     let other = second.task_handle(&app.thread, task.id()).await.unwrap();
     // The first answer may win, but the remaining question must keep any reserved run from starting.
@@ -224,7 +225,7 @@ async fn another_worker_resumes_stored_input(app: App) {
         .build()
         .await
         .unwrap();
-    let first = app.task(&old, "recover", TaskOptions::new()).await;
+    let first = old.start_task(app.mail("recover")).await.unwrap();
     let q = app.question(&first).await;
     assert_eq!(q.kind, QuestionKind::Input);
     support::wait_until("durable human wait", || async {
@@ -264,7 +265,7 @@ async fn another_worker_resumes_stored_input(app: App) {
 async fn event_cannot_resolve_or_revive_an_approval(app: App) {
     app.script("mail", [send("do-not-send")]);
     let rt = app.builder(&app.store).build().await.unwrap();
-    let task = app.task(&rt, "question", TaskOptions::new()).await;
+    let task = rt.start_task(app.mail("question")).await.unwrap();
     let q = app.question(&task).await;
     let event = TaskEvent::new("server", "note", "approved").unwrap();
     let receipt = task.deliver_event(&app.user, event.clone()).await.unwrap();
@@ -295,7 +296,7 @@ async fn steer_does_not_edit_the_approved_call(app: App) {
         [send("original"), Reply::text("Read the new request")],
     );
     let rt = app.builder(&app.store).build().await.unwrap();
-    let task = app.task(&rt, "steer", TaskOptions::new()).await;
+    let task = rt.start_task(app.mail("steer")).await.unwrap();
     let q = app.question(&task).await;
     let e = TaskEvent::new("reports", "s1", "delayed_report").unwrap();
     assert_eq!(
@@ -348,7 +349,7 @@ async fn expiry_does_not_wait_for_the_sweeper(app: App) {
         .build()
         .await
         .unwrap();
-    let task = app.task(&rt, "timeout", TaskOptions::new()).await;
+    let task = rt.start_task(app.mail("timeout")).await.unwrap();
     let q = app.question(&task).await;
     app.clock.advance(Duration::from_secs(61));
     assert_eq!(app.questions(&rt).await, []);
@@ -552,7 +553,7 @@ async fn delayed_sweep_cannot_extend_an_expired_question(app: App) {
         .build()
         .await
         .unwrap();
-    let task = app.task(&rt, "late", TaskOptions::new()).await;
+    let task = rt.start_task(app.mail("late")).await.unwrap();
     let q = app.question(&task).await;
     app.clock.advance(Duration::from_secs(120));
     // Cancellation is the first command after the worker wakes. The user

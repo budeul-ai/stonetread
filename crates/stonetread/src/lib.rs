@@ -54,7 +54,7 @@ mod subagent;
 mod task_graph;
 mod task_watch;
 
-pub mod agui;
+pub use runtime::agui;
 #[cfg(feature = "a2ui")]
 pub use stonetread_agui::a2ui;
 pub mod artifact;
@@ -152,13 +152,12 @@ pub use hooks::{GateOutput, MayAnswerOutput};
 pub use observer::{RunObserver, TaskObserver};
 pub use runtime::Runtime;
 pub use signal::shutdown_signal;
-pub use stonetread_agui::{RunTextCursor, RunTextEvent, RunTextStream, Subscription};
 pub use stonetread_core::{CallOrigin, Collaboration, RunKind, RunUsage, TaskUsage, ThreadUsage};
 pub use stonetread_engine::{
     ExecutionLimits, FinishedTask, RetryAccess, RunRelations, RunToolOutcome, TaskHandle,
-    TaskOptions, TaskRequest, TaskSnapshot, TaskStatus, TokenCounter, ToolDispatch,
-    ToolInvocationSnapshot, ToolOutcomeReason, ToolResultRef, VerifiedToolResult, WaitingTask,
-    WorkerSettings, WorkerStatus,
+    TaskRequest, TaskSnapshot, TaskStatus, TokenCounter, ToolDispatch, ToolInvocationSnapshot,
+    ToolOutcomeReason, ToolResultRef, VerifiedToolResult, WaitingTask, WorkerSettings,
+    WorkerStatus,
 };
 pub use subagent::SubagentRun;
 
@@ -204,14 +203,14 @@ pub use stonetread_core::{
     QuestionId, QuestionKind, QuestionStatus, RecentRuns, Remember, RememberInfo, RememberOffer,
     ResolveError, Result, Role, RunId, RunRef, RunRequest, RunResult, RunStart, RunStatus,
     RunSummary, RunSummaryQuery, Skill, SkillBuilder, SkillToolset, Store, StoredMessage, Subagent,
-    SubagentContext, SubagentParent, SubagentSnapshot, SubagentTask, Subscribe, SubscribeStart,
-    SummaryPolicy, Thinking, ThreadActivity, ThreadId, Tool, ToolAdmission, ToolAttempt,
-    ToolBuilder, ToolCall, ToolCallId, ToolConnection, ToolContext, ToolContextParts, ToolEffect,
-    ToolError, ToolEvent, ToolGroup, ToolInvocation, ToolMember, ToolResult, ToolTarget, Toolset,
-    ToolsetPolicy, ToolsetTool, ToolsetToolBuilder, Usage, UsageSource, load_skills_from_dir,
+    SubagentContext, SubagentParent, SubagentSnapshot, SubagentTask, SummaryPolicy, Thinking,
+    ThreadActivity, ThreadId, Tool, ToolAdmission, ToolAttempt, ToolBuilder, ToolCall, ToolCallId,
+    ToolConnection, ToolContext, ToolContextParts, ToolEffect, ToolError, ToolEvent, ToolGroup,
+    ToolInvocation, ToolMember, ToolResult, ToolTarget, Toolset, ToolsetPolicy, ToolsetTool,
+    ToolsetToolBuilder, Usage, UsageSource, load_skills_from_dir,
 };
 pub use stonetread_engine::{
-    AcceptedMessage, ExternalMessage, Received, RunHandle, RunProgress, current_run_data,
+    AcceptedMessage, ExternalMessage, RunHandle, RunProgress, current_run_data,
 };
 pub use stonetread_macros::{tool, toolset};
 #[cfg(feature = "openai-responses")]

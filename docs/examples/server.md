@@ -9,16 +9,18 @@
 **Rust**
 
 ```rust
-let stream = runtime
-    .respond(
-        &thread,
-        "assistant",
-        &request,
-        &Author::user("demo"),
-        cursor.after,
-    )
-    .await
-    .map_err(http_error)?;
+use stonetread::agui;
+
+let stream = agui::respond(
+    &runtime,
+    &thread,
+    "assistant",
+    &request,
+    &Author::user("demo"),
+    cursor.after,
+)
+.await
+.map_err(http_error)?;
 Ok(agui::sse(stream))
 ```
 
@@ -27,8 +29,10 @@ Ok(agui::sse(stream))
 **Python**
 
 ```python
+from stonetread import agui
+
 runtime: Runtime = request.app.state.runtime
-stream = await runtime.respond(thread, "assistant", await request.body(), by="user:demo", after=after)
+stream = await agui.respond_thread(runtime, thread, "assistant", await request.body(), by="user:demo", after=after)
 return sse_response(stream.as_sse())
 ```
 

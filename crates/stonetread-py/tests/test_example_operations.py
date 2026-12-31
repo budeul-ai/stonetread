@@ -10,6 +10,7 @@ from typing import Any
 import pytest
 
 from stonetread import (
+    agui,
     ExecutionLimits,
     WorkerSettings,
     Agent,
@@ -210,7 +211,7 @@ async def test_shutdown_ends_subscriptions_first_then_releases_runs() -> None:
     try:
         await runtime.run("t-1", "assistant", messages=[Message.user("기다려", author="user:1")])
         await hold.entered()
-        watching = runtime.subscribe("t-1")
+        watching = agui.subscribe(runtime, "t-1")
         await asyncio.wait_for(anext(watching), 5)  # the subscription is open
 
         shutting = asyncio.create_task(runtime.shutdown())

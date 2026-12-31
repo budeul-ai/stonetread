@@ -20,15 +20,18 @@ mod results;
 pub use results::{RunToolOutcome, ToolDispatch, ToolResultRef, VerifiedToolResult};
 pub(crate) use results::{invocation_result, matches_call, task_dispatch, task_result};
 
-/// A run that exists. The run goes on whether or not this is kept.
+/// A run identity bound to an engine. Dropping it never stops work.
+/// A reattached handle checks the exact identity when it is used.
 #[derive(Clone)]
 pub struct RunHandle {
     /// The named conversation or independent operation that contains the run.
     pub scope: ExecutionScope,
     /// The run.
     pub run_id: RunId,
-    /// The status when the handle was made.
-    pub status: RunStatus,
+    /// The observed status at submission or during progress lookup. A handle
+    /// reattached by identity has no snapshot. Use [`Self::current_status`]
+    /// for the exact run's current stored status.
+    pub status: Option<RunStatus>,
     inner: Arc<Inner>,
 }
 
@@ -43,11 +46,20 @@ impl fmt::Debug for RunHandle {
 }
 
 impl RunHandle {
+    pub(crate) fn attach(inner: &Arc<Inner>, run: &RunRef) -> Self {
+        Self {
+            scope: run.scope.clone(),
+            run_id: run.run_id.clone(),
+            status: None,
+            inner: inner.clone(),
+        }
+    }
+
     pub(crate) fn new(inner: &Arc<Inner>, record: &RunRecord) -> Self {
         Self {
             scope: record.scope.clone(),
             run_id: record.run_id.clone(),
-            status: record.status,
+            status: Some(record.status),
             inner: inner.clone(),
         }
     }
@@ -61,7 +73,9 @@ impl RunHandle {
     /// Stop this run and close its open questions and waiting calls. A merged
     /// handle stops the run it merged into, including its continuations.
     pub async fn cancel(&self) -> Result<()> {
-        self.engine().cancel(&self.run_ref()).await
+        let run = self.run_ref();
+        crate::visibility::read_run(&self.inner.reads(), &run).await?;
+        self.engine().cancel(&run).await
     }
 
     /// Answer only questions asked by this exact run. An answer to a
@@ -104,17 +118,17 @@ impl RunHandle {
         &self,
         expected: &stonetread_core::PendingQuestion,
     ) -> Result<bool> {
-        self.engine()
-            .withdraw_approval(&self.run_ref(), expected)
-            .await
+        let run = self.run_ref();
+        crate::visibility::read_run(&self.inner.reads(), &run).await?;
+        self.engine().withdraw_approval(&run, expected).await
     }
 
     /// Read the plan that owns this conversation run, including a blocking continuation.
     pub async fn dispatch(&self) -> Result<Option<crate::DispatchHandle>> {
+        let row = crate::visibility::read_run(&self.inner.reads(), &self.run_ref()).await?;
         let Some(thread) = self.conversation_id() else {
             return Ok(None);
         };
-        let row = crate::visibility::read_run(&self.inner.reads(), &self.run_ref()).await?;
         let Some(id) = row.request.dispatch_id else {
             return Ok(None);
         };
@@ -143,8 +157,7 @@ impl RunHandle {
                 "`RunHandle::messages` reads a standalone run's own messages; a conversation's are read with `stored_messages`",
             ));
         }
-        let record = store
-            .run(run)
+        let record = crate::visibility::load_record(store, run)
             .await?
             .ok_or_else(|| Error::run_not_found(&run.scope, &run.run_id))?;
         let messages = store
@@ -177,6 +190,8 @@ impl RunHandle {
 
     /// Continuations and dispatch membership in this handle's scope.
     pub async fn relations(&self) -> Result<crate::RunRelations> {
+        self.scope.validate()?;
+        self.run_id.validate()?;
         let links = crate::RunRelations::load(self.inner.store.as_ref(), &self.scope).await?;
         links.require(&self.run_id)?;
         Ok(links)
@@ -223,8 +238,7 @@ impl RunHandle {
 
 async fn observe(inner: &Inner, current: &RunRef) -> Result<Read> {
     let store = &inner.reads();
-    let record = store
-        .run(current)
+    let record = crate::visibility::load_record(store, current)
         .await?
         .ok_or_else(|| Error::run_not_found(&current.scope, &current.run_id))?;
     let state = follow(store, &record, inner.delegated_approvals).await?;

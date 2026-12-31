@@ -1,7 +1,7 @@
 //! A tool can be selected by name from the same registration in both construction paths.
 use serde_json::json;
 use stonetread::{
-    Outcome, RunStatus, ToolInvocation, ToolsetPolicy,
+    Outcome, PermissionMode, RunStatus, ToolInvocation, ToolsetPolicy,
     definition::{AgentStore, MemoryAgents},
     prelude::*,
     testing::{ScriptedProvider, ScriptedToolset},
@@ -63,11 +63,32 @@ fn registration_and_inventory_preserve_host_restrictions() -> anyhow::Result<()>
         .skill(label_skill())
         .build()?;
     let inv = catalog.inventory();
-    assert!(!inv.to_string().contains("private-id"));
-    assert_eq!(inv["tools"][0]["skill_only"], false);
-    assert_eq!(inv["tools"][1]["skill_only"], true);
-    assert_eq!(inv["toolsets"][0]["skill_only"], true);
-    assert_eq!(inv["toolsets"][1]["skill_only"], true);
+    assert!(!inv.tools[0].skill_only);
+    assert_eq!(
+        inv.tools[0].members[0].permission,
+        Some(PermissionMode::Open)
+    );
+    assert!(inv.tools[1].skill_only);
+    assert!(inv.toolsets.iter().all(|set| set.skill_only));
+    assert!(inv.toolsets[0].policy.is_some());
+    assert_eq!(
+        inv.skills[0].tools,
+        ["labels__format", "edition", "books__lookup"]
+    );
+    let wire = serde_json::to_value(&inv)?;
+    let text = wire.to_string();
+    assert!(!text.contains("private-id"));
+    assert!(!text.contains("Check the text."));
+    assert_eq!(wire["tools"][0]["members"][0]["permission"], "Open");
+    assert_eq!(wire["toolsets"][0]["policy"]["open"], json!(["lookup"]));
+    assert_eq!(
+        wire["toolsets"][1],
+        json!({"name":"events","connector":true,"skill_only":true})
+    );
+    assert_eq!(
+        wire["models"]["desk"],
+        json!({"provider":"scripted","name":"labels"})
+    );
     for select in [
         "tools: [labels]",
         "toolsets: [books]",
@@ -140,11 +161,15 @@ async fn fixed_and_declarative_agents_keep_defaults_and_share_exact_references()
     let spec = AgentSpec::from_yaml(
         "key: desk\nmodel: desk\ninstructions: Check.\ntools: [edition]\nskills: [issue]",
     )?;
-    roles.create(rt.check_agent(spec).await?, &by).await?;
+    roles
+        .create(rt.validator()?.check(spec).await?, &by)
+        .await?;
     let preloaded = AgentSpec::from_yaml(
         "key: ready\nmodel: desk\ninstructions: Check.\ntools: [edition]\nskills: [{use: issue, preload: true}]",
     )?;
-    roles.create(rt.check_agent(preloaded).await?, &by).await?;
+    roles
+        .create(rt.validator()?.check(preloaded).await?, &by)
+        .await?;
     for (key, pick, active) in [
         ("fixed", false, false),
         ("desk", false, false),

@@ -19,6 +19,7 @@ mod app;
 mod support;
 
 use std::time::Duration;
+use stonetread::agui;
 
 use serde_json::json;
 use stonetread::ToolCallStatus;
@@ -32,7 +33,7 @@ use support::{calls, questions, request_text, wait_idle, wait_until, within};
 
 #[rustfmt::skip]
 async fn tools_block_2(runtime: &Runtime, thread: ThreadId) -> stonetread::Result<()> {
-    let snapshot = runtime.snapshot(&thread).await?;
+    let snapshot = agui::snapshot(runtime, &thread).await?;
     for q in snapshot.pending_questions.iter().filter(|q| q.kind == QuestionKind::Retry) {
         // 은행을 보고 이미 나갔으면 다시 보내지 않는다.
         runtime.answer(&thread, [Answer::reject(&q.id).reason("이미 보냈다")], &Author::user("1")).await?;
@@ -472,7 +473,10 @@ async fn remember_on_send_mail_is_remember_not_offered() -> stonetread::Result<(
         .await;
     assert_eq!(refused.unwrap_err().code(), ErrorCode::RememberNotOffered);
     assert_eq!(
-        s.runtime.snapshot(&thread).await?.pending_questions.len(),
+        agui::snapshot(&s.runtime, &thread)
+            .await?
+            .pending_questions
+            .len(),
         1
     );
     s.end().await;
@@ -508,7 +512,7 @@ async fn a_retry_question_is_answered_no_and_the_call_stays_unknown() -> stonetr
     a.clock.advance(Duration::from_secs(17));
     b.test_control().tick_sweep().await;
     wait_until("the retry question", || async {
-        b.snapshot(&thread)
+        agui::snapshot(&b, &thread)
             .await
             .unwrap()
             .pending_questions
@@ -589,7 +593,7 @@ async fn ask_user_without_waiting_goes_on() -> stonetread::Result<()> {
         result.outcome
     );
     assert_eq!(result.text(), "우선 준비하겠습니다");
-    let pending = s.runtime.snapshot(&thread).await?.pending_questions;
+    let pending = agui::snapshot(&s.runtime, &thread).await?.pending_questions;
     assert_eq!(pending.len(), 1);
     assert!(!pending[0].blocking);
     s.end().await;
@@ -646,7 +650,7 @@ async fn plan_release_posts_a_question_and_the_run_goes_on() -> stonetread::Resu
 
     let call = calls(&s.store, &thread).await.remove(0);
     let question = format!("{}:q1", call.tool_call_id);
-    let pending = s.runtime.snapshot(&thread).await?.pending_questions;
+    let pending = agui::snapshot(&s.runtime, &thread).await?.pending_questions;
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].id, question.as_str());
     assert_eq!(pending[0].choices, ["보낸다", "보내지 않는다"]);

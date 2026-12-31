@@ -1,8 +1,7 @@
 """Python runtime, run handles, and event subscriptions.
 
 Run operations are coroutines, so `asyncio.create_task(runtime.run(..))` works.
-`subscribe`, `subscribe_run_text`, `subscribe_task`, `sse` and `watch` schedule registration
-and return async iterators.
+For AG-UI subscriptions and responses use `stonetread.agui`.
 """
 
 from __future__ import annotations
@@ -29,12 +28,16 @@ from . import _native
 from ._native import (
     MAX_OUTPUT_PAGE_SCAN, Answer, DispatchHandle, NativeRuntime, OutputSpeed, RunHandle, TaskHandle,
 )
-from ._records import AguiRunOptions, Author, DispatchPlan, RunRef, RunSnapshot, ThreadSnapshot
+from ._records import Author, DispatchPlan, RunRef
+
+Seconds = int | float | timedelta
 
 if TYPE_CHECKING:
+    from typing import TypedDict, Unpack
+
     from ._definitions import AgentSource, AgentLayer
     from ._resources import AgentResources
-    from ._native import AgentSpec, StoredAgent, CheckedAgent, AgentCatalog
+    from ._native import StoredAgent, AgentValidator, AgentCatalog
     from ._native import Agent, ContextPolicy, MemoryStore, MysqlStore, ToolContext, ToolConnection, ToolTarget
     from ._records import (
         AcceptedMessage,
@@ -45,37 +48,35 @@ if TYPE_CHECKING:
         FinishedRun,
         FinishedTask,
         RunStart,
-        Frame,
         Grant,
         Message,
         PendingQuestion,
-        Received,
         RunSummary,
-        RunTextCursor,
-        RunTextEvent,
         StoredMessage,
         SubagentRun,
         TaskSnapshot,
         ThreadActivity,
-        ThreadUpdated,
         ThreadUsage,
         WorkerStatus,
         ToolCall,
     )
     from ._native import Collaboration, Gemini, PermissionDecision, OpenAiCompatible, ScriptedProvider
 
-__all__ = ["SSE_HEADERS", "Runtime", "Stream", "WorkerSettings", "ExecutionLimits"]
+    class _TaskKeywords(TypedDict, total=False):
+        """Shared keywords. Only a private instruction accepts request_id and reply_to."""
+
+        inherit_context: bool
+        publish_result: bool
+        refuse_questions: bool
+        reuse_thread_grants: bool
+        skills: Sequence[str]
+        task_timeout: Seconds | None
+        subtree_limits: Mapping[str, Collaboration] | None
+
+__all__ = ["Runtime", "Stream", "WorkerSettings", "ExecutionLimits"]
 
 log = logging.getLogger("stonetread")
 
-SSE_HEADERS: Mapping[str, str] = MappingProxyType(
-    {"cache-control": "no-cache, no-store, no-transform", "x-accel-buffering": "no"}
-)
-"""The headers the Rust SSE response sends besides the media type, for
-`StreamingResponse(await runtime.sse(..).open(), media_type="text/event-stream", headers=SSE_HEADERS)`: they keep
-proxies from buffering the stream."""
-
-Seconds = int | float | timedelta
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class WorkerSettings:
@@ -413,34 +414,6 @@ class Stream[_Item]:
                 self._closing.add_done_callback(_observe_failure)
         if self._closing is not None:
             await _stream_result(self._closing)
-
-
-class ResponseStream(Stream["Frame"]):
-    """The open frame subscription returned by Runtime.respond."""
-
-    def __init__(self, native: _native.ResponseSubscription) -> None:
-        super().__init__(native.next_frame, native.close)
-        self._sse: Callable[[], Awaitable[bytes]] | None = native.next_sse
-
-    def as_sse(self) -> Stream[bytes]:
-        """Transfer this subscription to an SSE reader before the first frame is read."""
-        self._check_owner()
-        if self._started or self._closed or self._close_native is None or self._sse is None:
-            raise RuntimeError("choose SSE before reading or closing the response")
-        reader = Stream(self._sse, self._close_native)
-        self._read = self._sse = self._close_native = None
-        self._closed = True
-        return reader
-
-    async def __anext__(self) -> Frame:
-        self._check_owner()
-        self._sse = None
-        return await super().__anext__()
-
-    async def aclose(self) -> None:
-        self._check_owner()
-        self._sse = None
-        await super().aclose()
 
 
 class _Resolver(Protocol):
@@ -819,36 +792,6 @@ class Runtime:
 
     # ---- methods ----
 
-    async def respond(self, thread: str, agent: str, request: Mapping[str, Any] | bytes | str, *, by: str, after: int | None = None) -> ResponseStream:
-        """Use the request stream for AG-UI 1.0 without a cursor and the thread stream otherwise."""
-        body = dict(request) if isinstance(request, Mapping) else request
-        native = await self._rt().respond(thread, agent, body, by, after)
-        return ResponseStream(native)
-
-    async def respond_with(
-        self, thread: str, agent: str, request: Mapping[str, Any] | bytes | str, *,
-        by: str, after: int | None = None, options: AguiRunOptions = AguiRunOptions(),
-    ) -> ResponseStream:
-        """Track the submission as in accept_agui_with and open the stream selected by respond.
-
-        Reuse the same threadId, runId, input and options on retry, even when
-        resuming the conversation from the last applied event sequence in after.
-        """
-        if not isinstance(options, AguiRunOptions):
-            raise TypeError("options must be an AguiRunOptions")
-        body = dict(request) if isinstance(request, Mapping) else request
-        native = await self._rt().respond_with(
-            thread, agent, body, by, after, skills=options.skills,
-            output_speed=options.output_speed, starts_after=options.starts_after,
-        )
-        return ResponseStream(native)
-
-    async def respond_run(self, thread: str, agent: str, request: Mapping[str, Any] | bytes | str, *, by: str) -> ResponseStream:
-        """Stream this request's runId. Reuse the same IDs and body to replay a committed request."""
-        body = dict(request) if isinstance(request, Mapping) else request
-        native = await self._rt().respond(thread, agent, body, by, stream="run")
-        return ResponseStream(native)
-
     async def worker_status(self) -> WorkerStatus:
         """Read ownership, write progress and the undelivered observer count."""
         return await self._rt().worker_status()
@@ -857,12 +800,6 @@ class Runtime:
         """True while the worker can execute runs and deliver events."""
         return self._state == _Lifecycle.STARTED and self._native is not None and self._native.is_ready()
 
-    async def respond_thread(self, thread: str, agent: str, request: Mapping[str, Any] | bytes | str, *, by: str, after: int | None = None) -> ResponseStream:
-        """Accept the request and stream the whole conversation through idle."""
-        body = dict(request) if isinstance(request, Mapping) else request
-        native = await self._rt().respond(thread, agent, body, by, after, stream="thread")
-        return ResponseStream(native)
-
     async def prune_history(self, *, inactive_grants_before: datetime | None = None, completed_model_calls_before: datetime | None = None, max_rows: int = 1000) -> int:
         """Remove up to max_rows unreferenced grants and settled model calls, returning their count."""
         return await self._rt().prune_history(inactive_grants_before, completed_model_calls_before, max_rows)
@@ -870,42 +807,6 @@ class Runtime:
     async def purge_standalone(self, root: str, *, finished_before: datetime, max_rows: int = 1000) -> bool:
         """Remove one batch from a completed standalone execution; True means more rows remain."""
         return await self._rt().purge_standalone(root, finished_before, max_rows)
-
-    async def receive(self, thread: str, request: Mapping[str, Any] | bytes | str, *, by: str) -> Received:
-        """Takes one AG-UI request whole: the answers of `resume`, client tool results and the
-        person's new messages, with `by` as their author, all or nothing; queues the runs the
-        answers and results carry on. `request` is the request as a dict, or the body as
-        `bytes` or `str` (`await request.body()`, which also reads a body sent without a JSON
-        `Content-Type`). Which agent answers the new messages is the application's choice
-        (`received.messages`)."""
-        body = dict(request) if isinstance(request, Mapping) else request
-        result: Received = await self._rt().receive(thread, body, by)
-        return result
-
-    async def accept_agui(
-        self, thread: str, agent: str, request: Mapping[str, Any] | bytes | str, *, by: str,
-    ) -> None:
-        """Accept AG-UI input and reserve a single response atomically without opening a stream."""
-        body = dict(request) if isinstance(request, Mapping) else request
-        await self._rt().accept_agui(thread, agent, body, by)
-
-    async def accept_agui_with(
-        self, thread: str, agent: str, request: Mapping[str, Any] | bytes | str, *,
-        by: str, options: AguiRunOptions = AguiRunOptions(),
-    ) -> list[str]:
-        """Commit AG-UI input and return its reserved run IDs without opening a stream.
-
-        The request threadId must match thread. Reuse the same runId, input IDs and
-        options on a retry. Options apply to new ordinary messages. An answer alone
-        continues the original run with its own settings.
-        """
-        if not isinstance(options, AguiRunOptions):
-            raise TypeError("options must be an AguiRunOptions")
-        body = dict(request) if isinstance(request, Mapping) else request
-        return await self._rt().accept_agui_with(
-            thread, agent, body, by, skills=options.skills,
-            output_speed=options.output_speed, starts_after=options.starts_after,
-        )
 
     async def accept_message(
         self, thread: str, agent: str, message: ExternalMessage, *, by: str,
@@ -926,24 +827,19 @@ class Runtime:
     @overload
     async def start_task(
         self, thread: str, agent: str, instruction: str, *, by: str | Author, request_id: str,
-        inherit_context: bool = False, publish_result: bool = False, reply_to: int | None = None,
-        refuse_questions: bool = False, reuse_thread_grants: bool = False,
-        skills: Sequence[str] = (), task_timeout: Seconds | None = None,
-        subtree_limits: Mapping[str, Collaboration] | None = None,
+        reply_to: int | None = None, **options: Unpack[_TaskKeywords],
     ) -> TaskHandle: ...
 
     @overload
     async def start_task(
         self, thread: str, agent: str, instruction: Message, *, by: str | Author,
-        inherit_context: bool = False, publish_result: bool = False,
-        refuse_questions: bool = False, reuse_thread_grants: bool = False,
-        skills: Sequence[str] = (), task_timeout: Seconds | None = None,
-        subtree_limits: Mapping[str, Collaboration] | None = None,
+        **options: Unpack[_TaskKeywords],
     ) -> TaskHandle: ...
 
     async def start_task(
-        self, thread: str, agent: str, instruction: str | Message, *, by: str | Author, request_id: str | None = None,
-        inherit_context: bool = False, publish_result: bool = False, reply_to: int | None = None,
+        self, thread: str, agent: str, instruction: str | Message, *, by: str | Author,
+        request_id: str | None = None, reply_to: int | None = None,
+        inherit_context: bool = False, publish_result: bool = False,
         refuse_questions: bool = False, reuse_thread_grants: bool = False,
         skills: Sequence[str] = (), task_timeout: Seconds | None = None,
         subtree_limits: Mapping[str, Collaboration] | None = None,
@@ -967,8 +863,8 @@ class Runtime:
         waits and approvals. operation_timeout still bounds actual execution.
         """
         return await self._rt().start_task(
-            thread, agent, instruction, by, request_id,
-            inherit_context=inherit_context, publish_result=publish_result, reply_to=reply_to,
+            thread, agent, instruction, by, request_id, reply_to,
+            inherit_context=inherit_context, publish_result=publish_result,
             refuse_questions=refuse_questions, reuse_thread_grants=reuse_thread_grants,
             skills=skills, task_timeout=task_timeout,
             subtree_limits=None if subtree_limits is None else dict(subtree_limits),
@@ -1003,39 +899,6 @@ class Runtime:
         """Read the tasks and subtasks in a conversation the application has authorized."""
         return await self._rt().tasks(thread)
 
-    def subscribe_run_text(
-        self, thread: str, run_id: str, *, by: str, after: RunTextCursor | None = None,
-    ) -> Stream[RunTextEvent]:
-        """Read text from one existing run, including work in progress.
-
-        Authenticate the requester and check access to the conversation before opening.
-        A draft can precede a tool call. Check disclosure before forwarding it.
-        Resume with the last applied cursor for this run. An unknown run or an
-        expired cursor raises InvalidArgumentError on open. A finished event ends
-        the stream, including on interruption or merge. A continuation has its own ID.
-        Cancelling a read keeps the next item. Closing the stream leaves the run active.
-        """
-        native = self._rt()
-        self._check_streams()
-        source, opening = native.subscribe_run_text(thread, run_id, by, after)
-        return Stream(source.next_event, source.close, opening)
-
-    def subscribe_task(
-        self, thread: str, task_id: str, *, by: str, after: int | None = None,
-    ) -> Stream[Frame]:
-        """Follow one requester's private task events across turns.
-
-        Authenticate by and authorize the conversation first. Replays retained frames by
-        default. Resume with the last applied frame's seq for that task. An expired or
-        future cursor raises InvalidArgumentError. Inspect `task.usage(by=...)` for the final status.
-        Frames can contain private reasoning and tool payloads. Filter before displaying.
-        Closing this stream leaves the task running.
-        """
-        native = self._rt()
-        self._check_streams()
-        source, opening = native.subscribe_task(thread, task_id, by, after)
-        return Stream(source.next_frame, source.close, opening)
-
     async def watch_tasks(self, thread: str, *, by: str) -> AsyncGenerator[list[TaskSnapshot], None]:
         """Yield the requester's current tasks, then changed snapshots.
 
@@ -1064,16 +927,6 @@ class Runtime:
             raise TypeError("plan must be a DispatchPlan")
         return await self._rt().dispatch(thread, message, plan)
 
-    async def dispatch_agui(
-        self, thread: str, request: Mapping[str, Any] | bytes | str, *, by: str,
-        plans: Mapping[str, DispatchPlan],
-    ) -> list[DispatchHandle]:
-        """Reserve one plan per new message ID and continue replies in the same commit."""
-        body = dict(request) if isinstance(request, Mapping) else request
-        if not all(isinstance(plan, DispatchPlan) for plan in plans.values()):
-            raise TypeError("plans must map message IDs to DispatchPlan objects")
-        return await self._rt().dispatch_agui(thread, body, by, dict(plans))
-
     async def dispatch_handle(self, thread: str, message_id: str) -> DispatchHandle:
         """Read the existing plan without adding messages or scheduling any work."""
         return await self._rt().dispatch_handle(thread, message_id)
@@ -1087,21 +940,21 @@ class Runtime:
         """Read a definition under the runtime hook timeout. The host authorizes this read."""
         return await self._rt().lookup_agent(key)
 
-    async def check_agent(self, spec: AgentSpec) -> CheckedAgent:
-        """Validate a definition, including registered providers and subagents.
+    async def validator(self) -> AgentValidator:
+        """Reuse this configuration to validate one or many publishable definitions.
 
-        Before startup, use the same definition settings without opening a store,
-        starting workers or installing signal handlers. A configured source may
-        be queried for candidate definitions.
+        Before startup, validation needs no store or worker. Callbacks for this
+        validator run on each caller's event loop. A running worker instead
+        supplies its existing source and registrations for its lifetime.
         """
         if self._state != _Lifecycle.NEW:
-            return await self._rt().check_agent(spec)
+            return self._rt().validator()
         config = {key: value for key, value in self._config.items() if key not in (
             "worker", "store", "observers", "task_observers", "retired_observers",
         )}
         claim = _native._claim_home_loop(contextvars.copy_context())
         try:
-            return await _native._check_definition(config, weakref.ref(self), claim, spec)
+            return await _native.build_validator(config, weakref.ref(self), claim)
         finally:
             _native._release_home_loop(claim)
 
@@ -1198,15 +1051,16 @@ class Runtime:
         handles: list[RunHandle] = await self._rt().submit_tool_results(thread, results)
         return handles
 
-    async def run_handle(self, run: RunRef) -> RunHandle:
-        """Reattach to the exact stored run, even across restarts.
+    def run_handle(self, run: RunRef) -> RunHandle:
+        """Reattach by address without reading storage. The handle's status is None.
 
-        Save `run.run_ref`. For a new address use `RunRef(thread, id)` or
-        `RunRef(None, id)`. Preserve root_run_id for an independent continuation.
+        Save `run.run_ref`, including root_run_id for an independent continuation.
+        Use `await handle.current_status()` for this run or `await handle.progress(by=user)`
+        for the authorized request and its continuations. The first read checks existence.
         """
         if not isinstance(run, RunRef):
             raise TypeError("run_handle() requires a RunRef")
-        return await self._rt().run_handle(run)
+        return self._rt().run_handle(run)
 
     async def cancel_foreground(self, thread: str) -> None:
         """Stop conversation runs while independent background tasks keep working."""
@@ -1216,63 +1070,9 @@ class Runtime:
         """Stops every running and queued run of the thread."""
         await self._rt().cancel_thread(thread)
 
-    def subscribe(
-        self,
-        thread: str,
-        *,
-        after: int | None = None,
-        beginning: bool = False,
-        until_idle: bool = False,
-    ) -> Stream[Frame]:
-        """The thread's events, as `Frame`s, from the current state (the default), from after the
-        event `after`, or from the beginning. `until_idle=True` ends it when the thread is idle.
-        Registration starts at this call. Await `stream.open()` to wait for it, or use `async for`.
-        Closing or dropping the stream releases the subscription."""
-        if after is not None and beginning:
-            raise TypeError("subscribe() takes after= or beginning=True, not both")
-        native = self._rt()
-        self._check_streams()
-        source, opening = native.subscribe(thread, after, beginning, until_idle)
-        return Stream(source.next_frame, source.close, opening)
-
-    def sse(
-        self,
-        thread: str,
-        *,
-        after: int | None = None,
-        beginning: bool = False,
-        until_idle: bool = False,
-    ) -> Stream[bytes]:
-        """The same events as SSE bytes, with a keep-alive comment after 15 s of silence.
-        Await `runtime.sse(...).open()` to surface registration errors before sending headers."""
-        if after is not None and beginning:
-            raise TypeError("sse() takes after= or beginning=True, not both")
-        native = self._rt()
-        self._check_streams()
-        source, opening = native.subscribe(thread, after, beginning, until_idle)
-        return Stream(source.next_sse, source.close, opening)
-
-    def watch(self, threads: Sequence[str]) -> Stream[ThreadUpdated]:
-        """Watch each thread from its current head. A deletion is its final update.
-        The watch stays open until closed, dropped, or the runtime shuts down."""
-        _list(threads, "threads", "str")
-        native = self._rt()
-        self._check_streams()
-        source, opening = native.watch(threads)
-        return Stream(source.next_update, source.close, opening)
-
     async def thread_exists(self, thread: str) -> bool:
         """Return whether this conversation exists and has not been deleted."""
         return await self._rt().thread_exists(thread)
-
-    async def run_snapshot(self, thread: str, run_id: str) -> RunSnapshot:
-        """Read a conversation run and its pending questions without waiting."""
-        return await self._rt().run_snapshot(thread, run_id)
-
-    async def snapshot(self, thread: str) -> ThreadSnapshot:
-        """The visible conversation with AG-UI keys `threadId`, `messages`, `pendingQuestions`
-        and optional `state`."""
-        return await self._rt().snapshot(thread)
 
     async def subagent_runs(self, thread: str) -> list[SubagentRun]:
         """Return all delegate_task assignments in this conversation, oldest first."""

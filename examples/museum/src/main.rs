@@ -113,7 +113,6 @@ async fn main() -> stonetread::Result<()> {
     assert!(
         first
             .run_handle(&handle.run_ref())
-            .await?
             .messages()
             .await
             .is_err()
@@ -127,14 +126,12 @@ async fn main() -> stonetread::Result<()> {
     assert!(
         runtime
             .run_handle(&pending.run)
-            .await?
             .answer([Answer::approve(&question.id)], &by)
             .await
             .is_err()
     );
     runtime
         .run_handle(&pending.run)
-        .await?
         .answer([Answer::approve(question.id)], &curator)
         .await?
         .wait()
@@ -149,7 +146,6 @@ async fn main() -> stonetread::Result<()> {
     collection.record.lock().unwrap().0 = 2;
     runtime
         .run_handle(&pending.run)
-        .await?
         .answer(
             [Answer::approve(
                 pending.question.expect("pending edition").id,

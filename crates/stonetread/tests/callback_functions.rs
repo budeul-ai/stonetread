@@ -32,7 +32,7 @@ async fn resolve(start: &RunStart) -> Result<Agent, ResolveError> {
 
 async fn observe(rt: &Runtime, run: &FinishedRun) -> Result<(), ObserverError> {
     tokio::task::yield_now().await;
-    let record = rt.run_handle(&RunRef::new(&run.scope, &run.run_id)).await?;
+    let record = rt.run_handle(&RunRef::new(&run.scope, &run.run_id));
     assert_eq!(record.wait().await?.text(), run.text());
     Ok(())
 }

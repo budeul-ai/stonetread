@@ -8,6 +8,7 @@ use std::{
     },
     time::Duration,
 };
+use stonetread::agui;
 use stonetread::prelude::*;
 use stonetread::testing::{Pause, Reply, ScriptedProvider, ScriptedToolset};
 use stonetread::{
@@ -182,13 +183,11 @@ async fn check_recovered(
     encoded: &str,
 ) -> anyhow::Result<()> {
     let old: ToolResultRef = serde_json::from_str(encoded)?;
-    let original = restored.run_handle(&old.run).await?;
-    let carrier = restored
-        .run_handle(&RunRef::new(
-            &old.run.scope,
-            old.result_run_id.clone().unwrap(),
-        ))
-        .await?;
+    let original = restored.run_handle(&old.run);
+    let carrier = restored.run_handle(&RunRef::new(
+        &old.run.scope,
+        old.result_run_id.clone().unwrap(),
+    ));
     assert!(carrier.tool_call(&yes.tool_call_id).await?.is_none());
     assert!(old.resolve(&carrier, Some(owner)).await?.is_none());
     let exact = old.resolve(&original, Some(owner)).await?.unwrap();
@@ -267,7 +266,7 @@ async fn unknown_is_not_a_successful_response() -> anyhow::Result<()> {
     let owner = Author::user("desk-user");
     let task = rt
         .start_task(TaskRequest::new(
-            &ThreadId::generate(),
+            ThreadId::generate(),
             "desk",
             &owner,
             "lost",
@@ -286,7 +285,7 @@ async fn unknown_is_not_a_successful_response() -> anyhow::Result<()> {
         Some(stonetread::ToolTarget::new("library", "north")?)
     );
     let address = RunRef::standalone_child(task.snapshot().await?.instance_id, entry.run_id);
-    let run = rt.run_handle(&address).await?;
+    let run = rt.run_handle(&address);
     let metadata = run.tool_call(&entry.tool_call_id).await?.unwrap();
     assert_eq!(metadata.reason, entry.reason);
     assert!(
@@ -666,7 +665,7 @@ async fn changed_source_or_unrelated_turn_never_resolves_a_saved_pointer() -> an
         .await?
         .wait()
         .await?;
-    let public = rt.run_snapshot(&thread, &first.run_id).await?;
+    let public = agui::run_snapshot(&rt, &thread, &first.run_id).await?;
     assert_redacted(&serde_json::to_string(&public)?);
     let call = public.tool_calls[0].tool_call_id.clone();
     let result = first.tool_result(&call, Some(&owner)).await?.unwrap();
@@ -695,7 +694,10 @@ async fn changed_source_or_unrelated_turn_never_resolves_a_saved_pointer() -> an
         saved.resolve(&first, Some(&owner)).await?.unwrap().content,
         OUTPUT
     );
-    assert_eq!(rt.run_snapshot(&thread, &first.run_id).await?, public);
+    assert_eq!(
+        agui::run_snapshot(&rt, &thread, &first.run_id).await?,
+        public
+    );
     rt.delete_thread(&thread).await?;
     assert!(!matches!(
         saved.resolve(&first, Some(&owner)).await,

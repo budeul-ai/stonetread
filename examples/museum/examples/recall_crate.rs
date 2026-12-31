@@ -6,7 +6,6 @@ use std::sync::{
 };
 use stonetread::prelude::*;
 use stonetread::testing::{Reply, ScriptedProvider};
-use stonetread::{TaskStatus, ToolEffect};
 
 async fn desk(
     store: MemoryStore,

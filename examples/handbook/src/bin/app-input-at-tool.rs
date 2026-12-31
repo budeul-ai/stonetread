@@ -1,9 +1,6 @@
 use serde_json::json;
 use std::time::Duration;
-use stonetread::Outcome;
-use stonetread::prelude::*;
-use stonetread::testing::ScriptedProvider;
-use stonetread::tools;
+use stonetread::{agui, prelude::*, testing::ScriptedProvider, tools};
 
 #[derive(Clone)]
 struct Hold {
@@ -66,34 +63,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .build()?,
         )
         .data(building.clone())
-        .worker(stonetread::WorkerSettings {
+        .worker(WorkerSettings {
             flush_interval: Duration::from_millis(1),
-            ..stonetread::WorkerSettings::default()
+            ..WorkerSettings::default()
         })
         .build()
         .await?;
     let thread = ThreadId::generate();
     let me = Author::user("1");
 
+    let message = Message::user("릴리스 준비해서 배포해 줘").author(me.clone());
     let run = runtime
-        .run(
-            RunRequest::new(&thread, "deployer")
-                .message(Message::user("릴리스 준비해서 배포해 줘").author(me.clone())),
-        )
+        .run(RunRequest::new(&thread, "deployer").message(message))
         .await?;
 
     // 1. build()가 도는 중이다. 질문은 열려 있고 run은 끝나지 않았다.
     building.entered().await;
-    let question = runtime.snapshot(&thread).await?.pending_questions.remove(0);
+    let question = agui::snapshot(&runtime, &thread)
+        .await?
+        .pending_questions
+        .remove(0);
 
     // 2. 답한다. 새 run이 생기지 않고, 돌아오는 handle은 답을 읽을 run의 것이다.
-    let reader = runtime
-        .answer(
-            &thread,
-            [Answer::reply(&question.id, json!("스테이징부터"))],
-            &me,
-        )
-        .await?;
+    let reply = Answer::reply(&question.id, json!("스테이징부터"));
+    let reader = run.answer([reply], &me).await?;
     assert_eq!(reader.run_id, run.run_id);
     building.release();
 
@@ -107,7 +100,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .any(|m| m.text().contains("스테이징부터"))
     };
     assert!(!seen(1) && seen(2));
-    assert_eq!(runtime.snapshot(&thread).await?.pending_questions.len(), 0);
+    let pending = agui::snapshot(&runtime, &thread).await?.pending_questions;
+    assert!(pending.is_empty());
     provider.assert_done();
 
     runtime.shutdown().await;

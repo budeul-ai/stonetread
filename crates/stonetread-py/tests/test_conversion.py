@@ -11,6 +11,7 @@ from typing import Any
 import pytest
 
 from stonetread import (
+    agui,
     WorkerSettings,
     Agent,
     Answer,
@@ -233,10 +234,10 @@ async def test_receive_reads_a_body_given_as_bytes() -> None:
     }).encode()
     model = ScriptedProvider([])
     async with Runtime(store=MemoryStore(), model_providers=[model], agents=[Agent("a", model="scripted")], worker=WorkerSettings(flush_interval=0.001)) as rt:
-        received = await rt.receive("t-1", body, by=Author("user:1", name="지영"))
-        as_text = await rt.receive("t-1", body.decode(), by="user:1")
+        received = await agui.receive(rt, "t-1", body, by=Author("user:1", name="지영"))
+        as_text = await agui.receive(rt, "t-1", body.decode(), by="user:1")
         with pytest.raises(InvalidArgumentError):
-            await rt.receive("t-1", b"{ not json", by="user:1")
+            await agui.receive(rt, "t-1", b"{ not json", by="user:1")
     assert [m.text for m in received.messages] == ["안녕"]
     assert received.messages[0].author == "user:1"
     assert as_text.messages == []  # the same message id is stored once

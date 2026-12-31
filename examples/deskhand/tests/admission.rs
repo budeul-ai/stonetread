@@ -1,22 +1,16 @@
 //! Actual Deskhand HTTP requests on a temporary loopback port. Every test uses its
 //! own MemoryStore, app and model. No external services or model credentials.
 use std::time::Duration;
+use stonetread::agui;
 
 use deskhand::{
     server::{App, router},
     shop::Shop,
 };
 use serde_json::{Value, json};
-use stonetread::{
-    Outcome, RunStatus,
-    dispatch::{DispatchSnapshot, DispatchStatus, StepStatus},
-};
-use stonetread::{
-    Store,
-    prelude::*,
-    store::RunQuery,
-    testing::{Pause, Reply, ScriptedProvider},
-};
+use stonetread::dispatch::{DispatchSnapshot, DispatchStatus, StepStatus};
+use stonetread::testing::{Pause, Reply, ScriptedProvider};
+use stonetread::{prelude::*, store::RunQuery};
 
 /// Looks up the documents requested by the customer.
 #[tool(idempotent)]
@@ -50,9 +44,9 @@ impl Desk {
                     .build()?,
             )
             .agent(Agent::builder("ops").model("scripted:ops").build()?)
-            .worker(stonetread::WorkerSettings {
+            .worker(WorkerSettings {
                 flush_interval: Duration::from_millis(1),
-                ..stonetread::WorkerSettings::default()
+                ..WorkerSettings::default()
             })
             .build()
             .await?;
@@ -124,7 +118,7 @@ async fn old_mentions_do_not_redirect_new_messages_or_replay_a_plan() -> anyhow:
     let rows = desk.store.runs(&RunQuery::new(&desk.thread)).await?;
     assert_eq!(rows.len(), 1);
     assert!(rows[0].request.dispatch_id.is_none());
-    let handle = desk.runtime.run_handle(&rows[0].run_ref()).await?;
+    let handle = desk.runtime.run_handle(&rows[0].run_ref());
     tokio::time::timeout(Duration::from_secs(8), handle.wait()).await??;
     let history = json!([old, user("new", "help"), user("last", "@ops check")]);
     desk.submit(history.clone()).await?;
@@ -175,7 +169,9 @@ async fn ordered_plan_waits_for_the_screen_and_offers_only_the_allowed_tool() ->
     assert_eq!(blocked.status, DispatchStatus::WaitingInput);
     assert_eq!(blocked.steps[1].status, StepStatus::Pending);
     assert!(model.requests_for("ops").is_empty());
-    let pending = desk.runtime.snapshot(&desk.thread).await?.pending_questions;
+    let pending = agui::snapshot(&desk.runtime, &desk.thread)
+        .await?
+        .pending_questions;
     let call = pending[0].tool_call_id.as_ref().unwrap();
     desk.submit(json!([original,{"role":"tool","id":"answer","toolCallId":call,"content":"ok"}]))
         .await?;
@@ -245,7 +241,7 @@ async fn ordinary_followup_stays_in_the_mergeable_queue() -> anyhow::Result<()> 
     assert!(runs.iter().all(|r| r.request.dispatch_id.is_none()));
     pause.release();
     for row in runs {
-        let handle = desk.runtime.run_handle(&row.run_ref()).await?;
+        let handle = desk.runtime.run_handle(&row.run_ref());
         let result = tokio::time::timeout(Duration::from_secs(8), handle.wait()).await??;
         assert_eq!(result.outcome, Outcome::Succeeded);
     }

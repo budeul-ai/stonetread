@@ -32,15 +32,12 @@ async fn lookup_by_request(store: Shared, clock: ClockOffset) {
     let active = start(&first, &t).await;
     waiting(&active).await;
     let answered = first
-        .start_task(
-            stonetread::TaskRequest::for_message(
-                &t,
-                "quick",
-                &by,
-                Message::user("File this note").id("note-2"),
-            )
-            .options(TaskOptions::new()),
-        )
+        .start_task(TaskRequest::for_message(
+            &t,
+            "quick",
+            &by,
+            Message::user("File this note").id("note-2"),
+        ))
         .await
         .unwrap();
     assert_eq!(answered.wait().await.unwrap().status, TaskStatus::Completed);

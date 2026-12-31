@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-from stonetread import Agent, Message, Runtime, WorkerSettings
+from stonetread import Agent, Message, Runtime, WorkerSettings, agui
 from stonetread.agui import Frame
 from stonetread.errors import StoreFailedError
 from stonetread.store import MysqlStore
@@ -68,7 +68,7 @@ async def test_a_subscriber_on_another_runtime_gets_the_same_events(mysql_url: s
         seen_on_b: list[Frame] = []
 
         async def watch_b() -> None:
-            async for frame in b.subscribe("t1", until_idle=True):
+            async for frame in agui.subscribe(b, "t1", until_idle=True):
                 seen_on_b.append(frame)
 
         watching = asyncio.create_task(watch_b())
@@ -78,7 +78,7 @@ async def test_a_subscriber_on_another_runtime_gets_the_same_events(mysql_url: s
         await asyncio.wait_for(watching, 10)
 
         async def all_on_a() -> list[Frame]:
-            return [frame async for frame in a.subscribe("t1", beginning=True, until_idle=True)]
+            return [frame async for frame in agui.subscribe(a, "t1", beginning=True, until_idle=True)]
 
         seen_on_a = {frame.seq: frame.event for frame in await asyncio.wait_for(all_on_a(), 10) if frame.seq is not None}
 

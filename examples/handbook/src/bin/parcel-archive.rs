@@ -5,14 +5,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
 };
-use stonetread::{
-    Store,
-    definition::{AgentSource, AgentStore},
-    forward_store_methods,
-    prelude::*,
-    store::TeamStore,
-    testing::ScriptedProvider,
-};
+use stonetread::{forward_store_methods, prelude::*, store::TeamStore, testing::ScriptedProvider};
 
 // Ordinary forwarding does not opt wrappers into capabilities they cannot preserve.
 #[derive(Clone)]
@@ -80,15 +73,8 @@ async fn main() -> Result<()> {
     let checked = worker().build_validator().await?.check(draft).await?;
     publisher.create(checked, &Author::user("editor")).await?;
     let first = worker().build().await?;
-    let task = first
-        .start_task(TaskRequest::new(
-            &thread,
-            "desk",
-            &clerk,
-            "package-1",
-            "Label box-1",
-        ))
-        .await?;
+    let request = TaskRequest::new(&thread, "desk", &clerk, "package-1", "Label box-1");
+    let task = first.start_task(request).await?;
     let question = task
         .wait_for_questions(&clerk)
         .await?

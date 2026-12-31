@@ -70,8 +70,14 @@ async def main():
     )
     async with runtime(model) as rt:
         answer = st.Answer.approve(question.id, remember="thread")
-        resumed = await rt.answer("room", [answer], by=by)
+        attached = rt.run_handle(run.run_ref)
+        assert attached.status is None
+        resumed = await attached.answer([answer], by=by)
         assert (await resumed.wait()).text == "saved"
+        view = await attached.progress(by=by)
+        assert isinstance(view, st.RunProgress) and view.origin == run.run_ref
+        assert view.current.run_ref == resumed.run_ref and view.current.status == "succeeded"
+        assert view.usage.input_tokens > 0
         assert saved == ["spring"]
         reused = await rt.run("room", "writer", requested_by=by)
         assert (await reused.wait()).text == "reused"

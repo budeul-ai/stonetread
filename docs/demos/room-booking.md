@@ -47,8 +47,8 @@ Free-threaded CPython으로 실행하려면 설치 명령에 `uv sync --locked -
 | 위치 | 맡은 일 |
 | --- | --- |
 | [app.py](../../examples/room-booking/app.py)의 `lifespan` | FastAPI 앱의 수명 동안 Runtime을 한 개 유지한다. agent resolver가 thread별 대본을 사용하는 agent를 만들고, `Agent(toolsets=[booking], ...)`으로 `SkillToolset`을 붙인다. |
-| `POST /requests/{request_id}` | 신청 내용을 AG-UI 사용자 메시지로 바꾸고 `await runtime.respond(..., by=user)`로 접수한다. 열린 구독의 `as_sse()`를 HTTP 응답에 전달한다. |
-| `GET /requests/{request_id}` | `runtime.snapshot()`에서 열린 질문과 대화 이력을 읽고 실제 예약 상태를 함께 반환한다. 페이지를 새로 열면 URL에 있는 요청 ID로 다시 조회한다. |
+| `POST /requests/{request_id}` | 신청 내용을 AG-UI 사용자 메시지로 바꾸고 `await agui.respond(runtime, ..., by=user)`로 접수한다. 열린 구독의 `as_sse()`를 HTTP 응답에 전달한다. |
+| `GET /requests/{request_id}` | `agui.snapshot(runtime, thread)`에서 열린 질문과 대화 이력을 읽고 실제 예약 상태를 함께 반환한다. 페이지를 새로 열면 URL에 있는 요청 ID로 다시 조회한다. |
 | `POST /requests/{request_id}/decision` | `Answer.approve` 또는 `Answer.reject`를 `runtime.answer(..., by=user)`로 전달한다. `may_answer`가 시설 담당자인지 확인한다. 후속 run이 끝나면 결과를 반환한다. |
 | `reserve_room`과 `Office.reserve` | `@tool(approval=True, idempotent=True)`가 적용된 도구다. `ctx.thread_id`로 신청 내용을 읽고 `ctx.tool_call_id`를 예약과 함께 보관해 같은 도구 호출의 재시도를 처리한다. |
 

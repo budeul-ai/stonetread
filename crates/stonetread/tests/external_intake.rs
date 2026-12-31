@@ -1,6 +1,7 @@
 //! External deliveries use a source key; the framework generates the run and message IDs.
 mod support;
 
+use stonetread::agui;
 use stonetread::{ErrorCode, ExternalMessage};
 use stonetread::{
     IntoStore, Role, RunSummaryQuery,
@@ -263,9 +264,8 @@ async fn external_key_coexists_with_agui_request_and_history_keys() -> anyhow::R
         input
     };
     for text in ["web event", "displayed web history"] {
-        let mut subscription = runtime
-            .respond_run(&thread, "assistant", &web_request(text), &owner)
-            .await?;
+        let mut subscription =
+            agui::respond_run(&runtime, &thread, "assistant", &web_request(text), &owner).await?;
         within("web admission or replay", async {
             while let Some(frame) = subscription.next().await {
                 if let stonetread::agui::Event::RunError(error) = frame?.known_event() {

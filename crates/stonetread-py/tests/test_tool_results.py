@@ -86,7 +86,7 @@ async def test_task_results_follow_approval_and_survive_restart() -> None:
 
     async with asyncio.timeout(30), host() as rt:
         ref = pointer.run
-        original = await rt.run_handle(ref)
+        original = rt.run_handle(ref)
         await rt.archive_thread("library")
         saved = await pointer.resolve(original, by=owner)
         assert saved and saved.content == "private-bin"
@@ -158,7 +158,7 @@ async def test_dispatch_peers_are_not_continuation_ancestors() -> None:
                                 plan=DispatchPlan.start("shelf").then_on_success("desk"))
         a, b = (await job.wait()).steps
         assert a.run_id and b.run_id
-        links = await (await rt.run_handle(RunRef("library", a.run_id))).relations()
+        links = await rt.run_handle(RunRef("library", a.run_id)).relations()
         assert links.dispatch_id(a.run_id) == "hold"
         assert set(links.downstream([b.run_id])) == {a.run_id, b.run_id}
         assert links.ancestors(b.run_id) == [b.run_id]

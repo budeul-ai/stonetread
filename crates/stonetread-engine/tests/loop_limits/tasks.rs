@@ -6,7 +6,7 @@ use stonetread_core::{
     ToolCallStatus::{Denied, Succeeded},
     Usage,
 };
-use stonetread_engine::{TaskEvent, TaskHandle, TaskOptions};
+use stonetread_engine::{TaskEvent, TaskHandle};
 use stonetread_model_provider::scripted::{Pause, Reply, ScriptedProvider};
 
 fn wait_for_event() -> Reply {
@@ -67,7 +67,7 @@ async fn task_tool_limits_span_event_turns_on_another_worker(backend: Backend) {
         .a()
         .engine
         .start_task(stonetread_engine::TaskRequest::new(
-            &"limits".into(),
+            "limits",
             "lead",
             &person("sam"),
             "first",
@@ -135,7 +135,7 @@ async fn task_limits_share_one_history_read(backend: Backend) {
         .a()
         .engine
         .start_task(stonetread_engine::TaskRequest::new(
-            &"usage".into(),
+            "usage",
             "lead",
             &person("sam"),
             "aa",
@@ -194,13 +194,13 @@ async fn task_model_budget_counts_compaction_before_an_event_wait(backend: Backe
         .engine
         .start_task(
             stonetread_engine::TaskRequest::new(
-                &"compact".into(),
+                "compact",
                 "lead",
                 &person("sam"),
                 "compact",
                 "work",
             )
-            .options(TaskOptions::new().inherit_context(true)),
+            .inherit_context(true),
         )
         .await
         .unwrap();

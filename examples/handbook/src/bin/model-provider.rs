@@ -1,6 +1,4 @@
-use stonetread::prelude::*;
-use stonetread::{ModelParams, OpenAiCompatible};
-use stonetread::{ModelSpec, Outcome};
+use stonetread::{ModelParams, ModelSpec, OpenAiCompatible, prelude::*};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -25,8 +23,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .agent(writer)
         .build()
         .await?;
-    let request =
-        RunRequest::new("meeting-42", "writer").message(Message::user("금요일에 배포합니다."));
+    let request = RunRequest::new("meeting-42", "writer").message("금요일에 배포합니다.");
     let result = runtime.run(request).await?.wait().await?;
     runtime.shutdown().await;
     match result.outcome {

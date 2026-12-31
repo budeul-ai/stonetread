@@ -1,5 +1,4 @@
-use stonetread::prelude::*;
-use stonetread::testing::ScriptedProvider;
+use stonetread::{agui, prelude::*, testing::ScriptedProvider};
 
 #[tokio::main]
 async fn main() -> stonetread::Result<()> {
@@ -18,7 +17,7 @@ async fn main() -> stonetread::Result<()> {
     runtime.append(&thread, [note.clone()]).await?;
     runtime.append(&thread, [note]).await?;
     let saved = runtime.stored_messages(&thread).await?;
-    let screen = runtime.snapshot(&thread).await?;
+    let screen = agui::snapshot(&runtime, &thread).await?;
     assert_eq!(saved.len(), 1);
     assert_eq!(saved[0].id.as_str(), "note-7");
     assert_eq!(screen.messages.len(), 1);

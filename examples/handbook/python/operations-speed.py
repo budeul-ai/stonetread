@@ -1,6 +1,6 @@
 import asyncio
 
-from stonetread import Agent, MemoryStore, Message, OutputSpeed, Runtime, WorkerSettings
+from stonetread import Agent, MemoryStore, Message, OutputSpeed, Runtime, WorkerSettings, agui
 from stonetread.testing import ScriptedProvider, Text
 
 
@@ -20,7 +20,7 @@ async def main() -> None:
             )
             result = await run.wait()
             assert result.text == text, result.error
-            stream = runtime.subscribe(thread, beginning=True, until_idle=True)
+            stream = agui.subscribe(runtime, thread, beginning=True, until_idle=True)
             try:
                 pieces = [
                     len(frame.event["delta"])

@@ -12,8 +12,8 @@ from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
-from stonetread import PermissionDecision, Received, RunRef, Runtime, StoneTreadError, qwen_cloud
-from stonetread.agui import SSE_HEADERS, last_event_id
+from stonetread import PermissionDecision, RunRef, Runtime, StoneTreadError, qwen_cloud, agui
+from stonetread.agui import Received, SSE_HEADERS, last_event_id
 from stonetread.errors import (
     AnswerNotAllowedError,
     InvalidArgumentError,
@@ -74,7 +74,7 @@ async def receive(runtime: Runtime, thread: str, request: Request, me: User) -> 
     # handler를 부르기도 전에 422로 답한다. Rust의 agui::Input처럼 그런 본문도 읽는다.
     body = await request.body()
     try:
-        return await runtime.receive(thread, body, by=me.author)  # 확인한 사람. id와 이름
+        return await agui.receive(runtime, thread, body, by=me.author)  # 확인한 사람. id와 이름
     except AnswerNotAllowedError:
         raise HTTPException(403, "이 질문에 답할 수 없습니다")
     except RememberNotOfferedError:
@@ -92,7 +92,7 @@ async def run(thread: str, request: Request, after: int | None = None, me: User 
 
     # 클라이언트가 가진 위치에서 구독한다. after가 없으면 요청을 받기 전의 상태부터 보낸다.
     # until_idle은 응답이 이벤트를 읽기 시작할 때 적용된다.
-    stream = await runtime.sse(thread, after=after, until_idle=True).open()
+    stream = await agui.sse(runtime, thread, after=after, until_idle=True).open()
     try:
         # 질문의 답, 클라이언트 도구의 결과, 새 메시지를 통째로 받고 이어 갈 run을 줄에 세운다.
         received = await receive(runtime, thread, request, me)
@@ -132,14 +132,14 @@ async def events(
     if after is None:
         after = last_event_id(header_id)
     # until_idle을 주지 않는다. 열어 두어야 다른 화면이 나중에 시작한 run도 받는다.
-    return sse(await app.state.runtime.sse(thread, after=after).open())
+    return sse(await agui.sse(app.state.runtime, thread, after=after).open())
 
 
 @app.get("/threads/{thread}")
 async def history(thread: str, me: User = Depends(current_user)):
     """화면을 처음 열 때 읽는 것."""
     await app.state.db.require_member(thread, me)
-    return await app.state.runtime.snapshot(thread)  # Rust의 응답과 같은 camelCase JSON의 dict. 그대로 돌려준다
+    return await agui.snapshot(app.state.runtime, thread)  # Rust의 응답과 같은 camelCase JSON의 dict. 그대로 돌려준다
 
 
 @app.post("/threads/{thread}/stop")
@@ -153,5 +153,5 @@ async def run_status(thread: str, run_id: str, me: User = Depends(current_user))
     """run 하나의 지금 상태. run id만 가진 쪽(다시 연 페이지, 다른 pod의 일)이 읽는다."""
     await app.state.db.require_member(thread, me)
     # 이 프로세스가 시작하지 않은 run도 store에서 읽는다. 없는 run의 RunNotFoundError는 위의 처리기가 404로 바꾼다
-    run = await app.state.runtime.run_handle(RunRef(thread, run_id))
-    return run.status  # "running" 같은 문자열. 끝나기를 기다리려면 await run.wait()
+    run = app.state.runtime.run_handle(RunRef(thread, run_id))
+    return await run.current_status()  # "running" 같은 문자열. 끝나기를 기다리려면 await run.wait()

@@ -108,7 +108,7 @@ async fn the_sweep_loop_starts_what_could_not_start() {
         Some("pod-a")
     );
     let queued = h.a().engine.run(ask(&thread("t"), "a")).await.unwrap();
-    assert_eq!(queued.status, RunStatus::Queued);
+    assert_eq!(queued.status, Some(RunStatus::Queued));
     h.b().control.resume();
     h.wait_status(&queued.run_ref(), RunStatus::Succeeded).await;
     hold.release();

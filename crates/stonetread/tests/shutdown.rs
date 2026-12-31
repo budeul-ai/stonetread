@@ -10,13 +10,14 @@ mod support;
 use std::io;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use stonetread::agui;
 
 use serde_json::json;
 use stonetread::prelude::*;
 use stonetread::testing::{Pause, Reply, ScriptedProvider};
 use stonetread::{
-    ClientToolResult, ErrorCode, GrantQuery, Outcome, QuestionId, RunStatus, Subscribe,
-    Subscription, ToolCallId, shutdown_signal,
+    ClientToolResult, ErrorCode, GrantQuery, Outcome, QuestionId, RunStatus, ToolCallId,
+    agui::Subscribe, agui::Subscription, shutdown_signal,
 };
 use stonetread::{
     ClockOffset, GrantId, NewGrant, QuestionStatus, RunSummaryQuery, Store, agui::Frame,
@@ -86,7 +87,8 @@ impl io::Write for Writer {
 async fn shutting_down(runtime: &Runtime) {
     let thread = ThreadId::generate();
     wait_until("the shutdown to begin", || async {
-        let Ok(mut subscription) = runtime.subscribe(&thread, Subscribe::join()).await else {
+        let Ok(mut subscription) = agui::subscribe(runtime, &thread, Subscribe::join()).await
+        else {
             return true;
         };
         matches!(
@@ -317,17 +319,20 @@ async fn while_shutting_down_a_request_is_stored_and_not_started() -> stonetread
     // A new subscription or watch is `SHUT_DOWN` already.
     let other = ThreadId::generate();
     assert_eq!(
-        code_of(runtime.subscribe(&other, Subscribe::join()).await),
+        code_of(agui::subscribe(&runtime, &other, Subscribe::join()).await),
         ErrorCode::ShutDown
     );
-    assert_eq!(code_of(runtime.watch([other]).await), ErrorCode::ShutDown);
+    assert_eq!(
+        code_of(agui::watch(&runtime, [other]).await),
+        ErrorCode::ShutDown
+    );
 
     let thread = ThreadId::generate();
     let later = runtime
         .run(RunRequest::new(&thread, "assistant").message(user("둘")))
         .await
         .expect("a run is stored while shutting down");
-    assert_eq!(later.status, RunStatus::Queued);
+    assert_eq!(later.status, Some(RunStatus::Queued));
     runtime
         .append(&thread, [user("셋")])
         .await
@@ -338,8 +343,7 @@ async fn while_shutting_down_a_request_is_stored_and_not_started() -> stonetread
         json!([]),
         json!([]),
     );
-    runtime
-        .receive(&thread, &body, &Author::user("1"))
+    agui::receive(&runtime, &thread, &body, &Author::user("1"))
         .await
         .expect("a request is received while shutting down");
 
@@ -450,7 +454,7 @@ async fn after_shutdown_each_call_that_needs_the_engine_is_shut_down() -> stonet
         json!([]),
     );
     assert_eq!(
-        code_of(runtime.receive(&thread, &body, &me).await),
+        code_of(agui::receive(&runtime, &thread, &body, &me).await),
         shut_down,
         "receive"
     );
@@ -498,12 +502,12 @@ async fn after_shutdown_each_call_that_needs_the_engine_is_shut_down() -> stonet
         "delete_thread"
     );
     assert_eq!(
-        code_of(runtime.subscribe(&thread, Subscribe::join()).await),
+        code_of(agui::subscribe(&runtime, &thread, Subscribe::join()).await),
         shut_down,
         "subscribe"
     );
     assert_eq!(
-        code_of(runtime.watch([thread.clone()]).await),
+        code_of(agui::watch(&runtime, [thread.clone()]).await),
         shut_down,
         "watch"
     );
@@ -527,7 +531,7 @@ async fn after_shutdown_the_store_reads_still_work() -> stonetread::Result<()> {
         .await?;
     runtime.shutdown().await;
 
-    assert_eq!(runtime.snapshot(&thread).await?.messages.len(), 2);
+    assert_eq!(agui::snapshot(&runtime, &thread).await?.messages.len(), 2);
     assert_eq!(runtime.stored_messages(&thread).await?.len(), 2);
     assert!(runtime.last_event_seq(&thread).await? > 0);
     let summaries = runtime
@@ -669,7 +673,7 @@ async fn open_streams_say_closing_on_shutdown() -> stonetread::Result<()> {
             .await?
             .wait()
             .await?;
-        let mut between = runtime.subscribe(&idle, Subscribe::join()).await?;
+        let mut between = agui::subscribe(&runtime, &idle, Subscribe::join()).await?;
         let mut between_seen = drained(&mut between).await;
 
         let busy = ThreadId::generate();
@@ -677,7 +681,7 @@ async fn open_streams_say_closing_on_shutdown() -> stonetread::Result<()> {
             .run(RunRequest::new(&busy, "assistant").message(user("둘")))
             .await?;
         within("the model", held.entered()).await;
-        let mut inside = runtime.subscribe(&busy, Subscribe::join()).await?;
+        let mut inside = agui::subscribe(&runtime, &busy, Subscribe::join()).await?;
         let mut inside_seen = drained(&mut inside).await;
         let heads = (
             runtime.last_event_seq(&idle).await?,

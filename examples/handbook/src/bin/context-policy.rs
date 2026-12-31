@@ -1,7 +1,7 @@
-use stonetread::RunSummaryQuery;
-use stonetread::prelude::*;
-use stonetread::testing::ScriptedProvider;
-use stonetread::{Compaction, ContextPolicy, ModelSpec, SummaryPolicy};
+use stonetread::{
+    Compaction, ContextPolicy, ModelSpec, RunSummaryQuery, SummaryPolicy, agui, prelude::*,
+    testing::ScriptedProvider,
+};
 
 #[tokio::main]
 async fn main() -> stonetread::Result<()> {
@@ -26,7 +26,7 @@ async fn main() -> stonetread::Result<()> {
         (1..=15).map(|n| Message::user(format!("안건 {n} 검토를 마칩니다.")).author("user:editor"));
     runtime.append(&thread, notes).await?;
     let prompt = format!("{}배포 담당자는?", "배포 계획을 검토했습니다. ".repeat(20));
-    let request = RunRequest::new(&thread, "writer").message(Message::user(prompt));
+    let request = RunRequest::new(&thread, "writer").message(prompt);
     let result = runtime.run(request).await?.wait().await?;
     assert_eq!(result.text(), answer);
 
@@ -38,7 +38,7 @@ async fn main() -> stonetread::Result<()> {
             .iter()
             .any(|m| m.text().contains("첫 네 안건의 검토가 끝났습니다."))
     );
-    assert_eq!(runtime.snapshot(&thread).await?.messages.len(), 17);
+    assert_eq!(agui::snapshot(&runtime, &thread).await?.messages.len(), 17);
     let summaries = runtime
         .run_summaries(RunSummaryQuery::new().threads([&thread]))
         .await?;

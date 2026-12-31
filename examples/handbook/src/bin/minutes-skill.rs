@@ -1,7 +1,5 @@
 use serde_json::json;
-use stonetread::SkillToolset;
-use stonetread::prelude::*;
-use stonetread::testing::ScriptedProvider;
+use stonetread::{SkillToolset, prelude::*, testing::ScriptedProvider};
 
 /// 회의에서 결정한 내용을 회의록 한 줄로 만든다.
 #[tool(idempotent)]

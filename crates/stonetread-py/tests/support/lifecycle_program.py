@@ -173,7 +173,7 @@ def abandoned() -> None:
         successor = ScriptedProvider([Text("taken over")])
         async with Runtime(store=store, agents=[agent], model_providers=[successor],
                            worker=WorkerSettings(name="successor", flush_interval=0.01), handle_signals=False) as next_rt:
-            adopted = await next_rt.run_handle(handle.run_ref)
+            adopted = next_rt.run_handle(handle.run_ref)
             result = await asyncio.wait_for(adopted.wait(), 6)
             assert result.text == "taken over", result
 

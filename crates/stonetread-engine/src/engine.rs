@@ -1143,7 +1143,7 @@ impl Engine {
 
     async fn check_answer_run(&self, run: &RunRef, answers: &[Answer], by: &Author) -> Result<()> {
         self.inner.open()?;
-        self.run_handle(run).await?;
+        crate::visibility::read_run(&self.inner.reads(), run).await?;
         validate_answers(answers)?;
         by.validate()?;
         let ids: Vec<_> = answers.iter().map(|a| a.question_id.clone()).collect();
@@ -1329,13 +1329,13 @@ impl Engine {
         stopped(&self.inner, outcome);
     }
 
-    /// A handle on a run this process may never have seen. Its `status` is
-    /// the status at that read; `wait()` and `current_status()` are the
-    /// usual ones. An unknown thread or run, or a purged thread, is `RUN_NOT_FOUND`. A read: it
-    /// works after shutdown too.
-    pub async fn run_handle(&self, run: &RunRef) -> Result<RunHandle> {
-        run.scope.validate()?;
-        run.run_id.validate()?;
+    /// Reconnect without I/O. The selected operation verifies the stored identity.
+    #[must_use]
+    pub fn run_handle(&self, run: &RunRef) -> RunHandle {
+        RunHandle::attach(&self.inner, run)
+    }
+
+    pub(crate) async fn read_handle(&self, run: &RunRef) -> Result<RunHandle> {
         let record = crate::visibility::read_run(&self.inner.reads(), run).await?;
         Ok(RunHandle::new(&self.inner, &record))
     }

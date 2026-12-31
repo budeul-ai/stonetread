@@ -7,6 +7,7 @@
 ```sh
 cargo run --locked --manifest-path examples/handbook/Cargo.toml --bin import-paths
 python3 examples/handbook/python/import-paths.py
+python3 examples/handbook/python/print-catalog.py
 ```
 
 ```sh
@@ -20,7 +21,7 @@ uv run --locked --project examples/handbook python examples/handbook/python/quic
 | --- | --- |
 | [`parcel-archive`](src/bin/parcel-archive.rs) | 배송 업무의 저장소를 감싸고 실행 워커를 교체한 후 같은 승인 응답을 재전송한다. 운송장이 한 장만 출력되는지 확인한다. |
 | [`keyed-input`](src/bin/keyed-input.rs) | 좌석 예약 승인 응답을 잃은 뒤 같은 결정을 재전송하고, 같은 요청 ID를 다른 좌석에 재사용하면 거절되는지 확인한다. |
-| [`print-catalog`](src/bin/print-catalog.rs) | 워커를 시작하지 않고 후보를 묶어서 검사한 뒤 판본을 발행한다. |
+| [`print-catalog`](src/bin/print-catalog.rs) · [Python](python/print-catalog.py) | 워커를 시작하지 않고 후보를 묶어서 검사한 뒤 판본을 발행한다. |
 | [`library-counter`](src/bin/library-counter.rs) | 기본 도구와 대출 Skill의 추가 도구를 구분하고 정책에서 `AgentResources`를 읽는다. |
 | [`assembly-labels`](src/bin/assembly-labels.rs) | 같은 Agent를 조립하는 동안에만 원 요청 자료를 공유한다. |
 | [`candidate-roster`](src/bin/candidate-roster.rs) | 해안 산책로 안내소가 두 후보의 요약을 전달한다. 선택된 물때 담당자만 실행하고 버스 담당자의 정의는 읽지 않는다. |

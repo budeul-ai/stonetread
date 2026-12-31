@@ -66,7 +66,7 @@ async fn publication_uses_only_the_authorized_batch() -> anyhow::Result<()> {
     let checked = check(candidates.clone()).await?;
     assert_eq!(checked.spec(), &spec); // Inherited descriptions are temporary.
     assert_eq!(checked.resources().subagents.len(), 32);
-    assert!(checked.tool_requirements().is_some());
+    assert_eq!(&checked.tool_requirements().resources, checked.resources());
     for invalid in [
         "empty",
         "missing",
@@ -148,7 +148,7 @@ async fn publication_reuses_the_runtime_checks() -> anyhow::Result<()> {
     let draft = validator.check(spec.clone()).await?;
     assert_eq!(
         draft.resources(),
-        runtime.check_agent(spec.clone()).await?.resources()
+        runtime.validator()?.check(spec.clone()).await?.resources()
     );
     assert_eq!(
         draft.resources(),
@@ -169,7 +169,12 @@ async fn publication_reuses_the_runtime_checks() -> anyhow::Result<()> {
     assert!(e.issues.iter().any(|i| i.code == "UNKNOWN_TOOL"));
     assert_eq!(
         e.issues,
-        runtime.check_agent(bad).await.expect_err("invalid").issues
+        runtime
+            .validator()?
+            .check(bad)
+            .await
+            .expect_err("invalid")
+            .issues
     );
     assert!(model.requests().is_empty());
     runtime.shutdown().await;

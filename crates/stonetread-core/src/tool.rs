@@ -1169,25 +1169,30 @@ impl Tool {
         self.ask_user_wait().is_none() && !self.inner.explicit_open && !self.has_gate()
     }
 
-    pub(crate) fn permission_info(&self) -> Option<crate::PermissionInfo> {
-        use crate::{PermissionInfo, PermissionMode, PermissionSource};
-
+    pub(crate) fn permission_mode(&self) -> Option<crate::PermissionMode> {
+        use crate::PermissionMode;
         if self.ask_user_wait().is_some() {
             return None;
         }
-        let source = self.member().map_or(PermissionSource::Tool, |member| {
-            PermissionSource::Group(member.namespace.clone())
-        });
-        let prompt = self.inner.approval.as_ref();
-        let mode = if self.inner.gate.is_some() {
+        Some(if self.inner.gate.is_some() {
             PermissionMode::Custom
-        } else if prompt.is_some() {
+        } else if self.inner.approval.is_some() {
             PermissionMode::Approval
         } else if self.inner.explicit_open {
             PermissionMode::Open
         } else {
             PermissionMode::Undeclared
-        };
+        })
+    }
+
+    pub(crate) fn permission_info(&self) -> Option<crate::PermissionInfo> {
+        use crate::{PermissionInfo, PermissionSource};
+
+        let mode = self.permission_mode()?;
+        let source = self.member().map_or(PermissionSource::Tool, |member| {
+            PermissionSource::Group(member.namespace.clone())
+        });
+        let prompt = self.inner.approval.as_ref();
         let mut info = PermissionInfo::new(
             self.name().to_owned(),
             source,

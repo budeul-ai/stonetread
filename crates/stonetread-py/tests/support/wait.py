@@ -7,6 +7,8 @@ import inspect
 from collections.abc import Callable
 from typing import Any
 
+from stonetread import agui
+
 
 async def wait_until(cond: Callable[[], Any], timeout: float = 5.0) -> Any:
     """Waits until `cond()` (or the awaitable it returns) is truthy, and returns it."""
@@ -28,7 +30,7 @@ async def wait_idle(runtime: Any, thread: str, timeout: float = 5.0) -> None:
     thread is idle."""
 
     async def drain() -> None:
-        async for _ in runtime.subscribe(thread, until_idle=True):
+        async for _ in agui.subscribe(runtime, thread, until_idle=True):
             pass
 
     await asyncio.wait_for(drain(), timeout)

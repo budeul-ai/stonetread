@@ -85,7 +85,7 @@ async fn fixed_and_dynamic_share_one_policy() -> anyhow::Result<()> {
             let spec = AgentSpec::from_yaml(
                 "key: dynamic\nmodel: guide\ninstructions: Guide\ntools: [issue]",
             )?;
-            rows.create(rt.check_agent(spec).await?, &Author::user("editor"))
+            rows.create(rt.validator()?.check(spec).await?, &Author::user("editor"))
                 .await?;
         }
         for key in ["fixed", "dynamic"] {
@@ -167,7 +167,7 @@ async fn recheck_changed_resources_before_dispatch() -> anyhow::Result<()> {
             })
             .build()
             .await?;
-        rows.create(rt.check_agent(role).await?, &Author::user("editor"))
+        rows.create(rt.validator()?.check(role).await?, &Author::user("editor"))
             .await?;
         let result = ask(&rt, "guide").await?;
         assert_eq!(opens.load(Ordering::SeqCst), usize::from(stop > 2));
@@ -344,7 +344,7 @@ async fn delegated_fixed_agent_is_checked_as_a_child() -> anyhow::Result<()> {
         .await?;
     let task = rt
         .start_task(TaskRequest::new(
-            &"visit".into(),
+            "visit",
             "desk",
             &Author::user("reader"),
             "one",

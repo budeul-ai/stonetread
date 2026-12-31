@@ -1,7 +1,6 @@
 use serde_json::json;
-use stonetread::prelude::*;
 use stonetread::testing::{Reply, ScriptedProvider, observers_delivered};
-use stonetread::{FinishedRun, ObserverError, Outcome, RunObserver, callbacks::BoxFuture};
+use stonetread::{FinishedRun, ObserverError, RunObserver, prelude::*};
 
 const MEMBERS: [(&str, &str, bool); 2] = [("search", "검색봇", true), ("summary", "정리봇", true)];
 
@@ -125,9 +124,7 @@ async fn main() -> stonetread::Result<()> {
         .await?;
     println!("{}", summary.wait().await?.text());
     observers_delivered(&runtime).await?;
-    let next = runtime
-        .run_handle(&RunRef::new(&thread, format!("{}-search", summary.run_id)))
-        .await?;
+    let next = runtime.run_handle(&RunRef::new(&thread, format!("{}-search", summary.run_id)));
     println!("{}", next.wait().await?.text());
     assert!(
         model.requests_for("summary")[0]

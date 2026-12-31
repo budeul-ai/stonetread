@@ -44,7 +44,9 @@ pub async fn ensure_run(store: &dyn Store, run: &RunRecord) -> Result<()> {
     Ok(())
 }
 
-pub(crate) async fn find_run(store: &StoreReads, run: &RunRef) -> Result<Option<RunRecord>> {
+// Long reads (wait and messages) check the owning thread after assembling
+// their view. Match the exact identity first without a second Run lookup.
+pub(crate) async fn load_record(store: &StoreReads, run: &RunRef) -> Result<Option<RunRecord>> {
     run.scope.validate()?;
     run.run_id.validate()?;
     let Some(record) = store.run(run).await? else {
@@ -53,6 +55,13 @@ pub(crate) async fn find_run(store: &StoreReads, run: &RunRef) -> Result<Option<
     if record.scope != run.scope || record.run_id != run.run_id {
         return Err(Error::store("unexpected run identity"));
     }
+    Ok(Some(record))
+}
+
+pub(crate) async fn find_run(store: &StoreReads, run: &RunRef) -> Result<Option<RunRecord>> {
+    let Some(record) = load_record(store, run).await? else {
+        return Ok(None);
+    };
     store.ensure_visible(&record).await?;
     Ok(Some(record))
 }

@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
-use stonetread::prelude::*;
-use stonetread::testing::ScriptedProvider;
+use stonetread::{prelude::*, testing::ScriptedProvider};
 
 #[tokio::main]
 async fn main() -> stonetread::Result<()> {
@@ -35,7 +34,7 @@ async fn main() -> stonetread::Result<()> {
         .build()
         .await?;
     let text = "/meeting-notes 오늘 회의를 정리해 줘";
-    let mut request = RunRequest::new("notes-chat", "notes").message(Message::user(text));
+    let mut request = RunRequest::new("notes-chat", "notes").message(text);
     if let Some(name) = text
         .split_whitespace()
         .next()

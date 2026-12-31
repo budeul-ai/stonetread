@@ -11,6 +11,7 @@ import pytest
 from pydantic import BaseModel, HttpUrl, SecretBytes, SecretStr, field_validator
 
 from stonetread import (
+    agui,
     Agent,
     Answer,
     PermissionDecision,
@@ -317,7 +318,7 @@ async def test_resume_rechecks_exact_authorization_terms(
         assert result.outcome == "interrupted"
         question = result.interrupts[0]
         assert question.message == prompt
-        snapshot = await rt.snapshot("thread")
+        snapshot = await agui.snapshot(rt, "thread")
         assert "authorization_fingerprint" not in snapshot["pendingQuestions"][0]
         assert "authorizationFingerprint" not in snapshot["pendingQuestions"][0]
 

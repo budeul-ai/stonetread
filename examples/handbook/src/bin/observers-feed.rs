@@ -1,9 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
-use stonetread::prelude::*;
-use stonetread::testing::ScriptedProvider;
-use stonetread::testing::observers_delivered;
-use stonetread::{FinishedRun, ObserverError, Outcome, RunObserver, callbacks::BoxFuture};
+use stonetread::testing::{ScriptedProvider, observers_delivered};
+use stonetread::{FinishedRun, ObserverError, RunObserver, prelude::*};
 use tokio::sync::Mutex;
 
 #[derive(Clone, Default)]
@@ -42,7 +40,7 @@ async fn main() -> stonetread::Result<()> {
     for thread in ["meeting-41", "meeting-42"] {
         let request = RunRequest::new(thread, "writer")
             .run_id("minutes-1")
-            .message(Message::user("결정 사항은?"));
+            .message("결정 사항은?");
         let result = runtime.run(request).await?.wait().await?;
         assert_eq!(result.outcome, Outcome::Succeeded);
     }

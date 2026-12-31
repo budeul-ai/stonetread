@@ -14,9 +14,8 @@ use deskhand::agents::DeskConfig;
 use deskhand::model::{DirectiveModel, Recorder};
 use deskhand::server::{self, App};
 use deskhand::shop::Shop;
-use stonetread::prelude::*;
 use stonetread::{
-    Compaction, ContextPolicy, ModelSpec, OutputSpeed, SummaryPolicy, shutdown_signal,
+    Compaction, ContextPolicy, ModelSpec, OutputSpeed, SummaryPolicy, prelude::*, shutdown_signal,
     store::MysqlStore,
 };
 
@@ -118,7 +117,7 @@ async fn main() -> anyhow::Result<()> {
         OutputSpeed::Unlimited
     };
     let runtime = builder
-        .worker(stonetread::WorkerSettings {
+        .worker(WorkerSettings {
             name: a.worker.clone(),
             lease_duration: Duration::from_secs(a.lease_secs),
             shutdown_timeout: Duration::from_secs(a.shutdown_secs),
@@ -127,11 +126,11 @@ async fn main() -> anyhow::Result<()> {
                 "DESKHAND_OBSERVER_RETRY_SECS",
                 24 * 60 * 60,
             )),
-            ..stonetread::WorkerSettings::default()
+            ..WorkerSettings::default()
         })
-        .limits(stonetread::ExecutionLimits {
+        .limits(ExecutionLimits {
             client_tool_timeout: Duration::from_secs(env_or("DESKHAND_CLIENT_TOOL_SECS", 120)),
-            ..stonetread::ExecutionLimits::default()
+            ..ExecutionLimits::default()
         })
         .output_speed(speed)
         // WORKAROUND(D26): operations.md builds ContextPolicy as a struct literal; the type is

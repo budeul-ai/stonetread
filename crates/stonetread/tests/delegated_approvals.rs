@@ -109,13 +109,8 @@ impl App {
         self.deliveries.lock().unwrap().clone()
     }
 
-    async fn task(&self, rt: &Runtime, id: &str, options: TaskOptions) -> TaskHandle {
-        rt.start_task(
-            stonetread::TaskRequest::new(&self.thread, "mail", &self.user, id, "Send mail")
-                .options(options),
-        )
-        .await
-        .unwrap()
+    fn mail(&self, id: &str) -> TaskRequest {
+        TaskRequest::new(&self.thread, "mail", &self.user, id, "Send mail")
     }
 
     async fn questions(&self, rt: &Runtime) -> Vec<PendingQuestion> {

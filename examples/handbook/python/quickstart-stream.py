@@ -1,6 +1,6 @@
 import asyncio
 
-from stonetread import Agent, MemoryStore, Message, Runtime, tool
+from stonetread import Agent, MemoryStore, Message, Runtime, tool, agui
 from stonetread.testing import Call, ScriptedProvider, Text
 
 
@@ -27,7 +27,7 @@ async def main() -> None:
         agents=[agent],
     ) as runtime:
         thread = "thread-1"
-        frames = await runtime.subscribe(thread, beginning=True, until_idle=True).open()
+        frames = await agui.subscribe(runtime, thread, beginning=True, until_idle=True).open()
         await runtime.run(thread, "assistant", messages=[Message.user("서울 날씨 어때?")])
 
         async for frame in frames:

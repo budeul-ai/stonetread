@@ -2,6 +2,7 @@ import asyncio
 from typing import Any
 
 from stonetread import (
+    agui,
     Agent, Answer, Author, PermissionDecision, MemoryStore, Message, PendingQuestion,
     RunHandle, Runtime, ToolContext, tool,
 )
@@ -47,6 +48,12 @@ async def main() -> None:
         answer = Answer.approve(question.id, remember="thread")
         continued = await run.answer([answer], by=by)
         assert (await continued.wait()).text == "공유했습니다."
+
+        # 질문이 발생한 원래 실행만 저장한 클라이언트도 후속 실행을 찾는다.
+        progress = await runtime.run_handle(run.run_ref).progress(by=by)
+        assert progress.origin == run.run_ref
+        assert progress.current.run_ref == continued.run_ref
+        assert progress.current.status == "succeeded"
         assert any("팀 검토 일정" in m.text for m in model.requests[1].messages)
 
         next_run = await request(runtime, "office-chat", by)
@@ -54,7 +61,7 @@ async def main() -> None:
         other = await request(runtime, "other-chat", by)
         assert (await other.wait()).outcome == "interrupted"
         await other.cancel()
-        assert (await runtime.snapshot("other-chat"))["pendingQuestions"] == []
+        assert (await agui.snapshot(runtime, "other-chat"))["pendingQuestions"] == []
     model.assert_done()
     print("팀 목록 공유 완료. 같은 대화에서 승인을 재사용했고 다른 대화의 요청은 취소했습니다.")
 

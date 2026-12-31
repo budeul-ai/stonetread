@@ -99,7 +99,7 @@ async fn stopped_child(store: Arc<dyn Store>, clock: &ClockOffset, expire: bool)
     let thread = ThreadId::generate();
     let owner = Author::user("owner");
     let root = rt
-        .start_task(stonetread::TaskRequest::new(
+        .start_task(TaskRequest::new(
             &thread,
             "lead",
             &owner,
@@ -202,7 +202,7 @@ async fn cancelling_the_root_notifies_its_watcher_when_usage_arrives() {
     let thread = ThreadId::generate();
     let owner = Author::user("owner");
     let root = rt
-        .start_task(stonetread::TaskRequest::new(
+        .start_task(TaskRequest::new(
             &thread,
             "lead",
             &owner,
@@ -252,7 +252,7 @@ async fn a_failure_already_settled_is_not_charged_twice() {
     let thread = ThreadId::generate();
     let owner = Author::user("owner");
     let root = rt
-        .start_task(stonetread::TaskRequest::new(
+        .start_task(TaskRequest::new(
             &thread,
             "lead",
             &owner,

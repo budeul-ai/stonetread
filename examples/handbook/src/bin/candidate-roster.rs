@@ -3,12 +3,7 @@ use anyhow::{Result, ensure};
 use serde_json::json;
 use std::sync::{Arc, Mutex};
 use stonetread::{
-    RunStart, TaskStatus,
-    definition::{
-        AgentRead, AgentSource, CandidateRef, RunDefinition, RunDefinitionRead, StoredAgent,
-    },
-};
-use stonetread::{
+    definition::{AgentRead, CandidateRef, RunDefinition, RunDefinitionRead, StoredAgent},
     prelude::*,
     testing::{Reply, ScriptedProvider},
 };
@@ -85,15 +80,14 @@ async fn main() -> Result<()> {
         .model_provider(model.clone())
         .build()
         .await?;
-    let root = rt
-        .start_task(TaskRequest::new(
-            &"cove".into(),
-            "desk",
-            &Author::user("hiker"),
-            "walk",
-            "When can I cross?",
-        ))
-        .await?;
+    let request = TaskRequest::new(
+        "cove",
+        "desk",
+        &Author::user("hiker"),
+        "walk",
+        "When can I cross?",
+    );
+    let root = rt.start_task(request).await?;
     let answer = root.wait().await?;
     ensure!(answer.status == TaskStatus::Completed);
     let visits = roster.0.lock().expect("visits").clone();

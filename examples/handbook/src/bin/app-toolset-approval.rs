@@ -2,7 +2,6 @@ use serde_json::json;
 use std::time::Duration;
 use stonetread::prelude::*;
 use stonetread::testing::{ScriptedProvider, ScriptedToolset};
-use stonetread::{ErrorCode, Outcome};
 
 async fn toolset_tool_waits_for_approval() -> Result<(), Box<dyn std::error::Error>> {
     // gate를 주지 않았으니 모든 호출이 승인을 거친다. 계정은 지영의 것이고, 승인은 지영만 한다.
@@ -23,20 +22,18 @@ async fn toolset_tool_waits_for_approval() -> Result<(), Box<dyn std::error::Err
                 .toolset(notion.clone())
                 .build()?,
         )
-        .worker(stonetread::WorkerSettings {
+        .worker(WorkerSettings {
             flush_interval: Duration::from_millis(1),
-            ..stonetread::WorkerSettings::default()
+            ..WorkerSettings::default()
         })
         .build()
         .await?;
     let thread = ThreadId::generate();
 
     // 1. 승인 질문을 남기고 끝난다. toolset은 아직 불리지 않았다.
+    let message = Message::user("회의록을 Notion에 올려 줘").author("user:minsu");
     let run = runtime
-        .run(
-            RunRequest::new(&thread, "notes")
-                .message(Message::user("회의록을 Notion에 올려 줘").author("user:minsu")),
-        )
+        .run(RunRequest::new(&thread, "notes").message(message))
         .await?;
     let result = run.wait().await?;
     let Outcome::Interrupted(asks) = &result.outcome else {
@@ -46,23 +43,15 @@ async fn toolset_tool_waits_for_approval() -> Result<(), Box<dyn std::error::Err
     assert_eq!(notion.calls().len(), 0);
 
     // 2. 시킨 사람(민수)이 승인하려 하면 받지 않는다. 계정의 주인이 아니다. 아무것도 저장되지 않는다.
-    let refused = runtime
-        .answer(
-            &thread,
-            [Answer::approve(&asks[0].id)],
-            &Author::user("minsu"),
-        )
+    let refused = run
+        .answer([Answer::approve(&asks[0].id)], &Author::user("minsu"))
         .await;
     assert_eq!(refused.unwrap_err().code(), ErrorCode::AnswerNotAllowed);
     assert_eq!(notion.calls().len(), 0);
 
     // 3. 계정의 주인(지영)이 승인하면 이어 가는 run이 toolset을 부르고 답한다.
-    let resumed = runtime
-        .answer(
-            &thread,
-            [Answer::approve(&asks[0].id)],
-            &Author::user("jiyoung"),
-        )
+    let resumed = run
+        .answer([Answer::approve(&asks[0].id)], &Author::user("jiyoung"))
         .await?;
     let result = resumed.wait().await?;
     assert_eq!(result.text(), "페이지를 만들었습니다");
@@ -90,18 +79,16 @@ async fn model_reads_a_skill() -> Result<(), Box<dyn std::error::Error>> {
                 .skill(skill)
                 .build()?,
         )
-        .worker(stonetread::WorkerSettings {
+        .worker(WorkerSettings {
             flush_interval: Duration::from_millis(1),
-            ..stonetread::WorkerSettings::default()
+            ..WorkerSettings::default()
         })
         .build()
         .await?;
 
+    let message = Message::user("방금 회의 정리해 줘").author("user:minsu");
     runtime
-        .run(
-            RunRequest::new(ThreadId::generate(), "notes")
-                .message(Message::user("방금 회의 정리해 줘").author("user:minsu")),
-        )
+        .run(RunRequest::new(ThreadId::generate(), "notes").message(message))
         .await?
         .wait()
         .await?;

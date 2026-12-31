@@ -180,7 +180,7 @@ async fn a_stop_of_the_plan_stops_the_sub_agent(store: Arc<dyn Store>) {
     assert_eq!(questions.len(), 1);
     assert_eq!(questions[0].status, QuestionStatus::Cancelled);
     pause.release();
-    let child = rt.run_handle(&children[0].run).await.unwrap();
+    let child = rt.run_handle(&children[0].run);
     let ended = child.wait().await.unwrap();
     assert!(
         matches!(ended.outcome, Outcome::Cancelled),
@@ -223,10 +223,7 @@ async fn an_approval_beside_a_delegate(store: Arc<dyn Store>, approve_first: boo
     let waiting = job.wait().await.unwrap();
     assert_eq!(waiting.status, DispatchStatus::WaitingInput);
     let asking = waiting.steps[0].run_id.clone().unwrap();
-    let handle = rt
-        .run_handle(&RunRef::new(&thread, asking.clone()))
-        .await
-        .unwrap();
+    let handle = rt.run_handle(&RunRef::new(&thread, asking.clone()));
     let Outcome::Interrupted(asks) = handle.wait().await.unwrap().outcome else {
         panic!("the approval is asked")
     };

@@ -4,6 +4,7 @@ import asyncio
 import json
 from uuid import uuid4
 
+from stonetread import agui
 from stonetread import Agent, Answer, MemoryStore, Message, ModelParams, Runtime, ToolContext, openai, tool, tools
 
 
@@ -105,7 +106,7 @@ async def midrun():
                         checked(await run.wait())
                         raise RuntimeError("빌드 도구를 호출하기 전에 실행이 끝났습니다.")
                     await asyncio.sleep(0.05)
-            [question] = (await runtime.snapshot(thread))["pendingQuestions"]
+            [question] = (await agui.snapshot(runtime, thread))["pendingQuestions"]
             status_at_input = await run.current_status()
             assert status_at_input == "running" and not deployments
             code = f"CHG-{uuid4().hex[:8].upper()}"
@@ -116,7 +117,7 @@ async def midrun():
             release.set()
         result = checked(await run.wait())
         assert deployments == [("staging", code)] and code in result.text
-        assert not (await runtime.snapshot(thread))["pendingQuestions"]
+        assert not (await agui.snapshot(runtime, thread))["pendingQuestions"]
         return dict(run=run.run_id, question=question["id"], status_at_input=status_at_input,
                     reader_run=reader.run_id, change_code=code, deployments=deployments,
                     outcome=result.outcome, answer=result.text)

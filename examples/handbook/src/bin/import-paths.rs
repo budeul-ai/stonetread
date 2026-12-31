@@ -1,6 +1,5 @@
 //! The application uses the prelude. The editor names its storage and validation APIs.
-use stonetread::prelude::*;
-use stonetread::testing::ScriptedProvider;
+use stonetread::{prelude::*, testing::ScriptedProvider};
 
 const GUIDE: &str = "key: guide\nmodel: local\ninstructions: Answer trail questions.";
 
@@ -13,7 +12,10 @@ mod editor {
         store: &dyn AgentStore,
         yaml: &str,
     ) -> anyhow::Result<()> {
-        let checked: CheckedAgent = runtime.check_agent(AgentSpec::from_yaml(yaml)?).await?;
+        let checked: CheckedAgent = runtime
+            .validator()?
+            .check(AgentSpec::from_yaml(yaml)?)
+            .await?;
         store.create(checked, &Author::user("editor")).await?;
         Ok(())
     }

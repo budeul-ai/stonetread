@@ -56,7 +56,7 @@ impl Runtime {
     /// Each call registers before reading the first snapshot. Reconnect by calling again.
     pub async fn watch_tasks(&self, thread: &ThreadId, by: &Author) -> Result<TaskWatch> {
         by.validate()?;
-        let watch = self.watch([thread]).await?;
+        let watch = crate::agui::watch(self, [thread]).await?;
         let engine = self.task_watch_engine();
         let first = owned(&engine, thread, by.id()).await?;
         let state = (watch, engine, by.id().to_owned(), first.clone());

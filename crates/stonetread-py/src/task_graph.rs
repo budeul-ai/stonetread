@@ -2,7 +2,8 @@
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyString, PyTuple};
 use stonetread::{
-    TaskStatus, task::TaskGraph, task::TaskNode, task::TaskObservation, task::TaskPlan,
+    TaskStatus,
+    task::{TaskGraph, TaskNode, TaskObservation, TaskPlan},
 };
 
 use crate::convert::{self, Record};

@@ -215,7 +215,7 @@ impl Engine {
             })
             .ok_or_else(|| Error::question_not_pending(&question.question_id))?;
         let target = RunRef::new(parent.scope(), parent.run_id());
-        self.run_handle(&target).await.map(Some)
+        self.read_handle(&target).await.map(Some)
     }
 }
 

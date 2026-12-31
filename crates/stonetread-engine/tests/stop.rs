@@ -324,7 +324,7 @@ async fn stopping_a_carrier_cancels_the_asking_runs_approved_call_and_its_other_
         .answer(&t, vec![approve(&c1)], &person("1"))
         .await
         .unwrap();
-    assert_eq!(carrier.status, RunStatus::Queued);
+    assert_eq!(carrier.status, Some(RunStatus::Queued));
     h.a().engine.cancel(&carrier.run_ref()).await.unwrap();
     assert_eq!(h.run(&carrier.run_ref()).await.status, RunStatus::Cancelled);
     assert_eq!(h.call(&t, &c1).await.status, ToolCallStatus::Cancelled);

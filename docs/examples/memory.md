@@ -264,9 +264,9 @@ async def notices(start: RunStart) -> ContextAddition:
 let revision_id = "minutes-42-v1";
 let request = RunRequest::threadless("writer")
     .run_id(revision_id)
-    .message(Message::user("회의 원문: 금요일에 배포한다."));
+    .message("회의 원문: 금요일에 배포한다.");
 runtime.run(request.clone()).await?;
-let reopened = runtime.run_handle(&RunRef::threadless(revision_id)).await?;
+let reopened = runtime.run_handle(&RunRef::threadless(revision_id));
 let result = reopened.wait().await?;
 ```
 
@@ -278,7 +278,7 @@ let result = reopened.wait().await?;
 revision_id = "minutes-42-v1"
 source = [Message.user("회의 원문: 금요일에 배포한다.")]
 await runtime.run(agent="writer", threadless=True, run_id=revision_id, messages=source)
-reopened = await runtime.run_handle(RunRef(None, revision_id))
+reopened = runtime.run_handle(RunRef(None, revision_id))
 result = await reopened.wait()
 ```
 

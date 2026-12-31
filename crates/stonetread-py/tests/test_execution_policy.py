@@ -47,7 +47,8 @@ async def test_fixed_and_dynamic_share_one_policy(sourced: bool) -> None:
     ) as runtime:
         if sourced:
             spec = AgentSpec.from_yaml("key: dynamic\nmodel: desk\ninstructions: Lookup\ntools: [lookup]")
-            await roles.create(await runtime.check_agent(spec), "editor")
+            validator = await runtime.validator()
+            await roles.create(await validator.check(spec), "editor")
         for key in ("fixed", "dynamic"):
             blocked = await runtime.run(key + "-deny", key, requested_by="visitor", messages=[Message.user("Find")])
             result = await blocked.wait()
@@ -98,7 +99,8 @@ async def test_recheck_changed_resources_before_dispatch(deny: str) -> None:
         agent_policy=policy, source_layer=lambda *_: AgentLayer(tools=[index]),
     ) as runtime:
         spec = AgentSpec.from_yaml("key: library\nmodel: desk\ninstructions: Read\ntoolsets: [{use: books, tools: [find]}]")
-        await roles.create(await runtime.check_agent(spec), "editor")
+        validator = await runtime.validator()
+        await roles.create(await validator.check(spec), "editor")
         run = await runtime.run("branch", "library", requested_by="sam", messages=[Message.user("Find")])
         result = await run.wait()
         assert result.error and result.error.code == "AGENT_SETUP_FAILED"

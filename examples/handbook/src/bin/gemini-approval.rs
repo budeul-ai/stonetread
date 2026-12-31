@@ -3,9 +3,7 @@ use anyhow::{Context, ensure};
 use serde_json::json;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
-use stonetread::Outcome;
-use stonetread::prelude::*;
-use stonetread::{ModelParams, Store};
+use stonetread::{ModelParams, prelude::*};
 
 struct Ledger {
     slot: String,
@@ -71,10 +69,10 @@ async fn host(
         .model_provider(gemini()?.max_retries(1))
         .agent(desk)
         .data(ledger.clone())
-        .limits(stonetread::ExecutionLimits {
+        .limits(ExecutionLimits {
             operation_max_model_calls: Some(5),
             operation_timeout: Some(Duration::from_secs(90)),
-            ..stonetread::ExecutionLimits::default()
+            ..ExecutionLimits::default()
         })
         .build()
         .await

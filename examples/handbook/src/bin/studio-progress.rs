@@ -1,9 +1,8 @@
 //! A ceramics studio reopens a firing request after approval without starting it again.
 use anyhow::{Context, ensure};
 use serde_json::json;
-use stonetread::Usage;
-use stonetread::prelude::*;
 use stonetread::testing::{Reply, ScriptedProvider};
+use stonetread::{Usage, prelude::*};
 
 /// Reserve one kiln in this local demonstration.
 #[tool(approval)]
@@ -34,7 +33,7 @@ async fn main() -> anyhow::Result<()> {
             RunRequest::threadless("studio")
                 .run_id(&original.run_id)
                 .requested_by(&member)
-                .message(Message::user("Reserve kiln B")),
+                .message("Reserve kiln B"),
         )
         .await?;
     let approval = run
@@ -50,7 +49,7 @@ async fn main() -> anyhow::Result<()> {
 
     // A reconnecting client has the original identity, not the continuation ID.
     drop(run);
-    let progress = rt.run_handle(&original).await?.progress(&member).await?;
+    let progress = rt.run_handle(&original).progress(&member).await?;
     ensure!(progress.origin == original);
     ensure!(progress.current.run_id != original.run_id);
     ensure!(progress.usage == Usage::new(55, 15));

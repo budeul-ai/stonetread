@@ -9,7 +9,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use stonetread::agui;
 use stonetread::prelude::*;
-use stonetread::{ErrorCode, Remember, Subscribe, dispatch::DispatchPlan};
+use stonetread::{Remember, agui::Subscribe, dispatch::DispatchPlan};
 
 use crate::shop::Shop;
 
@@ -193,13 +193,9 @@ async fn take(
         .tools
         .retain(|tool| agent != Some("ops") && SCREEN_TOOLS.contains(&tool.name.as_str()));
     if let Some(agent) = agent {
-        app.runtime
-            .accept_agui(thread, agent, &request, &me.author())
-            .await?;
+        agui::accept(&app.runtime, thread, agent, &request, &me.author()).await?;
     } else {
-        app.runtime
-            .dispatch_agui(thread, &request, &me.author(), route_message)
-            .await?;
+        agui::dispatch(&app.runtime, thread, &request, &me.author(), route_message).await?;
     }
     Ok(())
 }
@@ -217,7 +213,7 @@ async fn run(
         None => Subscribe::join(),
     };
     Ok(agui::sse(
-        app.runtime.subscribe(&thread, at.until_idle()).await?,
+        agui::subscribe(&app.runtime, &thread, at.until_idle()).await?,
     ))
 }
 
@@ -251,7 +247,7 @@ async fn events(
     } else {
         at.until_idle()
     };
-    Ok(agui::sse(app.runtime.subscribe(&thread, at).await?))
+    Ok(agui::sse(agui::subscribe(&app.runtime, &thread, at).await?))
 }
 
 async fn history(
@@ -260,7 +256,7 @@ async fn history(
     Path(thread): Path<ThreadId>,
 ) -> Result<Json<agui::ThreadSnapshot>, ApiError> {
     join(&app, &thread, &me).await?;
-    Ok(Json(app.runtime.snapshot(&thread).await?))
+    Ok(Json(agui::snapshot(&app.runtime, &thread).await?))
 }
 
 async fn stop(
@@ -304,7 +300,7 @@ async fn answer(
     };
     let continued_run = app.runtime.answer(&thread, [a], &me.author()).await?;
     Ok(Json(
-        serde_json::json!({"run_id": continued_run.run_id.to_string(), "status": format!("{:?}", continued_run.status)}),
+        serde_json::json!({"run_id": continued_run.run_id.to_string(), "status": continued_run.status.map(|status| format!("{status:?}"))}),
     ))
 }
 

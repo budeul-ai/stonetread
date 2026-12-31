@@ -18,7 +18,7 @@ from stonetread import (
     load_skills_from_dir,
     tool,
 )
-from stonetread.definition import AgentSpecError
+from stonetread.definition import AgentSpecError, CatalogInventory
 from stonetread.errors import InvalidArgumentError
 from stonetread.testing import Call, ScriptedProvider, ScriptedToolset, Text
 
@@ -199,11 +199,16 @@ async def test_one_catalog_registration_supports_defaults_and_shared_skill_membe
     )
     catalog = AgentCatalog(
         models={"desk": ("scripted", "daily")}, tools=[format_title], toolsets=[archive],
-        skill_only=["format_title"],
+        skill_only=["format_title"], toolset_providers={"press": lambda _: pytest.fail("provider called")},
         skills=[Skill("proof", "Proofread", "Check.", tool_refs=["format_title", "archive__source"])],
     )
-    assert catalog.inventory()["tools"][0]["skill_only"] is True
-    assert catalog.inventory()["toolsets"][0]["skill_only"] is False
+    inventory: CatalogInventory = catalog.inventory()
+    assert inventory["tools"][0]["skill_only"] is True
+    assert inventory["tools"][0]["members"][0]["name"] == "format_title"
+    assert inventory["toolsets"][0] == {"name": "archive", "connector": False, "skill_only": False, "policy": None}
+    assert inventory["toolsets"][1] == {"name": "press", "connector": True, "skill_only": False}
+    assert inventory["skills"][0]["tools"] == ["format_title", "archive__source"]
+    assert inventory["models"]["desk"] == {"provider": "scripted", "name": "daily"}
     role = "key: daily\nmodel: desk\ninstructions: Check.\nskills: [proof]\n"
     with pytest.raises(AgentSpecError):
         catalog.check(AgentSpec.from_yaml(role + "tools: [format_title]"))
@@ -214,7 +219,8 @@ async def test_one_catalog_registration_supports_defaults_and_shared_skill_membe
     model = ScriptedProvider([Text("default"), Text("selected")])
     async with Runtime(store=store, catalog=catalog, agent_source=roles, model_providers=[model]) as rt:
         spec = AgentSpec.from_yaml(role + "toolsets: [{use: archive, tools: [today]}]")
-        await roles.create(await rt.check_agent(spec), by="author")
+        validator = await rt.validator()
+        await roles.create(await validator.check(spec), by="author")
         for selected in ([], ["proof"]):
             run = await rt.run("desk", "daily", skills=selected, messages=[Message.user("Check.")])
             assert (await run.wait()).outcome == "succeeded"

@@ -2,8 +2,7 @@
 //! With no arguments this is an offline test using two Runtime lifetimes.
 use anyhow::{Context, Result, ensure};
 use std::sync::Arc;
-use stonetread::{Store, model::ChatMessage, prelude::*, testing::ScriptedProvider};
-use stonetread::{TaskStatus, definition::AgentStore, store::MysqlStore};
+use stonetread::{model::ChatMessage, prelude::*, store::MysqlStore, testing::ScriptedProvider};
 
 struct Desk {
     store: Arc<dyn Store>,
@@ -55,66 +54,41 @@ impl Desk {
         let editor = Author::user("editor");
         let original = self
             .roles
-            .create(rt.check_agent(reference("catalog")?).await?, &editor)
+            .create(rt.validator()?.check(reference("catalog")?).await?, &editor)
             .await?;
         let sam = Author::user("sam");
         let east = ThreadId::from("east");
         let west = ThreadId::from("west");
         let question = Message::user("Find the index").id("first");
-        let options = || TaskOptions::new().skill("catalog").publish_result(true);
-        let first = rt
-            .start_task(
-                TaskRequest::for_message(&east, "guide", &sam, question.clone()).options(options()),
-            )
-            .await?;
+        let catalog = |room, user, message| {
+            TaskRequest::for_message(room, "guide", user, message)
+                .skill("catalog")
+                .publish_result(true)
+        };
+        let request = catalog(&east, &sam, question.clone());
+        let first = rt.start_task(request.clone()).await?;
         ensure!(first.wait().await?.status == TaskStatus::Completed);
-        let replay = rt
-            .start_task(
-                TaskRequest::for_message(&east, "guide", &sam, question.clone()).options(options()),
-            )
-            .await?;
+        let replay = rt.start_task(request).await?;
         ensure!(first.id() == replay.id());
-        ensure!(
-            rt.start_task(
-                TaskRequest::for_message(
-                    &east,
-                    "guide",
-                    &sam,
-                    Message::user("Different").id("first")
-                )
-                .options(options())
-            )
-            .await
-            .is_err()
-        );
-        let draft = rt
-            .start_task(TaskRequest::new(
-                &east,
-                "guide",
-                &sam,
-                "internal",
-                "Private note",
-            ))
-            .await?;
+        let changed = Message::user("Different").id("first");
+        ensure!(rt.start_task(catalog(&east, &sam, changed)).await.is_err());
+        let request = TaskRequest::new(&east, "guide", &sam, "internal", "Private note");
+        let draft = rt.start_task(request).await?;
         ensure!(draft.wait().await?.status == TaskStatus::Completed);
 
         let lee = Author::user("lee");
         ensure!(
-            rt.start_task(
-                TaskRequest::for_message(&east, "guide", &lee, question.clone()).options(options())
-            )
-            .await
-            .is_err()
+            rt.start_task(catalog(&east, &lee, question.clone()))
+                .await
+                .is_err()
         );
-        let other = rt
-            .start_task(TaskRequest::for_message(&west, "guide", &lee, question).options(options()))
-            .await?;
+        let other = rt.start_task(catalog(&west, &lee, question)).await?;
         ensure!(other.wait().await?.status == TaskStatus::Completed);
         ensure!(first.id() != other.id());
         ensure!(rt.task_for_request(&east, "first", &lee).await?.is_none());
 
         // Switching to a registered skill requires only an AgentStore update.
-        let update = rt.check_agent(reference("summary")?).await?;
+        let update = rt.validator()?.check(reference("summary")?).await?;
         let next = self
             .roles
             .update(update, &original.revision, &editor)
@@ -129,7 +103,8 @@ impl Desk {
         let second = rt
             .start_task(
                 TaskRequest::new(&east, "guide", &sam, "second", "Summarize")
-                    .options(TaskOptions::new().inherit_context(true).skill("summary")),
+                    .inherit_context(true)
+                    .skill("summary"),
             )
             .await?;
         ensure!(second.id() != first.id());
@@ -146,7 +121,7 @@ impl Desk {
         ensure!(!history.contains("Do not publish") && !history.contains("Private note"));
 
         // A new implementation needs a catalog that recognizes it.
-        ensure!(rt.check_agent(reference("ticket")?).await.is_err());
+        ensure!(rt.validator()?.check(reference("ticket")?).await.is_err());
         let active = rt
             .lookup_agent(&"guide".into())
             .await?
@@ -167,7 +142,7 @@ impl Desk {
             .lookup_agent(&"guide".into())
             .await?
             .context("publish the example first")?;
-        let next = rt.check_agent(reference("ticket")?).await?;
+        let next = rt.validator()?.check(reference("ticket")?).await?;
         self.roles
             .update(next, &active.revision, &Author::user("editor"))
             .await?;
@@ -181,7 +156,8 @@ impl Desk {
         let ticket = rt
             .start_task(
                 TaskRequest::new(&east, "guide", &sam, "ticket", "Make a ticket")
-                    .options(TaskOptions::new().inherit_context(true).skill("ticket")),
+                    .inherit_context(true)
+                    .skill("ticket"),
             )
             .await?;
         ensure!(ticket.wait().await?.status == TaskStatus::Completed);

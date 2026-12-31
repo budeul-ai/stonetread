@@ -1,7 +1,7 @@
-use stonetread::RunSummaryQuery;
-use stonetread::prelude::*;
-use stonetread::testing::ScriptedProvider;
-use stonetread::{Compaction, ContextPolicy, ModelSpec, Outcome, SummaryPolicy};
+use stonetread::{
+    Compaction, ContextPolicy, ModelSpec, RunSummaryQuery, SummaryPolicy, prelude::*,
+    testing::ScriptedProvider,
+};
 
 #[tokio::main]
 async fn main() -> stonetread::Result<()> {

@@ -10,9 +10,9 @@ async fn one_key_under_two_roots(app: App) {
     );
     let left = app.builder(&app.store).build().await.unwrap();
     let right = app.builder(&app.peer).build().await.unwrap();
-    let first = app.task(&left, "one", TaskOptions::new()).await;
+    let first = left.start_task(app.mail("one")).await.unwrap();
     let a = app.question(&first).await;
-    let second = app.task(&left, "two", TaskOptions::new()).await;
+    let second = left.start_task(app.mail("two")).await.unwrap();
     let b = app.question(&second).await;
     let approve_a = Answer::approve(&a.id);
     let approve_b = Answer::approve(&b.id);
@@ -76,9 +76,9 @@ async fn steering_and_answers_share_the_key(app: App) {
     app.script("mail", [send("first"), send("second")]);
     let first = app.builder(&app.store).build().await.unwrap();
     let other = app.builder(&app.peer).build().await.unwrap();
-    let one = app.task(&first, "one", TaskOptions::new()).await;
+    let one = first.start_task(app.mail("one")).await.unwrap();
     let a = app.question(&one).await;
-    let two = app.task(&other, "two", TaskOptions::new()).await;
+    let two = other.start_task(app.mail("two")).await.unwrap();
     let b = app.question(&two).await;
     let author = &app.user;
     let (x, y) = tokio::join!(
@@ -147,7 +147,7 @@ async fn unauthorized_and_invalid_offers_leave_the_key_free(app: App) {
         .build()
         .await
         .unwrap();
-    let task = app.task(&first, "one", TaskOptions::new()).await;
+    let task = first.start_task(app.mail("one")).await.unwrap();
     let question = app.question(&task).await;
     let invalid = Answer::reply(&question.id, json!("old"));
     assert_eq!(
@@ -289,7 +289,7 @@ async fn keyed_conversation_and_standalone_runs_have_distinct_namespaces(app: Ap
     let ask = private.wait().await.unwrap().pending_questions.remove(0);
     let run = private.run_ref();
     drop(private);
-    let private = rt.run_handle(&run).await.unwrap();
+    let private = rt.run_handle(&run);
     assert!(
         private
             .answer_once("same", [Answer::approve(&q.id)], &app.user)
@@ -312,7 +312,7 @@ async fn keyed_conversation_and_standalone_runs_have_distinct_namespaces(app: Ap
     drop(private);
     rt.shutdown().await;
     let rt = app.builder(&app.peer).build().await.unwrap();
-    let private = rt.run_handle(&run).await.unwrap();
+    let private = rt.run_handle(&run);
     private
         .answer_once("same", [Answer::approve(&ask.id)], &app.user)
         .await
@@ -383,8 +383,6 @@ async fn keyed_child_answers_are_checked_across_both_entry_points(app: App) {
         .unwrap();
     let source = RunRef::standalone_child(&child.instance_id, &first.run_id);
     rt.run_handle(&source)
-        .await
-        .unwrap()
         .answer_once("review", [Answer::approve(&first.id)], &app.user)
         .await
         .unwrap();

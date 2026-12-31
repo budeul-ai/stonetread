@@ -59,7 +59,7 @@ async fn host(
 }
 
 async fn start(rt: &Runtime, thread: &ThreadId) -> TaskHandle {
-    rt.start_task(stonetread::TaskRequest::new(
+    rt.start_task(TaskRequest::new(
         thread,
         "lead",
         &author(),
@@ -153,7 +153,7 @@ async fn progress_and_targeted_steering(store: Shared, clock: ClockOffset) {
 
     // The same user's other request runs now, independently of the waiting digest.
     let other = rt
-        .start_task(stonetread::TaskRequest::new(
+        .start_task(TaskRequest::new(
             &thread,
             "quick",
             &author(),
@@ -169,7 +169,7 @@ async fn progress_and_targeted_steering(store: Shared, clock: ClockOffset) {
     assert!(!model_input(&model, "quick", 0).contains("Weekly digest"));
     assert_eq!(start(&rt, &thread).await.id(), task.id());
     assert!(
-        rt.start_task(stonetread::TaskRequest::new(
+        rt.start_task(TaskRequest::new(
             &thread,
             "lead",
             &author(),
@@ -280,7 +280,7 @@ async fn cancellation_is_scoped_to_the_tree(store: Shared, clock: ClockOffset) {
     pending.entered().await;
     waiting(&task).await;
     let other = rt
-        .start_task(stonetread::TaskRequest::new(
+        .start_task(TaskRequest::new(
             &thread,
             "quick",
             &author(),
@@ -436,7 +436,7 @@ async fn peer_messages_stay_in_their_team(store: Shared, clock: ClockOffset) {
         let thread = ThreadId::generate();
         let task = start(&rt, &thread).await;
         let other = rt
-            .start_task(stonetread::TaskRequest::new(
+            .start_task(TaskRequest::new(
                 &thread,
                 "quick",
                 &author(),
@@ -723,7 +723,7 @@ async fn cancel_from_a_runtime_without_a_team_lead(store: Shared, clock: ClockOf
         TaskStatus::Cancelled
     );
     let next = owner
-        .start_task(stonetread::TaskRequest::new(
+        .start_task(TaskRequest::new(
             &thread,
             "quick",
             &author(),
@@ -1438,13 +1438,7 @@ async fn stalled_task_resumes_or_stops(store: Shared, clock: ClockOffset) {
                 .build()
                 .await
                 .unwrap();
-            other
-                .run_handle(&run)
-                .await
-                .unwrap()
-                .cancel()
-                .await
-                .unwrap();
+            other.run_handle(&run).cancel().await.unwrap();
             other.shutdown().await;
         } else {
             clock.advance(Duration::from_secs(61));

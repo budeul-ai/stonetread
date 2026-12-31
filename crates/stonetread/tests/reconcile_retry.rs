@@ -12,8 +12,8 @@ use stonetread::store::{MessageQuery, QuestionQuery, ToolCallQuery};
 use stonetread::testing::{Reply, ScriptedProvider};
 use stonetread::{
     AllowedBy, ClockOffset, QuestionStatus, Role, RuntimeBuilder, Store, ToolCallStatus, Toolset,
-    ToolsetCall, ToolsetCallError, ToolsetListing, ToolsetOutput, ToolsetTool, store::RetryTarget,
-    store::ToolObservation, store::VerifiedToolObservation,
+    ToolsetCall, ToolsetCallError, ToolsetListing, ToolsetOutput, ToolsetTool,
+    store::{RetryTarget, ToolObservation, VerifiedToolObservation},
 };
 use stonetread::{
     GrantQuery, PendingQuestion, QuestionKind, Remember, RunStart, TaskSnapshot, TaskStatus,
@@ -659,7 +659,7 @@ async fn a_remembered_grant_is_not_a_one_time_owner_decision() -> Result<()> {
         let task = rt
             .start_task(
                 TaskRequest::new(&app.thread, "desk", &app.owner, key, "Return")
-                    .options(TaskOptions::new().reuse_thread_grants(true)),
+                    .reuse_thread_grants(true),
             )
             .await?;
         if key == "remember" {

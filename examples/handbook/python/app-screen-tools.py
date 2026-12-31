@@ -1,6 +1,6 @@
 import asyncio
 
-from stonetread import Agent, MemoryStore, Runtime
+from stonetread import Agent, MemoryStore, Runtime, agui
 from stonetread.testing import Call, ScriptedProvider, Text
 
 
@@ -35,7 +35,7 @@ async def main() -> None:
                 {"name": "other", "description": "다른 도구", "parameters": {"type": "object"}},
             ],
         }
-        received = await runtime.receive(thread, request, by=user)
+        received = await agui.receive(runtime, thread, request, by=user)
         screen_tools = [
             t
             for t in received.client_tools
@@ -51,7 +51,7 @@ async def main() -> None:
         request["messages"].append(
             {"role": "tool", "id": "m2", "toolCallId": call.id, "content": "봄 행사 화면을 열었다"}
         )
-        received = await runtime.receive(thread, request, by=user)
+        received = await agui.receive(runtime, thread, request, by=user)
         print((await received.continued[0].wait()).text)
     model.assert_done()
 

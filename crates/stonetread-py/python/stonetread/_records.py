@@ -49,6 +49,7 @@ __all__ = [
     "Received",
     "RememberOffer",
     "Reply",
+    "RunProgress",
     "RunRef",
     "RunResult",
     "RunStart",
@@ -278,6 +279,16 @@ class RunRef:
     thread_id: str | None
     run_id: str
     root_run_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class RunProgress:
+    """One request and its blocking continuations. Usage excludes delegated work."""
+
+    origin: RunRef
+    agent: str
+    current: RunHandle
+    usage: Usage
 
 
 @dataclass(frozen=True, slots=True)

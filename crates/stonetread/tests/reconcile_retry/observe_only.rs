@@ -152,14 +152,7 @@ async fn restart_rejects_every_resend_and_accepts_one_host_read() -> Result<()> 
                 refused.err().context("resend allowed")?.code(),
                 ErrorCode::InvalidArgument
             );
-            assert!(
-                next.run_handle(&run)
-                    .await
-                    .unwrap()
-                    .answer([answer], by)
-                    .await
-                    .is_err()
-            );
+            assert!(next.run_handle(&run).answer([answer], by).await.is_err());
         }
     }
     assert_eq!(app.question(&task, QuestionKind::Retry).await?, *question);
@@ -212,7 +205,7 @@ async fn only_the_marked_one_time_owner_approval_can_wait() -> Result<()> {
         let task = rt
             .start_task(
                 stonetread::TaskRequest::new(&app.thread, "desk", owner, key, "Return")
-                    .options(TaskOptions::new().reuse_thread_grants(true)),
+                    .reuse_thread_grants(true),
             )
             .await?;
         if !matches!(key, "grant" | "open") {

@@ -19,17 +19,17 @@ async fn post_run(
     State(runtime): State<Runtime>,
     agui::Input(request): agui::Input,
 ) -> std::result::Result<agui::Sse, (StatusCode, String)> {
-    runtime
-        .respond(
-            &ThreadId::from(request.thread_id.as_str()),
-            "assistant",
-            &request,
-            &Author::user("sam"),
-            None,
-        )
-        .await
-        .map(agui::sse)
-        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))
+    agui::respond(
+        &runtime,
+        &ThreadId::from(request.thread_id.as_str()),
+        "assistant",
+        &request,
+        &Author::user("sam"),
+        None,
+    )
+    .await
+    .map(agui::sse)
+    .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))
 }
 
 #[tokio::test]
@@ -159,14 +159,9 @@ async fn stored_post_receipts_follow_absorption_and_survive_another_connection()
             .as_bytes(),
         )
     };
-    let _one = runtime
-        .respond_run(&thread, "assistant", &body("r1", "u1")?, &by)
-        .await?;
-    let _two = runtime
-        .respond_run(&thread, "assistant", &body("r2", "u2")?, &by)
-        .await?;
-    let conflict = runtime
-        .respond_run(&thread, "assistant", &body("r1", "extra")?, &by)
+    let _one = agui::respond_run(&runtime, &thread, "assistant", &body("r1", "u1")?, &by).await?;
+    let _two = agui::respond_run(&runtime, &thread, "assistant", &body("r2", "u2")?, &by).await?;
+    let conflict = agui::respond_run(&runtime, &thread, "assistant", &body("r1", "extra")?, &by)
         .await
         .unwrap_err();
     assert_eq!(conflict.code(), ErrorCode::InvalidArgument);
@@ -187,9 +182,8 @@ async fn stored_post_receipts_follow_absorption_and_survive_another_connection()
         .await?;
     for id in ["r1", "r2", "r3"] {
         let message = if id == "r1" { "u1" } else { "u2" };
-        let mut replay = reader
-            .respond_run(&thread, "assistant", &body(id, message)?, &by)
-            .await?;
+        let mut replay =
+            agui::respond_run(&reader, &thread, "assistant", &body(id, message)?, &by).await?;
         let mut events = Vec::new();
         within("durable receipt replay", async {
             while let Some(frame) = replay.next().await {
@@ -232,7 +226,7 @@ async fn a_post_resuming_two_agents_keeps_both_new_interrupts() -> anyhow::Resul
             .wait()
             .await?;
     }
-    let open = runtime.snapshot(&thread).await?.pending_questions;
+    let open = agui::snapshot(&runtime, &thread).await?.pending_questions;
     assert_eq!(open.len(), 2);
     let resume: Vec<_> = open
         .iter()
@@ -249,7 +243,7 @@ async fn a_post_resuming_two_agents_keeps_both_new_interrupts() -> anyhow::Resul
         .to_string()
         .as_bytes(),
     )?;
-    let mut stream = runtime.respond_run(&thread, "a", &request, &author).await?;
+    let mut stream = agui::respond_run(&runtime, &thread, "a", &request, &author).await?;
     let mut ids = Vec::new();
     within("both carriers", async {
         while let Some(frame) = stream.next().await {
@@ -267,8 +261,7 @@ async fn a_post_resuming_two_agents_keeps_both_new_interrupts() -> anyhow::Resul
     })
     .await;
     ids.sort();
-    let mut current: Vec<_> = runtime
-        .snapshot(&thread)
+    let mut current: Vec<_> = agui::snapshot(&runtime, &thread)
         .await?
         .pending_questions
         .into_iter()
@@ -303,9 +296,8 @@ async fn replay_after_pruning_restores_only_the_requested_runs_material() -> any
     }).to_string().as_bytes())
     };
     for (id, message) in [("first", "u1"), ("second", "u2")] {
-        let mut response = runtime
-            .respond_run(&thread, "assistant", &make(id, message)?, &author)
-            .await?;
+        let mut response =
+            agui::respond_run(&runtime, &thread, "assistant", &make(id, message)?, &author).await?;
         while let Some(frame) = response.next().await {
             frame?;
         }
@@ -314,9 +306,14 @@ async fn replay_after_pruning_restores_only_the_requested_runs_material() -> any
         .prune_events(&ExecutionScope::from(&thread), Duration::ZERO, 1000)
         .await?;
     assert!(removed.removed > 0);
-    let mut replay = runtime
-        .respond_run(&thread, "assistant", &make("first", "u1")?, &author)
-        .await?;
+    let mut replay = agui::respond_run(
+        &runtime,
+        &thread,
+        "assistant",
+        &make("first", "u1")?,
+        &author,
+    )
+    .await?;
     let mut snapshot = None;
     let mut success = false;
     while let Some(frame) = replay.next().await {
@@ -352,14 +349,14 @@ fn proof_request(
 }
 
 async fn drain_proof_post(runtime: &Runtime, body: &agui::RunAgentInput) -> anyhow::Result<()> {
-    let mut sub = runtime
-        .respond_run(
-            &ThreadId::from("proofs"),
-            "assistant",
-            body,
-            &Author::user("sam"),
-        )
-        .await?;
+    let mut sub = agui::respond_run(
+        runtime,
+        &ThreadId::from("proofs"),
+        "assistant",
+        body,
+        &Author::user("sam"),
+    )
+    .await?;
     within("verified POST", async move {
         while let Some(frame) = sub.next().await {
             let _ = frame?;
@@ -370,8 +367,7 @@ async fn drain_proof_post(runtime: &Runtime, body: &agui::RunAgentInput) -> anyh
 }
 
 async fn proof_error(runtime: &Runtime, body: &agui::RunAgentInput, by: &Author) -> ErrorCode {
-    runtime
-        .respond_run(&ThreadId::from("proofs"), "assistant", body, by)
+    agui::respond_run(runtime, &ThreadId::from("proofs"), "assistant", body, by)
         .await
         .unwrap_err()
         .code()
@@ -393,7 +389,7 @@ async fn verified_request_replays(builder: stonetread::RuntimeBuilder) -> anyhow
     let user = |id: &str, content: &str| json!({"id":id,"role":"user","content":content});
     let opening = proof_request("ask", json!([user("m1", "send")]), json!([]), json!([]));
     drain_proof_post(&runtime, &opening).await?;
-    let q = runtime.snapshot(&thread).await?.pending_questions[0]
+    let q = agui::snapshot(&runtime, &thread).await?.pending_questions[0]
         .id
         .to_string();
     let answer = |id: &str, decision: bool| {
@@ -408,8 +404,7 @@ async fn verified_request_replays(builder: stonetread::RuntimeBuilder) -> anyhow
     drain_proof_post(&runtime, &answer("approved", true)).await?;
     drain_proof_post(&runtime, &answer("approved-copy", true)).await?;
     for id in ["approved", "changed-answer"] {
-        let err = runtime
-            .respond_run(&thread, "assistant", &answer(id, false), &by)
+        let err = agui::respond_run(&runtime, &thread, "assistant", &answer(id, false), &by)
             .await
             .unwrap_err();
         assert_eq!(err.code(), ErrorCode::InvalidArgument);
@@ -425,8 +420,7 @@ async fn verified_request_replays(builder: stonetread::RuntimeBuilder) -> anyhow
         json!([]),
     );
     assert!(
-        runtime
-            .respond_run(&thread, "assistant", &extra, &by)
+        agui::respond_run(&runtime, &thread, "assistant", &extra, &by)
             .await
             .is_err()
     );
@@ -437,7 +431,7 @@ async fn verified_request_replays(builder: stonetread::RuntimeBuilder) -> anyhow
         json!([{"name":"screen","description":"browser tool","parameters":{"type":"object"}}]),
     );
     drain_proof_post(&runtime, &screen).await?;
-    let call = runtime.snapshot(&thread).await?.pending_questions[0]
+    let call = agui::snapshot(&runtime, &thread).await?.pending_questions[0]
         .id
         .to_string();
     let result = |id: &str, value: &str| {
@@ -453,8 +447,7 @@ async fn verified_request_replays(builder: stonetread::RuntimeBuilder) -> anyhow
     drain_proof_post(&runtime, &result("again-screen", "blue")).await?;
     for id in ["answer-screen", "conflicting-screen"] {
         assert_eq!(
-            runtime
-                .respond_run(&thread, "assistant", &result(id, "green"), &by)
+            agui::respond_run(&runtime, &thread, "assistant", &result(id, "green"), &by)
                 .await
                 .unwrap_err()
                 .code(),
@@ -527,16 +520,16 @@ async fn post_with_tools(
         .as_bytes(),
     )
     .unwrap();
-    let mut stream = rt
-        .respond(
-            &ThreadId::from("cards"),
-            "assistant",
-            &request,
-            &Author::user(author),
-            None,
-        )
-        .await
-        .unwrap();
+    let mut stream = agui::respond(
+        rt,
+        &ThreadId::from("cards"),
+        "assistant",
+        &request,
+        &Author::user(author),
+        None,
+    )
+    .await
+    .unwrap();
     within("the POST ends without a later answer", async {
         let mut events = vec![];
         while let Some(frame) = stream.next().await {
@@ -837,7 +830,10 @@ async fn partial_response(
     let asked = client_opening(&rt).await;
     let ids = cards(&asked);
     let thread = ThreadId::from("cards");
-    let questions = rt.snapshot(&thread).await.unwrap().pending_questions;
+    let questions = agui::snapshot(&rt, &thread)
+        .await
+        .unwrap()
+        .pending_questions;
     assert_eq!(questions.len(), 2);
     let call = questions
         .iter()

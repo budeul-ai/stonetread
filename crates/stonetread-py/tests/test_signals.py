@@ -17,7 +17,7 @@ from typing import Any
 
 import pytest
 
-from stonetread import Agent, MemoryStore, Runtime
+from stonetread import Agent, MemoryStore, Runtime, agui
 from stonetread.testing import ScriptedProvider
 
 
@@ -56,10 +56,10 @@ async def test_a_handler_replaced_after_start_warns_at_the_first_sse() -> None:
     try:
         signal.signal(signal.SIGTERM, signal.SIG_DFL)  # a server that installed its own afterwards
         with pytest.warns(RuntimeWarning, match="handle_signals=True has no effect: the SIGTERM handler was replaced"):
-            rt.sse("t-1")
+            agui.sse(rt, "t-1")
         with warnings.catch_warnings():
             warnings.simplefilter("error")
-            rt.sse("t-1")  # once
+            agui.sse(rt, "t-1")  # once
     finally:
         await rt.shutdown()
         signal.signal(signal.SIGTERM, before)

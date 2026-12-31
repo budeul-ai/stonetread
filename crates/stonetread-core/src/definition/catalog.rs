@@ -1,5 +1,6 @@
 use super::{
-    AgentIssue, AgentResources, AgentSpec, AgentSpecError, ModelRef, SpecResult, ToolsetSelection,
+    AgentIssue, AgentResources, AgentSpec, AgentSpecError, CatalogInventory, CatalogMember,
+    CatalogSkill, CatalogTool, CatalogToolset, ModelRef, SpecResult, ToolsetSelection,
     narrow::Narrowed,
 };
 use crate::{
@@ -10,7 +11,6 @@ use futures::{
     FutureExt,
     future::{BoxFuture, try_join_all},
 };
-use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -306,54 +306,54 @@ impl AgentCatalog {
     /// shared toolset. Entries with `skill_only: true` are unavailable as defaults.
     /// The app filters this list before publication.
     #[must_use]
-    pub fn inventory(&self) -> Value {
+    pub fn inventory(&self) -> CatalogInventory<'_> {
         let entries = &self.0;
         let tools = entries
             .tools
             .iter()
-            .map(|(name, group)| {
-                let members = group
+            .map(|(name, group)| CatalogTool {
+                name,
+                skill_only: entries.skill_only.contains(name),
+                members: group
                     .iter()
-                    .map(|tool| {
-                        let permission = tool
-                            .permission_info()
-                            .map(|info| format!("{:?}", info.mode));
-                        json!({
-                            "name": tool.name(),
-                            "description": tool.description(),
-                            "permission": permission,
-                        })
+                    .map(|tool| CatalogMember {
+                        name: tool.name(),
+                        description: tool.description(),
+                        permission: tool.permission_mode(),
                     })
-                    .collect::<Vec<_>>();
-                json!({"name": name, "members": members, "skill_only": entries.skill_only.contains(name)})
+                    .collect(),
             })
-            .collect::<Vec<_>>();
+            .collect();
         let skills = entries
             .skills
             .values()
-            .map(|binding| {
-                let skill = binding.skill();
-                json!({
-                    "name": skill.name(),
-                    "description": skill.description(),
-                    "tools": binding.tool_names().collect::<Vec<_>>(),
-                    "toolsets": binding.toolset_names().collect::<Vec<_>>(),
-                    "approval": skill.read_approval().is_some(),
-                })
+            .map(|binding| CatalogSkill {
+                name: binding.skill().name(),
+                description: binding.skill().description(),
+                tools: binding.tool_names().collect(),
+                toolsets: binding.toolset_names().collect(),
+                approval: binding.skill().read_approval().is_some(),
             })
-            .collect::<Vec<_>>();
-        let sets = entries
+            .collect();
+        let toolsets = entries
             .sets
             .iter()
-            .map(|(name, connection)| {
-                let restricted = entries.skill_only.contains(name);
-                match connection {
-                    Connection::Shared(set) => json!({"name":name,"connector":false,"skill_only":restricted,"policy":set.declared_policy()}),
-                    Connection::Dynamic(_) => json!({"name":name,"connector":true,"skill_only":restricted}),
-                }
+            .map(|(name, connection)| CatalogToolset {
+                name,
+                connector: matches!(connection, Connection::Dynamic(_)),
+                skill_only: entries.skill_only.contains(name),
+                policy: match connection {
+                    Connection::Shared(set) => set.declared_policy(),
+                    Connection::Dynamic(_) => None,
+                },
             })
-            .collect::<Vec<_>>();
-        json!({"tools": tools, "skills": skills, "toolsets": sets, "models": entries.models})
+            .collect();
+        CatalogInventory {
+            models: &entries.models,
+            tools,
+            skills,
+            toolsets,
+        }
     }
 
     fn references(&self, s: &AgentSpec) -> SpecResult<ModelRef> {

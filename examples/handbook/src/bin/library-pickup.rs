@@ -5,10 +5,8 @@ use anyhow::{Context, ensure};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
-use stonetread::prelude::*;
 use stonetread::testing::{Reply, ScriptedProvider};
-use stonetread::{ClientToolResult, QuestionKind, TaskStatus, ToolEffect, ToolResultRef};
-use stonetread::{RunsOn, ToolCallStatus};
+use stonetread::{ClientToolResult, RunsOn, ToolResultRef, prelude::*};
 
 type Shelf = Arc<Mutex<BTreeSet<String>>>;
 
@@ -65,15 +63,14 @@ async fn main() -> anyhow::Result<()> {
         )
         .then_text("Shelf request processed");
     let first = open(store.clone(), shelf.clone(), model.clone()).await?;
-    let batch = first
-        .start_task(TaskRequest::new(
-            &thread,
-            "shelf",
-            &staff,
-            "hold-32",
-            "Prepare the reserved copies",
-        ))
-        .await?;
+    let request = TaskRequest::new(
+        &thread,
+        "shelf",
+        &staff,
+        "hold-32",
+        "Prepare the reserved copies",
+    );
+    let batch = first.start_task(request).await?;
     let questions = batch
         .wait_for_questions(&staff)
         .await?
@@ -129,7 +126,7 @@ async fn main() -> anyhow::Result<()> {
         .then_text("Barcode received");
     let desk = open(store, shelf.clone(), model.clone()).await?;
     let pointer: ToolResultRef = serde_json::from_str(&saved)?;
-    let source = desk.run_handle(&pointer.run).await?;
+    let source = desk.run_handle(&pointer.run);
     let mut stale = pointer.clone();
     stale.revision = "old".into();
     ensure!(stale.resolve(&source, Some(&staff)).await?.is_none());
@@ -148,7 +145,7 @@ async fn main() -> anyhow::Result<()> {
         .run(
             RunRequest::new(&thread, "desk")
                 .requested_by(staff.clone())
-                .message(Message::user("Read the barcode"))
+                .message("Read the barcode")
                 .client_tools([scanner]),
         )
         .await?;

@@ -3,6 +3,14 @@
 # `python -m support.parity --write` (from tests/) brings it up to date.
 
 [[pair]]
+python = "crates/stonetread-py/tests/test_run_progress.py::test_approvals_memory"
+rust = "crates/stonetread/tests/run_progress.rs::approvals_memory"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_run_progress.py::test_approvals_mysql"
+rust = "crates/stonetread/tests/run_progress.rs::approvals_mysql"
+
+[[pair]]
 python = "crates/stonetread-py/tests/test_delegated_approvals.py::test_steering_and_answers_share_the_key"
 rust = "crates/stonetread/tests/delegated_approvals/keyed.rs::steering_and_answers_share_the_key"
 
@@ -455,6 +463,18 @@ python = "crates/stonetread-py/tests/test_runtime.py::test_grouped_settings_keep
 rust = "crates/stonetread/tests/runtime_settings.rs::defaults_unbounded_and_zero_are_distinct"
 
 [[pair]]
+python = "crates/stonetread-py/tests/test_definitions.py::test_publication_uses_only_the_authorized_batch"
+rust = "crates/stonetread/tests/agent_validator.rs::publication_uses_only_the_authorized_batch"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_definitions.py::test_memory_install"
+rust = "crates/stonetread/tests/definition_install.rs::memory_install"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_definitions.py::test_mysql_install"
+rust = "crates/stonetread/tests/definition_install.rs::mysql_install"
+
+[[pair]]
 python = "crates/stonetread-py/tests/test_definitions.py::test_preflight_shares_runtime_definition_settings_without_starting_a_worker"
 rust = "crates/stonetread/tests/runtime_settings.rs::validator_uses_definition_settings_without_a_worker_or_store"
 
@@ -551,8 +571,8 @@ python = "crates/stonetread-py/tests/test_runtime.py::test_run_handle_of_an_unkn
 rust = "crates/stonetread/tests/runtime.rs::run_handle_of_an_unknown_run_is_run_not_found"
 
 [[pair]]
-python = "crates/stonetread-py/tests/test_runtime.py::test_run_handle_status_is_the_status_at_the_read"
-rust = "crates/stonetread/tests/runtime.rs::run_handle_status_is_the_status_at_the_read"
+python = "crates/stonetread-py/tests/test_runtime.py::test_a_reattached_handle_never_caches_status"
+rust = "crates/stonetread/tests/runtime.rs::a_reattached_handle_never_caches_status"
 
 [[pair]]
 python = "crates/stonetread-py/tests/test_runtime.py::test_a_handle_made_on_another_runtime_waits_to_the_result"
@@ -852,7 +872,7 @@ why = "prunes events with the store's own method"
 
 [[rust_only]]
 rust = "crates/stonetread/tests/example_server.rs::the_same_request_sent_twice_is_answered_once"
-why = "Replays the same request through the multi-agent HTTP route and counts routed runs; the Python replay test calls the single-agent Runtime.respond API directly."
+why = "Replays the same request through the multi-agent HTTP route and counts routed runs; the Python replay test calls the single-agent agui.respond API directly."
 
 [[rust_only]]
 rust = "crates/stonetread/tests/example_server.rs::post_runs_takes_a_long_threads_request"

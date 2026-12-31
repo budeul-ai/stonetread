@@ -169,7 +169,7 @@ impl Engine {
             .await?;
         let mut continued = Vec::new();
         for id in ids {
-            continued.push(self.run_handle(&RunRef::new(scope, id)).await?);
+            continued.push(self.read_handle(&RunRef::new(scope, id)).await?);
         }
         Ok(Some(Received {
             messages: Vec::new(),

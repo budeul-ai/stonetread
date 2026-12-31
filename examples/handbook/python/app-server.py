@@ -5,8 +5,7 @@ from contextlib import asynccontextmanager
 import uvicorn
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
-from stonetread import Agent, Author, MemoryStore, RunRef, Runtime, StoneTreadError, Stream, tool
-from stonetread.agui import SSE_HEADERS, last_event_id
+from stonetread import Agent, Author, MemoryStore, RunRef, Runtime, StoneTreadError, Stream, tool, agui
 from stonetread.testing import Call, ScriptedProvider, Text
 
 
@@ -78,7 +77,7 @@ async def dispatch(rt: Runtime, thread: str, request: Request, user: Author):
         if len(body) + len(chunk) > 16 * 1024 * 1024:
             raise HTTPException(413, "요청 본문이 너무 큽니다.")
         body.extend(chunk)
-    received = await rt.receive(thread, bytes(body), by=user)
+    received = await agui.receive(rt, thread, bytes(body), by=user)
     text = "\n".join(message.text for message in received.messages)
     agents = [
         (text.index(f"@{name}"), key)
@@ -103,7 +102,7 @@ def sse(stream: Stream[bytes]) -> StreamingResponse:
         finally:
             await stream.aclose()
 
-    return StreamingResponse(chunks(), media_type="text/event-stream", headers=SSE_HEADERS)
+    return StreamingResponse(chunks(), media_type="text/event-stream", headers=agui.SSE_HEADERS)
 
 
 @app.post("/threads/{thread}/runs")
@@ -111,7 +110,7 @@ async def runs(
     thread: str, request: Request, after: int | None = None, user: Author = Depends(member)
 ):
     rt = request.app.state.runtime
-    stream = await rt.sse(thread, after=after, until_idle=True).open()
+    stream = await agui.sse(rt, thread, after=after, until_idle=True).open()
     try:
         await dispatch(rt, thread, request, user)
     except BaseException:
@@ -128,13 +127,13 @@ async def messages(thread: str, request: Request, user: Author = Depends(member)
 
 @app.get("/threads/{thread}/events", dependencies=[Depends(member)])
 async def events(thread: str, request: Request, after: int | None = None):
-    cursor = after if after is not None else last_event_id(request.headers.get("last-event-id"))
-    return sse(await request.app.state.runtime.sse(thread, after=cursor).open())
+    cursor = after if after is not None else agui.last_event_id(request.headers.get("last-event-id"))
+    return sse(await agui.sse(request.app.state.runtime, thread, after=cursor).open())
 
 
 @app.get("/threads/{thread}", dependencies=[Depends(member)])
 async def history(thread: str, request: Request):
-    return JSONResponse(await request.app.state.runtime.snapshot(thread))
+    return JSONResponse(await agui.snapshot(request.app.state.runtime, thread))
 
 
 @app.post("/threads/{thread}/stop", dependencies=[Depends(member)])
@@ -145,8 +144,8 @@ async def stop(thread: str, request: Request):
 
 @app.get("/threads/{thread}/runs/{run}", dependencies=[Depends(member)])
 async def status(thread: str, run: str, request: Request):
-    handle = await request.app.state.runtime.run_handle(RunRef(thread, run))
-    return JSONResponse(handle.status)
+    handle = request.app.state.runtime.run_handle(RunRef(thread, run))
+    return JSONResponse(await handle.current_status())
 
 
 @app.get("/", response_class=PlainTextResponse)

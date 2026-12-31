@@ -2,7 +2,7 @@
 import asyncio
 from contextlib import aclosing
 
-from stonetread import Agent, MemoryStore, Message, Runtime
+from stonetread import Agent, MemoryStore, Message, Runtime, agui
 from stonetread.testing import Pause, Reply, ScriptedProvider, Text
 
 
@@ -25,7 +25,7 @@ async def main() -> None:
             await pause.entered()
             # 같은 대화에 들어온 다른 사람의 글도 화면에 섞이지 않는다.
             await rt.append(thread, [Message.user("다음 목록 준비 중", author="user:editor")])
-            first = rt.subscribe_run_text(thread, run.run_id, by=reader)
+            first = agui.subscribe_run_text(rt, thread, run.run_id, by=reader)
             async with aclosing(first):
                 async for item in first:
                     if item.kind == "delta":
@@ -38,7 +38,7 @@ async def main() -> None:
         print(f"첫 화면 · {title}")
 
         # 저장한 본문과 커서를 함께 복원한다. 모델에 입력을 다시 보내지 않는다.
-        rest = rt.subscribe_run_text(thread, run.run_id, by=reader, after=cursor)
+        rest = agui.subscribe_run_text(rt, thread, run.run_id, by=reader, after=cursor)
         status = None
         async with aclosing(rest):
             async for item in rest:

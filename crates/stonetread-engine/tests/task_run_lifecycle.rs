@@ -36,11 +36,7 @@ async fn unsupported_keyed_steering_leaves_the_mailbox_untouched() {
         .a()
         .engine
         .start_task(stonetread_engine::TaskRequest::new(
-            &"room".into(),
-            "lead",
-            &by,
-            "one",
-            "work",
+            "room", "lead", &by, "one", "work",
         ))
         .await
         .unwrap();
@@ -86,7 +82,7 @@ async fn task_reads_stop_at_deletion_before_purge(backend: Backend) {
     assert_eq!(result.status, TaskStatus::Completed);
     let root = RunId::from(result.instance_id);
     let private = RunRef::new(ExecutionScope::standalone(&root), root);
-    let run = engine.run_handle(&private).await.unwrap();
+    let run = engine.run_handle(&private);
     h.b().engine.archive_thread(&scope).await.unwrap();
     assert_eq!(
         task.snapshot().await.unwrap().result.as_deref(),
@@ -114,7 +110,7 @@ async fn task_reads_stop_at_deletion_before_purge(backend: Backend) {
     deleted(engine.wait_tasks(t, &[task.id().into()], &by).await);
     deleted(run.wait().await);
     deleted(run.current_status().await);
-    deleted(engine.run_handle(&private).await);
+    deleted(engine.run_handle(&private).current_status().await);
     h.b().engine.delete_thread(&scope).await.unwrap();
     assert!(
         h.base
@@ -219,7 +215,7 @@ async fn completed_task() -> (Harness, stonetread_engine::TaskHandle, ScriptedPr
         .a()
         .engine
         .start_task(stonetread_engine::TaskRequest::new(
-            &"room".into(),
+            "room",
             "lead",
             &person("sam"),
             "one",
@@ -370,7 +366,7 @@ async fn task_result_and_relationships_recheck_the_parent_at_return(backend: Bac
         .unwrap()
         .unwrap()
         .reference;
-    let run = h.a().engine.run_handle(&pointer.run).await.unwrap();
+    let run = h.a().engine.run_handle(&pointer.run);
     h.b().engine.archive_thread(&scope).await.unwrap();
     assert!(pointer.resolve(&run, Some(&by)).await.unwrap().is_some());
     assert_eq!(
@@ -545,12 +541,7 @@ async fn subagent_tool_metadata_follows_its_conversation_during_purge(backend: B
         .find_map(|q| q.body.subagent)
         .unwrap()
         .run_id;
-    let run = h
-        .a()
-        .engine
-        .run_handle(&RunRef::threadless(id))
-        .await
-        .unwrap();
+    let run = h.a().engine.run_handle(&RunRef::threadless(id));
     let call = h.calls(&run.scope).await.remove(0).tool_call_id;
     h.b().engine.archive_thread(&scope).await.unwrap();
     assert!(run.tool_result(&call, Some(&by)).await.unwrap().is_some());

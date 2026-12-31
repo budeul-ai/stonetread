@@ -11,6 +11,7 @@ mod support;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use stonetread::agui;
 
 use serde_json::json;
 use stonetread::event::{
@@ -33,16 +34,18 @@ use support::scripted_agent;
 
 // ---- Store ----
 
-/// A store that counts its calls and hands them to a `MemoryStore`.
+/// Count exact run reads while forwarding every operation to a `MemoryStore`.
 #[derive(Clone, Default)]
 struct Counted {
     inner: MemoryStore,
-    calls: Arc<AtomicUsize>,
+    run_reads: Arc<AtomicUsize>,
 }
 
 impl Counted {
-    fn count(&self, _method: &str) {
-        self.calls.fetch_add(1, Ordering::Relaxed);
+    fn count(&self, method: &str) {
+        if method == "run" {
+            self.run_reads.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -73,7 +76,7 @@ async fn a_store_is_implemented_with_stonetread_alone() -> stonetread::Result<()
         .wait()
         .await?;
     assert_eq!(result.text(), "셌다");
-    assert!(store.calls.load(Ordering::Relaxed) > 0);
+    assert!(store.run_reads.load(Ordering::Relaxed) > 0);
     let thread = ThreadId::generate();
     let input = support::request(
         &thread,
@@ -81,9 +84,15 @@ async fn a_store_is_implemented_with_stonetread_alone() -> stonetread::Result<()
         serde_json::json!([]),
         serde_json::json!([]),
     );
-    let mut stream = runtime
-        .respond(&thread, "assistant", &input, &Author::user("1"), None)
-        .await?;
+    let mut stream = agui::respond(
+        &runtime,
+        &thread,
+        "assistant",
+        &input,
+        &Author::user("1"),
+        None,
+    )
+    .await?;
     while let Some(frame) = stream.next().await {
         frame?;
     }
@@ -95,10 +104,28 @@ async fn a_store_is_implemented_with_stonetread_alone() -> stonetread::Result<()
             .collect::<Vec<_>>(),
         ["hi", "답변 완료"]
     );
-    let independent = runtime.run(RunRequest::threadless("assistant")).await?;
+    let by = Author::user("1");
+    let independent = runtime
+        .run(RunRequest::threadless("assistant").requested_by(&by))
+        .await?;
     assert!(independent.conversation_id().is_none());
     assert_eq!(independent.wait().await?.text(), "독립 작업 완료");
+    let original = independent.run_ref();
+    drop(independent);
     runtime.shutdown().await;
+    // No worker can contribute background reads. Reconnect and read progress
+    // through the public facade, then check a different caller on the same handle.
+    store.run_reads.store(0, Ordering::Relaxed);
+    let run = runtime.run_handle(&original);
+    assert_eq!(run.status, None);
+    assert_eq!(store.run_reads.load(Ordering::Relaxed), 0);
+    assert_eq!(run.progress(&by).await?.origin, original);
+    assert_eq!(store.run_reads.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        run.progress(&Author::user("2")).await.unwrap_err().code(),
+        ErrorCode::RunNotFound
+    );
+    assert_eq!(store.run_reads.load(Ordering::Relaxed), 2);
     provider.assert_done();
     Ok(())
 }
@@ -173,9 +200,7 @@ async fn exact_answer_requires_a_capable_store_for_a_delegated_run() -> stonetre
     let thread = ThreadId::generate();
     let by = Author::user("sam");
     let task = writer
-        .start_task(stonetread::TaskRequest::new(
-            &thread, "mail", &by, "one", "Send",
-        ))
+        .start_task(TaskRequest::new(&thread, "mail", &by, "one", "Send"))
         .await?;
     let questions = support::within("approval", task.wait_for_questions(&by))
         .await?
@@ -184,8 +209,6 @@ async fn exact_answer_requires_a_capable_store_for_a_delegated_run() -> stonetre
     let request = RunRef::standalone_child(task.snapshot().await?.instance_id, &q.run_id);
     let error = reader
         .run_handle(&request)
-        .await
-        .unwrap()
         .answer([Answer::approve(&q.id)], &by)
         .await
         .unwrap_err();

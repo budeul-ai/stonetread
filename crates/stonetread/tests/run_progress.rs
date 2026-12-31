@@ -22,8 +22,8 @@ async fn resume(rt: &Runtime, request: RunRequest, by: &Author) -> anyhow::Resul
     let mut refs = vec![original.clone()];
     for n in 1..=2 {
         let question = handle.wait().await?.pending_questions.remove(0);
-        let progress = rt.run_handle(&original).await?.progress(by).await?;
-        assert_eq!(progress.current.status, RunStatus::Interrupted);
+        let progress = rt.run_handle(&original).progress(by).await?;
+        assert_eq!(progress.current.status, Some(RunStatus::Interrupted));
         assert_eq!(progress.current.run_id, handle.run_id);
         assert_eq!(progress.origin, original);
         assert_eq!(progress.usage, Usage::new(n * 5, n * 2));
@@ -32,7 +32,7 @@ async fn resume(rt: &Runtime, request: RunRequest, by: &Author) -> anyhow::Resul
     }
     assert_eq!(handle.wait().await?.text(), "done");
     for at in refs {
-        let opened = rt.run_handle(&at).await?;
+        let opened = rt.run_handle(&at);
         assert_eq!(
             opened
                 .progress(&Author::user("other"))
@@ -45,7 +45,7 @@ async fn resume(rt: &Runtime, request: RunRequest, by: &Author) -> anyhow::Resul
         assert_eq!(progress.origin, original);
         assert_eq!(progress.agent.as_str(), "desk");
         assert_eq!(progress.current.run_ref(), handle.run_ref());
-        assert_eq!(progress.current.status, RunStatus::Succeeded);
+        assert_eq!(progress.current.status, Some(RunStatus::Succeeded));
         assert_eq!(progress.usage, Usage::new(19, 7));
     }
     Ok(())
@@ -93,7 +93,7 @@ async fn chain(builder: RuntimeBuilder) -> anyhow::Result<()> {
     assert_eq!(stopped.wait().await?.pending_questions.len(), 1);
     stopped.cancel().await?;
     let progress = stopped.progress(&by).await?;
-    assert_eq!(progress.current.status, RunStatus::Cancelled);
+    assert_eq!(progress.current.status, Some(RunStatus::Cancelled));
     assert_eq!(
         progress.current.current_status().await?,
         RunStatus::Interrupted
@@ -103,7 +103,6 @@ async fn chain(builder: RuntimeBuilder) -> anyhow::Result<()> {
     assert!(stopped.progress(&by).await.is_err());
     let standalone = runtime
         .run_handle(&RunRef::threadless("same"))
-        .await?
         .progress(&by)
         .await?;
     assert_eq!(standalone.usage, Usage::new(19, 7));
@@ -157,7 +156,7 @@ async fn a_merged_alias_tracks_one_effective_request() -> anyhow::Result<()> {
     let first = rt.run(req("first")).await?;
     tokio::time::timeout(Duration::from_secs(10), pause.entered()).await?;
     let progress = first.progress(&by).await?;
-    assert_eq!(progress.current.status, RunStatus::Running);
+    assert_eq!(progress.current.status, Some(RunStatus::Running));
     assert_eq!(progress.usage, Usage::default());
     let alias = rt.run(req("extra")).await?;
     pause.release();
@@ -300,7 +299,7 @@ async fn parked_parent(builder: RuntimeBuilder, clock: ClockOffset) -> anyhow::R
             end.current.status,
             stops.0.load(Ordering::SeqCst)
         ),
-        (RunStatus::Running, RunStatus::Cancelled, 2)
+        (Some(RunStatus::Running), Some(RunStatus::Cancelled), 2)
     );
     Ok(())
 }

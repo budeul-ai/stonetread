@@ -195,8 +195,6 @@ async fn restart(store: Arc<dyn Store>, peer: Arc<dyn Store>) {
     assert_eq!(saved.call.unwrap().status, ToolCallStatus::AwaitingApproval);
     assert_eq!(
         rt.run_handle(&saved.run)
-            .await
-            .unwrap()
             .answer([Answer::approve(&question.id)], &requester())
             .await
             .unwrap_err()
@@ -217,7 +215,7 @@ async fn restart(store: Arc<dyn Store>, peer: Arc<dyn Store>) {
     let restored = rt.tool_invocation(&root, &owner()).await.unwrap();
     assert_eq!(restored.question.unwrap().id, question.id);
     let by = owner();
-    let reopened = rt.run_handle(&saved.run).await.unwrap();
+    let reopened = rt.run_handle(&saved.run);
     let (left, right) = tokio::join!(
         reopened.answer([Answer::approve(&question.id)], &by),
         reopened.answer([Answer::approve(&question.id)], &by),
@@ -258,7 +256,7 @@ async fn assert_private_and_purge(
     // A standard result reader must not bypass the account owner's view.
     assert!(rt.tool_invocation(&root, &requester()).await.is_err());
     for run in [&RunRef::threadless(&root), resumed] {
-        let opened = rt.run_handle(run).await.unwrap();
+        let opened = rt.run_handle(run);
         assert!(matches!(
             opened.messages().await,
             Err(error) if error.code() == ErrorCode::RunNotFound
@@ -630,8 +628,6 @@ async fn binding_removal_owner_change_and_policy_recheck_prevent_dispatch() {
         .unwrap();
         let next = second
             .run_handle(&handle.run_ref())
-            .await
-            .unwrap()
             .answer([Answer::approve(question.id)], &owner())
             .await
             .unwrap();
@@ -834,13 +830,7 @@ async fn visibility_is_required_and_a_permissive_hook_cannot_replace_the_account
     visible.store(false, Ordering::SeqCst);
     assert!(rt.tool_invocation(input.root_id(), &owner()).await.is_err());
     assert!(root.messages().await.is_err());
-    let reopened = rt
-        .run_handle(&root.run_ref())
-        .await
-        .unwrap()
-        .wait()
-        .await
-        .unwrap();
+    let reopened = rt.run_handle(&root.run_ref()).wait().await.unwrap();
     assert!(
         matches!(reopened.outcome, stonetread::Outcome::Interrupted(ref questions) if questions.is_empty())
     );
@@ -960,8 +950,6 @@ async fn interrupted_dispatch(
     let q = pending(&first, &root, &requester()).await;
     let next = first
         .run_handle(&root.run_ref())
-        .await
-        .unwrap()
         .answer([Answer::approve(q.id)], &requester())
         .await
         .unwrap();
@@ -987,13 +975,7 @@ async fn interrupted_dispatch(
     };
     let second = next_host.clock(clock).build().await.unwrap();
     second.test_control().tick_sweep().await;
-    second
-        .run_handle(&carrying)
-        .await
-        .unwrap()
-        .wait()
-        .await
-        .unwrap();
+    second.run_handle(&carrying).wait().await.unwrap();
     let state = second
         .tool_invocation(input.root_id(), &requester())
         .await

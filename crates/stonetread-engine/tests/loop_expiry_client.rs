@@ -880,7 +880,7 @@ async fn an_absorbed_request_with_client_tools_replaces_the_queued_runs() {
             )
             .await
             .unwrap();
-        assert_eq!(queued.status, RunStatus::Queued);
+        assert_eq!(queued.status, Some(RunStatus::Queued));
         let mut again = ask(&t, "a").message(mine("그리고")).requested_by(minsu());
         if let Some(tools) = absorbed.clone() {
             again = again.client_tools(tools);

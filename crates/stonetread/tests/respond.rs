@@ -5,12 +5,13 @@
 mod support;
 
 use serde_json::{Value, json};
+use stonetread::agui;
 use stonetread::agui::{Event, StreamCheck};
 use stonetread::store::RunRecord;
 use stonetread::testing::{Pause, Reply, ScriptedProvider};
 use stonetread::{
-    ErrorCode, ExecutionScope, OutputSpeed, RunStatus, Subscribe, Subscription,
-    agui::AguiRunOptions,
+    ErrorCode, ExecutionScope, OutputSpeed, RunStatus, agui::AguiRunOptions, agui::Subscribe,
+    agui::Subscription,
 };
 use stonetread::{ToolCallStatus, agui::Frame, prelude::*};
 use support::sse::{shown_text, type_of};
@@ -119,7 +120,7 @@ async fn respond_gives_the_stored_state_and_the_stream_of_the_two_steps() -> sto
         .agent(scripted_agent("assistant", vec![]))
         .build()
         .await?;
-    let received = a.receive(&thread, &body, &me).await?;
+    let received = agui::receive(&a, &thread, &body, &me).await?;
     if !received.messages.is_empty() {
         a.run(
             RunRequest::new(&thread, "assistant")
@@ -128,10 +129,7 @@ async fn respond_gives_the_stored_state_and_the_stream_of_the_two_steps() -> sto
         )
         .await?;
     }
-    let two = all(a
-        .subscribe(&thread, Subscribe::after(0).until_idle())
-        .await?)
-    .await;
+    let two = all(agui::subscribe(&a, &thread, Subscribe::after(0).until_idle()).await?).await;
 
     // The one call.
     let (store_b, model_b) = (MemoryStore::new(), script());
@@ -139,7 +137,7 @@ async fn respond_gives_the_stored_state_and_the_stream_of_the_two_steps() -> sto
         .agent(scripted_agent("assistant", vec![]))
         .build()
         .await?;
-    let one = all(b.respond(&thread, "assistant", &body, &me, Some(0)).await?).await;
+    let one = all(agui::respond(&b, &thread, "assistant", &body, &me, Some(0)).await?).await;
 
     // With `Some(0)` there is no catch-up, so the lists do not depend on timing.
     assert_eq!(shape(&two), shape(&one));
@@ -182,11 +180,8 @@ async fn respond_carries_on_the_answers_of_resume_and_starts_no_run() -> stonetr
         json!([]),
         json!([]),
     );
-    all(runtime
-        .respond(&thread, "assistant", &asking, &me, Some(0))
-        .await?)
-    .await;
-    let asks = runtime.snapshot(&thread).await?.pending_questions;
+    all(agui::respond(&runtime, &thread, "assistant", &asking, &me, Some(0)).await?).await;
+    let asks = agui::snapshot(&runtime, &thread).await?.pending_questions;
     assert_eq!(asks.len(), 1);
     let position = runtime.last_event_seq(&thread).await?;
 
@@ -196,10 +191,9 @@ async fn respond_carries_on_the_answers_of_resume_and_starts_no_run() -> stonetr
         json!([{ "interruptId": asks[0].id.as_str(), "status": "resolved", "payload": { "approved": true } }]),
         json!([]),
     );
-    let resumed = all(runtime
-        .respond(&thread, "assistant", &answer, &me, Some(position))
-        .await?)
-    .await;
+    let resumed =
+        all(agui::respond(&runtime, &thread, "assistant", &answer, &me, Some(position)).await?)
+            .await;
     assert_eq!(text(&resumed), "보냈습니다");
     assert!(
         resumed
@@ -238,11 +232,8 @@ async fn an_answer_that_is_not_allowed_stores_nothing_and_starts_no_run() -> sto
         json!([]),
         json!([]),
     );
-    all(runtime
-        .respond(&thread, "assistant", &asking, &me, Some(0))
-        .await?)
-    .await;
-    let asks = runtime.snapshot(&thread).await?.pending_questions;
+    all(agui::respond(&runtime, &thread, "assistant", &asking, &me, Some(0)).await?).await;
+    let asks = agui::snapshot(&runtime, &thread).await?.pending_questions;
     let position = runtime.last_event_seq(&thread).await?;
 
     // Someone who did not ask answers, and writes a new message too.
@@ -252,16 +243,16 @@ async fn an_answer_that_is_not_allowed_stores_nothing_and_starts_no_run() -> sto
         json!([{ "interruptId": asks[0].id.as_str(), "status": "resolved", "payload": { "approved": true } }]),
         json!([]),
     );
-    let refused = runtime
-        .respond(
-            &thread,
-            "assistant",
-            &by_another,
-            &Author::user("2"),
-            Some(position),
-        )
-        .await
-        .unwrap_err();
+    let refused = agui::respond(
+        &runtime,
+        &thread,
+        "assistant",
+        &by_another,
+        &Author::user("2"),
+        Some(position),
+    )
+    .await
+    .unwrap_err();
     assert_eq!(refused.code(), ErrorCode::AnswerNotAllowed);
     assert_eq!(runtime.last_event_seq(&thread).await?, position);
     assert_eq!(runs(&store, &thread).await.len(), 1);
@@ -291,10 +282,8 @@ async fn respond_gives_the_run_the_tools_the_screen_offers() -> stonetread::Resu
         json!([]),
         tools.clone(),
     );
-    let first = all(runtime
-        .respond(&thread, "assistant", &asking, &me, Some(0))
-        .await?)
-    .await;
+    let first =
+        all(agui::respond(&runtime, &thread, "assistant", &asking, &me, Some(0)).await?).await;
     checked(&first);
     assert!(model.requests()[0].tool_names().contains(&"pick_date"));
     let calls = support::calls(&store, &thread).await;
@@ -311,10 +300,9 @@ async fn respond_gives_the_run_the_tools_the_screen_offers() -> stonetread::Resu
         json!([]),
         tools,
     );
-    let second = all(runtime
-        .respond(&thread, "assistant", &result, &me, Some(position))
-        .await?)
-    .await;
+    let second =
+        all(agui::respond(&runtime, &thread, "assistant", &result, &me, Some(position)).await?)
+            .await;
     assert_eq!(text(&second), "화요일로 했습니다");
     assert_eq!(runs(&store, &thread).await.len(), 2);
     runtime.shutdown().await;
@@ -338,31 +326,31 @@ async fn a_request_while_a_run_is_in_progress_is_merged_and_the_stream_covers_bo
         .agent(scripted_agent("assistant", vec![noop()]))
         .build()
         .await?;
-    let first = runtime
-        .respond(
-            &thread,
-            "assistant",
-            &request(&thread, json!([user("u1", "하나")]), json!([]), json!([])),
-            &me,
-            None,
-        )
-        .await?;
+    let first = agui::respond(
+        &runtime,
+        &thread,
+        "assistant",
+        &request(&thread, json!([user("u1", "하나")]), json!([]), json!([])),
+        &me,
+        None,
+    )
+    .await?;
     within("the model", pause.entered()).await;
 
-    let second = runtime
-        .respond(
+    let second = agui::respond(
+        &runtime,
+        &thread,
+        "assistant",
+        &request(
             &thread,
-            "assistant",
-            &request(
-                &thread,
-                json!([user("u1", "하나"), user("u2", "둘")]),
-                json!([]),
-                json!([]),
-            ),
-            &me,
-            None,
-        )
-        .await?;
+            json!([user("u1", "하나"), user("u2", "둘")]),
+            json!([]),
+            json!([]),
+        ),
+        &me,
+        None,
+    )
+    .await?;
     let statuses =
         |runs: Vec<RunRecord>| -> Vec<RunStatus> { runs.iter().map(|run| run.status).collect() };
     assert_eq!(
@@ -406,10 +394,7 @@ async fn an_unknown_agent_fails_the_run_not_the_call() -> stonetread::Result<()>
         .build()
         .await?;
 
-    let frames = all(runtime
-        .respond(&thread, "nobody", &body, &me, Some(0))
-        .await?)
-    .await;
+    let frames = all(agui::respond(&runtime, &thread, "nobody", &body, &me, Some(0)).await?).await;
     let error = frames
         .iter()
         .find(|frame| matches!(frame.known_event(), Event::RunError(_)))
@@ -437,8 +422,7 @@ async fn a_malformed_agent_key_is_invalid_id_and_stores_nothing() -> stonetread:
         .build()
         .await?;
 
-    let error = runtime
-        .respond(&thread, "no body", &body, &me, None)
+    let error = agui::respond(&runtime, &thread, "no body", &body, &me, None)
         .await
         .unwrap_err();
     assert_eq!(error.code(), ErrorCode::InvalidId);
@@ -463,26 +447,18 @@ async fn a_request_with_nothing_new_starts_no_run_and_still_gets_a_stream() -> s
         .agent(scripted_agent("assistant", vec![]))
         .build()
         .await?;
-    all(runtime
-        .respond(&thread, "assistant", &body, &me, None)
-        .await?)
-    .await;
+    all(agui::respond(&runtime, &thread, "assistant", &body, &me, None).await?).await;
     let before = runtime.last_event_seq(&thread).await?;
 
-    let joined = all(runtime
-        .respond(&thread, "assistant", &body, &me, None)
-        .await?)
-    .await;
+    let joined = all(agui::respond(&runtime, &thread, "assistant", &body, &me, None).await?).await;
     assert!(!joined.is_empty());
     checked(&joined);
     assert!(matches!(
         joined.last().map(Frame::known_event),
         Some(Event::RunFinished(_))
     ));
-    let after = all(runtime
-        .respond(&thread, "assistant", &body, &me, Some(before))
-        .await?)
-    .await;
+    let after =
+        all(agui::respond(&runtime, &thread, "assistant", &body, &me, Some(before)).await?).await;
     assert!(!after.is_empty());
     checked(&after);
     assert!(matches!(after[0].known_event(), Event::RunStarted(_)));
@@ -504,8 +480,7 @@ async fn respond_after_shutdown_is_shut_down_and_stores_nothing() -> stonetread:
         .build()
         .await?;
     runtime.shutdown().await;
-    let error = runtime
-        .respond(&thread, "assistant", &body, &me, None)
+    let error = agui::respond(&runtime, &thread, "assistant", &body, &me, None)
         .await
         .unwrap_err();
     assert_eq!(error.code(), ErrorCode::ShutDown);
@@ -533,15 +508,12 @@ async fn a_request_with_a_new_message_and_an_answer_does_both() -> stonetread::R
         json!([]),
         json!([]),
     );
-    all(runtime
-        .respond(&thread, "assistant", &asking, &me, Some(0))
-        .await?)
-    .await;
-    let asks = runtime.snapshot(&thread).await?.pending_questions;
+    all(agui::respond(&runtime, &thread, "assistant", &asking, &me, Some(0)).await?).await;
+    let asks = agui::snapshot(&runtime, &thread).await?.pending_questions;
     assert_eq!(asks.len(), 1);
     let position = runtime.last_event_seq(&thread).await?;
     // What the client holds at `position`: the conversation as a snapshot gives it.
-    let snapshot = serde_json::to_value(runtime.snapshot(&thread).await?).unwrap();
+    let snapshot = serde_json::to_value(agui::snapshot(&runtime, &thread).await?).unwrap();
     let held: Vec<stonetread::agui::Message> =
         serde_json::from_value(snapshot["messages"].clone()).unwrap();
 
@@ -551,10 +523,8 @@ async fn a_request_with_a_new_message_and_an_answer_does_both() -> stonetread::R
         json!([{ "interruptId": asks[0].id.as_str(), "status": "resolved", "payload": { "approved": true } }]),
         json!([]),
     );
-    let frames = all(runtime
-        .respond(&thread, "assistant", &both, &me, Some(position))
-        .await?)
-    .await;
+    let frames =
+        all(agui::respond(&runtime, &thread, "assistant", &both, &me, Some(position)).await?).await;
     let mut check = StreamCheck::new(&held);
     for frame in &frames {
         check.observe(&frame.known_event()).unwrap();
@@ -622,14 +592,15 @@ async fn respond_while_shutting_down_stores_queues_and_is_shut_down() -> stonetr
     };
     let probe = ThreadId::generate();
     wait_until("the shutdown to begin", || async {
-        runtime.subscribe(&probe, Subscribe::join()).await.is_err()
+        agui::subscribe(&runtime, &probe, Subscribe::join())
+            .await
+            .is_err()
     })
     .await;
 
     let thread = ThreadId::from("t-1");
     let body = request(&thread, json!([user("u1", "안녕")]), json!([]), json!([]));
-    let error = runtime
-        .respond(&thread, "assistant", &body, &me, None)
+    let error = agui::respond(&runtime, &thread, "assistant", &body, &me, None)
         .await
         .unwrap_err();
     assert_eq!(error.code(), ErrorCode::ShutDown);
@@ -683,8 +654,7 @@ async fn mysql_failed_response_reservation_rolls_back_the_entire_first_request()
     let by = Author::user("1");
     let body = request(&thread, json!([user("m1", "hi")]), json!([]), json!([]));
     sqlx::raw_sql("CREATE TRIGGER reject_reservation BEFORE INSERT ON st_runs FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'reservation failed'").execute(store.pool()).await?;
-    let err = rt
-        .respond(&thread, "assistant", &body, &by, None)
+    let err = agui::respond(&rt, &thread, "assistant", &body, &by, None)
         .await
         .expect_err("injected error");
     assert_eq!(err.code(), ErrorCode::StoreFailed);
@@ -699,10 +669,8 @@ async fn mysql_failed_response_reservation_rolls_back_the_entire_first_request()
         .execute(store.pool())
         .await?;
     for _ in 0..2 {
-        let frames = all(rt
-            .respond(&thread, "assistant", &body, &by, Some(0))
-            .await?)
-        .await;
+        let frames =
+            all(agui::respond(&rt, &thread, "assistant", &body, &by, Some(0)).await?).await;
         assert_eq!(text(&frames), "answer");
     }
     assert_eq!(rt.stored_messages(&thread).await?.len(), 2);
@@ -735,7 +703,6 @@ async fn another_worker_starts_a_response_committed_before_the_first_worker_coul
     worker.test_control().tick_sweep().await;
     let result = worker
         .run_handle(&RunRef::new(&thread, "accepted"))
-        .await?
         .wait()
         .await?;
     assert_eq!(result.text(), "answer");
@@ -780,30 +747,33 @@ async fn accept_agui_records_options_and_replays_on_both_streams() -> stonetread
         .skills(["brief", "brief"])
         .output_speed(OutputSpeed::Unlimited);
     let invalid = AguiRunOptions::new().output_speed(OutputSpeed::chars_per_sec(0));
-    let err = rt
-        .accept_agui_with(&thread, "assistant", &body, &me, invalid)
+    let err = agui::accept_with(&rt, &thread, "assistant", &body, &me, invalid)
         .await
         .unwrap_err();
     assert_eq!(err.code(), ErrorCode::InvalidArgument);
     assert!(rt.stored_messages(&thread).await?.is_empty());
-    let accepted = rt
-        .accept_agui_with(&thread, "assistant", &body, &me, options.clone())
-        .await?;
+    let accepted =
+        agui::accept_with(&rt, &thread, "assistant", &body, &me, options.clone()).await?;
     assert_eq!(accepted, ["client-run"]);
     assert_eq!(
-        rt.accept_agui_with(&thread, "assistant", &body, &me, options.clone())
-            .await?,
+        agui::accept_with(&rt, &thread, "assistant", &body, &me, options.clone()).await?,
         accepted
     );
     for cursor in [None, Some(0)] {
-        let frames = all(rt
-            .respond_with(&thread, "assistant", &body, &me, cursor, options.clone())
-            .await?)
+        let frames = all(agui::respond_with(
+            &rt,
+            &thread,
+            "assistant",
+            &body,
+            &me,
+            cursor,
+            options.clone(),
+        )
+        .await?)
         .await;
         assert_eq!(text(&frames), "Summary.");
     }
-    let changed = rt
-        .accept_agui_with(&thread, "assistant", &body, &me, AguiRunOptions::new())
+    let changed = agui::accept_with(&rt, &thread, "assistant", &body, &me, AguiRunOptions::new())
         .await
         .unwrap_err();
     assert_eq!(changed.code(), ErrorCode::InvalidArgument);
@@ -840,11 +810,8 @@ async fn configured_agui_resumes_and_reserves_the_new_input_atomically() -> ston
         .build()
         .await?;
     let first = request(&thread, json!([user("m1", "Send.")]), json!([]), json!([]));
-    all(rt
-        .respond(&thread, "assistant", &first, &me, Some(0))
-        .await?)
-    .await;
-    let asks = rt.snapshot(&thread).await?.pending_questions;
+    all(agui::respond(&rt, &thread, "assistant", &first, &me, Some(0)).await?).await;
+    let asks = agui::snapshot(&rt, &thread).await?.pending_questions;
     let mut both = request(
         &thread,
         json!([user("m1", "Send."), user("m2", "Also summarize.")]),
@@ -854,32 +821,28 @@ async fn configured_agui_resumes_and_reserves_the_new_input_atomically() -> ston
     both.run_id = "mixed".into();
     let before = rt.last_event_seq(&thread).await?;
     let options = AguiRunOptions::new().skill("brief");
-    let failed = rt
-        .accept_agui_with(
-            &thread,
-            "assistant",
-            &both,
-            &me,
-            options.clone().starts_after("missing"),
-        )
-        .await
-        .unwrap_err();
+    let failed = agui::accept_with(
+        &rt,
+        &thread,
+        "assistant",
+        &both,
+        &me,
+        options.clone().starts_after("missing"),
+    )
+    .await
+    .unwrap_err();
     assert_eq!(failed.code(), ErrorCode::RunNotFound);
     assert_eq!(rt.last_event_seq(&thread).await?, before);
-    assert_eq!(rt.snapshot(&thread).await?.pending_questions, asks);
+    assert_eq!(agui::snapshot(&rt, &thread).await?.pending_questions, asks);
     assert_eq!(runs(&store, &thread).await.len(), 1);
-    let accepted = rt
-        .accept_agui_with(&thread, "assistant", &both, &me, options.clone())
-        .await?;
+    let accepted =
+        agui::accept_with(&rt, &thread, "assistant", &both, &me, options.clone()).await?;
     assert_eq!(accepted.len(), 1);
     assert_ne!(accepted[0].as_str(), "mixed");
-    let carrier = rt
-        .run_handle(&RunRef::new(&thread, accepted[0].clone()))
-        .await?;
+    let carrier = rt.run_handle(&RunRef::new(&thread, accepted[0].clone()));
     assert_eq!(carrier.wait().await?.text(), "Sent.");
     assert_eq!(
-        rt.accept_agui_with(&thread, "assistant", &both, &me, options)
-            .await?,
+        agui::accept_with(&rt, &thread, "assistant", &both, &me, options).await?,
         accepted
     );
     assert_eq!(runs(&store, &thread).await.len(), 2);

@@ -5,12 +5,8 @@ use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
 };
-use stonetread::{
-    Outcome, ToolsetPolicy,
-    definition::{AgentStore, MemoryAgents},
-    prelude::*,
-    testing::{ScriptedProvider, ScriptedToolset},
-};
+use stonetread::prelude::*;
+use stonetread::testing::{ScriptedProvider, ScriptedToolset};
 
 /// Check the headline.
 #[tool(open)]
@@ -74,6 +70,16 @@ async fn main() -> Result<()> {
                 .build(),
         )
         .build()?;
+    // An editor can read the declarations without connecting to the press.
+    let inventory = catalog.inventory();
+    ensure!(inventory.tools[0].skill_only);
+    ensure!(
+        inventory
+            .toolsets
+            .iter()
+            .any(|t| t.connector && t.name == "press")
+    );
+    ensure!(bindings.load(Ordering::SeqCst) == 0);
     ensure!(
         catalog
             .check(&AgentSpec::from_yaml(format!("{ROLE}tools: [headline]"))?)
@@ -93,7 +99,10 @@ async fn main() -> Result<()> {
         .build()
         .await?;
     roles
-        .create(rt.check_agent(AgentSpec::from_yaml(ROLE)?).await?, &owner)
+        .create(
+            rt.validator()?.check(AgentSpec::from_yaml(ROLE)?).await?,
+            &owner,
+        )
         .await?;
     ensure!(bindings.load(Ordering::SeqCst) == 0);
     let thread = ThreadId::from("issue");
@@ -101,7 +110,7 @@ async fn main() -> Result<()> {
         .run(
             RunRequest::new(&thread, "editor")
                 .requested_by(&owner)
-                .message(Message::user("Check and publish.")),
+                .message("Check and publish."),
         )
         .await?
         .wait()

@@ -1,8 +1,6 @@
 use serde_json::json;
 use stonetread::mcp::{McpToolset, McpToolsetConfig};
-use stonetread::prelude::*;
-use stonetread::testing::ScriptedProvider;
-use stonetread::{Outcome, ToolsetPolicy};
+use stonetread::{prelude::*, testing::ScriptedProvider};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {

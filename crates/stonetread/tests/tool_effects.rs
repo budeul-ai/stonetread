@@ -134,9 +134,7 @@ async fn declarations(store: Arc<dyn Store>, peer: Arc<dyn Store>) {
         .await
         .unwrap();
     let task = rt
-        .start_task(stonetread::TaskRequest::new(
-            &thread, "lead", &user, "one", "Check",
-        ))
+        .start_task(TaskRequest::new(&thread, "lead", &user, "one", "Check"))
         .await
         .unwrap();
     assert_eq!(task.wait().await.unwrap().status, TaskStatus::Completed);
@@ -234,7 +232,7 @@ async fn changed_approval(store: Arc<dyn Store>, peer: Arc<dyn Store>, remote: b
     let (old, first_set) = build(store, ToolEffect::ReadOnly);
     let rt = old.build().await.unwrap();
     let task = rt
-        .start_task(stonetread::TaskRequest::new(
+        .start_task(TaskRequest::new(
             &thread, "lead", &user, "question", "One call",
         ))
         .await
@@ -301,8 +299,8 @@ async fn unconfirmed(store: Arc<dyn Store>) {
         .await
         .unwrap();
     let task = rt
-        .start_task(stonetread::TaskRequest::new(
-            &ThreadId::generate(),
+        .start_task(TaskRequest::new(
+            ThreadId::generate(),
             "lead",
             &user,
             "unknown",
@@ -348,7 +346,7 @@ async fn skill_reads(store: Arc<dyn Store>, peer: Arc<dyn Store>) {
         .await
         .unwrap();
     let task = runtime
-        .start_task(stonetread::TaskRequest::new(
+        .start_task(TaskRequest::new(
             &thread,
             "lead",
             &reader,

@@ -25,7 +25,7 @@ async fn separate_private_and_public_questions(app: App) {
         .build()
         .await
         .unwrap();
-    let task = app.task(&rt, "private", TaskOptions::new()).await;
+    let task = rt.start_task(app.mail("private")).await.unwrap();
     let private = app.question(&task).await;
     let desk = rt
         .run(
@@ -87,15 +87,13 @@ async fn visibility_timeout_and_exact_run(app: App) {
         .build()
         .await
         .unwrap();
-    let task = app.task(&rt, "policies", TaskOptions::new()).await;
+    let task = rt.start_task(app.mail("policies")).await.unwrap();
     let q = app.question(&task).await;
     let slow = Author::user("slow");
     assert_eq!(rt.questions_for(&app.thread, &slow).await.unwrap(), []);
     let run = RunRef::standalone_child(task.snapshot().await.unwrap().instance_id, &q.run_id);
     let error = rt
         .run_handle(&run)
-        .await
-        .unwrap()
         .answer([Answer::approve(&q.id)], &slow)
         .await
         .unwrap_err();
@@ -113,8 +111,6 @@ async fn visibility_timeout_and_exact_run(app: App) {
     assert_eq!(app.questions(&peer).await, std::slice::from_ref(&q));
     let continuation = peer
         .run_handle(&run)
-        .await
-        .unwrap()
         .answer([Answer::approve(&q.id)], &app.user)
         .await
         .unwrap();

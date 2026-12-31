@@ -2,9 +2,7 @@
 use std::sync::{Arc, Mutex};
 
 use serde_json::json;
-use stonetread::prelude::*;
-use stonetread::testing::ScriptedProvider;
-use stonetread::{GrantQuery, Outcome, Remember};
+use stonetread::{GrantQuery, Remember, prelude::*, testing::ScriptedProvider};
 
 type Notes = Arc<Mutex<Vec<(String, String)>>>;
 

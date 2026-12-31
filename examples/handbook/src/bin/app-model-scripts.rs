@@ -20,9 +20,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .model("scripted:reviewer")
                 .build()?,
         )
-        .worker(stonetread::WorkerSettings {
+        .worker(WorkerSettings {
             flush_interval: Duration::from_millis(1),
-            ..stonetread::WorkerSettings::default()
+            ..WorkerSettings::default()
         })
         .build()
         .await?;

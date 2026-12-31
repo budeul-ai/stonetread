@@ -612,7 +612,7 @@ async fn b12_a_lost_reply_on_finish_is_already_applied(backend: Backend) {
     let next_hold = Hold::new();
     h.body.script("b", vec![Act::Hold(next_hold.clone())]);
     let queued = h.a().engine.run(ask(&t, "b")).await.unwrap();
-    assert_eq!(queued.status, RunStatus::Queued);
+    assert_eq!(queued.status, Some(RunStatus::Queued));
     h.a().store.fault_next("finish_run", Fault::AfterCommit);
     hold.release();
     let result = r.wait().await.unwrap();

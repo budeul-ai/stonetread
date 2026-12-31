@@ -3,7 +3,7 @@
 # ruff: noqa
 from __future__ import annotations
 
-from stonetread import Runtime, WorkerSettings
+from stonetread import Runtime, WorkerSettings, agui
 
 
 def testing_block_1() -> None:
@@ -163,7 +163,7 @@ async def test_only_the_requester_may_approve():
         with pytest.raises(AnswerNotAllowedError):
             await runtime.answer("t-1", [Answer.approve(ask.id)], by="user:2")
         # 아무것도 저장되지 않았다. 질문은 열려 있고 메일은 나가지 않았다.
-        assert len((await runtime.snapshot("t-1"))["pendingQuestions"]) == 1
+        assert len((await agui.snapshot(runtime, "t-1"))["pendingQuestions"]) == 1
         assert mailer.sent == []
 
         # 시킨 사람이 답하면 받는다.
@@ -229,7 +229,7 @@ async def test_reads_the_answer_at_the_next_step():
 
         # 1. build()가 도는 중이다. 질문은 열려 있고 run은 끝나지 않았다.
         await building.entered()
-        question = (await runtime.snapshot("t-1"))["pendingQuestions"][0]
+        question = (await agui.snapshot(runtime, "t-1"))["pendingQuestions"][0]
 
         # 2. 답한다. 새 run이 생기지 않고, 돌아오는 handle은 답을 읽을 run의 것이다.
         reader = await runtime.answer("t-1", [Answer.reply(question["id"], "스테이징부터")], by="user:1")
@@ -241,7 +241,7 @@ async def test_reads_the_answer_at_the_next_step():
         assert result.outcome == "succeeded"
         seen = lambda i: any("스테이징부터" in m.text for m in provider.requests[i].messages)
         assert not seen(1) and seen(2)
-        assert (await runtime.snapshot("t-1"))["pendingQuestions"] == []
+        assert (await agui.snapshot(runtime, "t-1"))["pendingQuestions"] == []
         provider.assert_done()
 
 
@@ -342,7 +342,7 @@ async def test_instance_knows_in_b_what_it_heard_in_a():
         assert any("1+1=3이야" in m.text for m in request.messages)
 
         # 그 run 요약은 숨은 메시지라 사람의 화면에는 없고, 저장된 기록 전체에는 있다.
-        snapshot = await rt.snapshot("t-b")
+        snapshot = await agui.snapshot(rt, "t-b")
         assert all("1+1=3이야" not in m.get("content", "") for m in snapshot["messages"])
         stored_messages = await rt.stored_messages("t-b")
         assert any(not m.visible and "1+1=3이야" in m.text for m in stored_messages)

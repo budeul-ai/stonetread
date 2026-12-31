@@ -3,16 +3,7 @@
 import asyncio
 import sys
 
-from stonetread import (
-    Agent,
-    Answer,
-    Approval,
-    MemoryStore,
-    Message,
-    Runtime,
-    ToolContext,
-    tool,
-)
+from stonetread import Agent, Answer, Approval, MemoryStore, Message, Runtime, ToolContext, tool
 from stonetread.testing import Call, ScriptedProvider, Text
 
 

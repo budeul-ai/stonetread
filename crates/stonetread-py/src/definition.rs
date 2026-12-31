@@ -16,9 +16,10 @@ use pyo3::{
 use std::sync::Arc;
 use stonetread::{
     AgentCatalog, AgentKey, AgentSpec, ResolveError, RunStart, Runtime, RuntimeBuilder,
-    definition::AgentDir, definition::AgentLayer, definition::AgentRead, definition::AgentSource,
-    definition::AgentSpecError, definition::CandidateRef, definition::CheckedAgent,
-    definition::RunDefinition, definition::RunDefinitionRead, definition::StoredAgent,
+    definition::{
+        AgentDir, AgentLayer, AgentRead, AgentSource, AgentSpecError, AgentValidator, CandidateRef,
+        CheckedAgent, RunDefinition, RunDefinitionRead, StoredAgent,
+    },
 };
 
 mod stores;
@@ -131,7 +132,7 @@ impl PyChecked {
     }
     /// Default and skill-specific tools recorded by the publication validator.
     fn tool_requirements<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        convert::serialized(py, &self.0.tool_requirements())
+        convert::serialized(py, self.0.tool_requirements())
     }
 }
 
@@ -151,32 +152,89 @@ fn checked(
     Ok(Bound::new(py, PyChecked(checked))?.into_any())
 }
 
-/// Keep the Python definition hooks alive only for this validation.
-pub(crate) fn preflight<'py>(
-    py: Python<'py>,
+/// Validate drafts using the same definition settings as the execution worker.
+#[pyclass(frozen, module = "stonetread.definition", name = "AgentValidator")]
+pub(crate) struct PyValidator {
+    validator: AgentValidator,
+    // Preflight hooks belong to the validator. Live workers own their own hooks.
+    hooks: Option<Handed>,
+}
+
+impl PyValidator {
+    pub(crate) fn running(py: Python<'_>, rt: &Runtime) -> PyResult<Self> {
+        let validator = rt.validator().map_err(|e| issues(py, &e))?;
+        Ok(Self {
+            validator,
+            hooks: None,
+        })
+    }
+}
+
+#[pymethods]
+impl PyValidator {
+    /// Validate one draft. An explicit sequence supplies all direct dynamic delegates.
+    #[pyo3(signature = (spec, *, candidates=None))]
+    fn check<'py>(
+        slf: Py<Self>,
+        py: Python<'py>,
+        spec: &PySpec,
+        candidates: Option<Vec<Candidate>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let spec = spec.0.clone();
+        // A preflight source runs on the caller's loop even after the
+        // Runtime used to configure this validator has gone out of scope.
+        let home = slf
+            .get()
+            .hooks
+            .as_ref()
+            .map(|_| bridge::HomeLoop::current(py).map(Arc::new))
+            .transpose()?;
+        errors::coroutine(
+            py,
+            async move {
+                let validator = &slf.get().validator;
+                let future = async {
+                    match candidates {
+                        Some(rows) => {
+                            validator
+                                .check_with_candidates(spec, candidate_refs(rows))
+                                .await
+                        }
+                        None => validator.check(spec).await,
+                    }
+                };
+                Ok(match home {
+                    Some(home) => bridge::CALLER_LOOP.scope(home, future).await,
+                    None => future.await,
+                })
+            },
+            checked,
+        )
+    }
+
+    fn __traverse__(&self, visit: pyo3::gc::PyVisit<'_>) -> Result<(), pyo3::PyTraverseError> {
+        if let Some(hooks) = &self.hooks {
+            hooks.traverse(visit)?;
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn preflight(
+    py: Python<'_>,
     builder: RuntimeBuilder,
     handed: Handed,
-    spec: &PySpec,
-) -> PyResult<Bound<'py, PyAny>> {
-    let spec = spec.0.clone();
+) -> PyResult<Bound<'_, PyAny>> {
     errors::awaitable(
         py,
         async move {
-            let _hooks = handed;
-            let validator = builder.build_validator().await?;
-            Ok(validator.check(spec).await)
+            Ok(PyValidator {
+                validator: builder.build_validator().await?,
+                hooks: Some(handed),
+            })
         },
-        checked,
+        |py, validator| Ok(Bound::new(py, validator)?.into_any()),
     )
-}
-
-pub(crate) fn check_agent<'py>(
-    py: Python<'py>,
-    rt: Runtime,
-    spec: &PySpec,
-) -> PyResult<Bound<'py, PyAny>> {
-    let spec = spec.0.clone();
-    errors::awaitable(py, async move { Ok(rt.check_agent(spec).await) }, checked)
 }
 
 #[pyclass(frozen, module = "stonetread.definition", name = "AgentDir")]
@@ -243,6 +301,16 @@ struct Candidate {
     description: Option<String>,
 }
 
+fn candidate_refs(rows: Vec<Candidate>) -> Vec<CandidateRef> {
+    rows.into_iter()
+        .map(|row| CandidateRef {
+            key: row.key.into(),
+            revision: row.revision,
+            description: row.description,
+        })
+        .collect()
+}
+
 fn run_definition(value: &Bound<'_, PyAny>) -> PyResult<Option<RunDefinition>> {
     if value.is_none() {
         return Ok(None);
@@ -251,16 +319,7 @@ fn run_definition(value: &Bound<'_, PyAny>) -> PyResult<Option<RunDefinition>> {
     let candidates = value
         .getattr("candidates")?
         .extract::<Option<Vec<Candidate>>>()?
-        .map(|items| {
-            items
-                .into_iter()
-                .map(|r| CandidateRef {
-                    key: r.key.into(),
-                    revision: r.revision,
-                    description: r.description,
-                })
-                .collect()
-        });
+        .map(candidate_refs);
     Ok(Some(RunDefinition { agent, candidates }))
 }
 impl AgentSource for Source {
@@ -400,8 +459,9 @@ impl PyAgentCatalog {
         }
         catalog.build().map(Self).map_err(|e| issues(py, &e))
     }
+    /// Inspect typed registration metadata without calling a provider. Filter by caller before publishing.
     fn inventory<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        convert::to_py(py, &self.0.inventory())
+        convert::serialized(py, &self.0.inventory())
     }
     fn check<'py>(&self, py: Python<'py>, spec: &PySpec) -> PyResult<Bound<'py, PyAny>> {
         convert::serialized(py, &self.0.check(&spec.0).map_err(|e| issues(py, &e))?)
@@ -656,6 +716,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PySpec>()?;
     m.add_class::<PyStored>()?;
     m.add_class::<PyChecked>()?;
+    m.add_class::<PyValidator>()?;
     m.add_class::<PyDir>()?;
     m.add_class::<PyAgents>()?;
     m.add_class::<PyAgentCatalog>()?;

@@ -12,9 +12,9 @@ import TabItem from '@theme/TabItem';
 
 ## 요청을 접수하고 응답 열기
 
-서버가 사용자의 대화 접근 권한을 확인한 뒤 경로의 thread ID, agent 키, AG-UI 본문과 인증한 작성자를 넘긴다. Rust와 Python 모두 응답 범위를 고를 수 있다.
+서버가 사용자의 대화 접근 권한을 확인한 뒤 경로의 thread ID, agent 키, AG-UI 본문과 인증한 작성자를 넘긴다. Rust는 `use stonetread::agui;`, Python은 `from stonetread import agui`로 모듈을 가져온다. 두 SDK 모두 요청 함수와 구독 함수의 첫 인자로 실행 중인 `runtime`을 넘긴다.
 
-| 필요한 응답 | 메서드 | 재시도 |
+| 필요한 응답 | agui 함수 | 재시도 |
 | --- | --- | --- |
 | 이 POST의 결과만 받기 | `respond_run` | 경로와 본문의 `threadId`가 같아야 한다. 동일한 `runId`와 본문으로 다시 연결한다. |
 | 같은 대화에서 일어나는 작업을 끝까지 보기 | `respond_thread` | 마지막으로 처리한 이벤트 순번을 `after`로 보낸다. |
@@ -29,8 +29,9 @@ import TabItem from '@theme/TabItem';
 <TabItem value="rust" label="Rust">
 
 ```rust
-let stream = runtime
-    .respond_thread(&thread, "assistant", &request, &Author::user("demo"), cursor.after)
+use stonetread::agui;
+
+let stream = agui::respond_thread(&runtime, &thread, "assistant", &request, &Author::user("demo"), cursor.after)
     .await
     .map_err(http_error)?;
 Ok(agui::sse(stream))
@@ -45,7 +46,7 @@ Ok(agui::sse(stream))
 @app.post("/threads/{thread}/runs")
 async def start(thread: str, request: Request, after: int | None = None) -> StreamingResponse:
     runtime: Runtime = request.app.state.runtime
-    stream = await runtime.respond_thread(thread, "assistant", await request.body(), by="user:demo", after=after)
+    stream = await agui.respond_thread(runtime, thread, "assistant", await request.body(), by="user:demo", after=after)
     return sse_response(stream.as_sse())
 ```
 
@@ -74,11 +75,12 @@ curl -sS -N http://127.0.0.1:18086/threads/office/runs \
 <TabItem value="rust" label="Rust">
 
 ```rust
-let mut rest = rt
-    .subscribe_run_text(&thread, &run.run_id, &reader, Some(&cursor))
+use stonetread::agui;
+
+let mut rest = agui::subscribe_run_text(&rt, &thread, &run.run_id, &reader, Some(&cursor))
     .await?;
 while let Some(item) = rest.next().await {
-    if let RunTextEvent::Delta { delta, .. } = item? {
+    if let agui::RunTextEvent::Delta { delta, .. } = item? {
         title.push_str(&delta);
     }
 }
@@ -92,7 +94,7 @@ while let Some(item) = rest.next().await {
 ```python
 from contextlib import aclosing
 
-rest = rt.subscribe_run_text(thread, run.run_id, by=reader, after=cursor)
+rest = agui.subscribe_run_text(rt, thread, run.run_id, by=reader, after=cursor)
 async with aclosing(rest):
     async for item in rest:
         if item.kind == "delta" and item.delta is not None:
@@ -118,9 +120,11 @@ async with aclosing(rest):
 <TabItem value="rust" label="Rust">
 
 ```rust
+use stonetread::agui;
+
 let after = cursor.after.or_else(|| agui::last_event_id(&headers));
-let at = after.map_or_else(Subscribe::join, Subscribe::after);
-let stream = runtime.subscribe(&thread, at).await.map_err(http_error)?;
+let at = after.map_or_else(agui::Subscribe::join, agui::Subscribe::after);
+let stream = agui::subscribe(&runtime, &thread, at).await.map_err(http_error)?;
 Ok(agui::sse(stream))
 ```
 
@@ -133,8 +137,8 @@ Ok(agui::sse(stream))
 @app.get("/threads/{thread}/events")
 async def events(thread: str, request: Request, after: int | None = None) -> StreamingResponse:
     runtime: Runtime = request.app.state.runtime
-    cursor = after if after is not None else last_event_id(request.headers.get("Last-Event-ID"))
-    stream = await runtime.sse(thread, after=cursor).open()
+    cursor = after if after is not None else agui.last_event_id(request.headers.get("Last-Event-ID"))
+    stream = await agui.sse(runtime, thread, after=cursor).open()
     return sse_response(stream)
 ```
 
@@ -150,25 +154,21 @@ cursor=$(awk '/^id:/ { id = $2 } END { print id }' "$events_file")
 curl -sS -N -H "Last-Event-ID: $cursor" http://127.0.0.1:18086/threads/office/events
 ```
 
-## 앱이 응답할 agent를 고를 때
+## 구독을 유지하며 새 요청 접수하기
 
-`receive`는 질문의 답과 Client Tool 결과를 저장하고 이어갈 작업을 예약한다. 화면이 이미 SSE를 구독하고 있다면 앱은 `received.messages`의 새 일반 메시지를 보고 agent를 고른 뒤 `run`을 호출하고 HTTP 202를 반환할 수 있다. `received.client_tools`에는 요청이 제공한 도구 정의가 들어 있다. 앱은 허용할 정의를 골라 넘긴다. `receive`와 `run`은 개별 호출이므로 앱에서 두 호출 사이의 실패를 처리한다.
+화면에서 이미 대화 이벤트를 받고 있다면 `accept`로 새 입력과 응답 예약을 한 번에 저장한다. 질문의 답과 Client Tool 결과는 원래 실행으로 이어진다. 서버는 HTTP 202를 반환하고 기존 구독으로 답변을 보낸다.
+
+메시지마다 실행할 Agent와 순서가 다르면 [`dispatch`](../design/multi-agent.md)를 사용한다. 앱이 접수한 메시지를 직접 처리해야 할 때는 `receive`를 사용하며, 이후에 요청하는 실행은 별도 트랜잭션이다.
 
 <Tabs groupId="sdk-language">
 <TabItem value="rust" label="Rust">
 
 ```rust
-let me = Author::user("demo");
-let received = runtime
-    .receive(&thread, &request, &me)
+use stonetread::agui;
+
+agui::accept(&runtime, &thread, "assistant", &request, &Author::user("demo"))
     .await
     .map_err(http_error)?;
-if !received.messages.is_empty() {
-    let run = RunRequest::new(&thread, "assistant")
-        .requested_by(me)
-        .client_tools(received.client_tools);
-    runtime.run(run).await.map_err(http_error)?;
-}
 Ok(StatusCode::ACCEPTED)
 ```
 
@@ -181,9 +181,7 @@ Ok(StatusCode::ACCEPTED)
 @app.post("/threads/{thread}/messages")
 async def accept(thread: str, request: Request) -> Response:
     runtime: Runtime = request.app.state.runtime
-    received = await runtime.receive(thread, await request.body(), by="user:demo")
-    if received.messages:
-        await runtime.run(thread, "assistant", requested_by="user:demo", client_tools=received.client_tools)
+    await agui.accept(runtime, thread, "assistant", await request.body(), by="user:demo")
     return Response(status_code=202)
 ```
 

@@ -4,6 +4,7 @@ from typing import Any
 from unittest import TestCase
 
 from stonetread import (
+    agui,
     WorkerSettings,
     Agent,
     Answer,
@@ -125,7 +126,7 @@ async def only_the_requester_may_approve():
         with TestCase().assertRaises(AnswerNotAllowedError):
             await runtime.answer("t-1", [Answer.approve(ask.id)], by="user:2")
         # 아무것도 저장되지 않았다. 질문은 열려 있고 메일은 나가지 않았다.
-        assert len((await runtime.snapshot("t-1"))["pendingQuestions"]) == 1
+        assert len((await agui.snapshot(runtime, "t-1"))["pendingQuestions"]) == 1
         assert mailer.sent == []
 
         # 시킨 사람이 답하면 받는다.

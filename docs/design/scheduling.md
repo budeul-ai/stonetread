@@ -174,6 +174,8 @@ async def plan_release(ctx: ToolContext, version: str) -> str:
 **Rust**
 
 ```rust
+use stonetread::agui;
+
 async fn messages(
     State(rt): State<Runtime>,
     Extension(user): Extension<Author>,

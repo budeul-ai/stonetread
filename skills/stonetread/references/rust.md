@@ -2,7 +2,7 @@
 
 Use the public `stonetread` crate. `use stonetread::prelude::*;` brings in `Agent`, `Runtime`, `Approval`, `#[tool]` and `#[toolset]`. Import `stonetread::testing::ScriptedProvider` separately. The core, engine, store and macro crates are transitive dependencies.
 
-The prelude covers normal runs, tools, approvals and task submission. Import extension traits explicitly, including `stonetread::definition::{AgentSource, AgentStore}` when calling their methods. Use `stonetread::store::MysqlStore` for durable storage, `stonetread::jobs::{job, Jobs}` for scheduling, `stonetread::agui` for HTTP streaming, and `stonetread::callbacks` for callback adapters. `WorkerSettings` and `ExecutionLimits` live at the crate root. The `telemetry`, `mcp` and `openai-responses` features enable their respective integrations.
+The prelude also brings in the traits `AgentSource`, `AgentStore` and `Store` for reading and publishing definitions, plus `Outcome` and `TaskStatus` for checking results. Use `stonetread::store::MysqlStore` for durable storage, `stonetread::jobs::{job, Jobs}` for scheduling, `stonetread::agui` for HTTP streaming, and `stonetread::callbacks` for callback adapters. `WorkerSettings` and `ExecutionLimits` are in the prelude. The `telemetry`, `mcp` and `openai-responses` features enable their respective integrations.
 
 ## Run the offline example
 

@@ -19,6 +19,7 @@ from typing import Any
 import pytest
 
 from stonetread import (
+    agui,
     WorkerSettings,
     Agent,
     Answer,
@@ -436,7 +437,7 @@ async def test_a_blocking_def_tool_does_not_delay_a_stream() -> None:
         stamps: list[float] = []
 
         async def consume() -> None:
-            async for _ in rt.subscribe("t-fast", beginning=True, until_idle=True):
+            async for _ in agui.subscribe(rt, "t-fast", beginning=True, until_idle=True):
                 stamps.append(time.perf_counter())
 
         slow = await rt.run("t-slow", "slow", messages=[Message.user("느리게", author="user:1")])

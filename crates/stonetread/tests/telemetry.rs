@@ -224,7 +224,7 @@ async fn an_interrupted_dispatch_traces_admission_resumption_and_delivery() -> a
             .any(|s| s.name == "stonetread.tool.execute")
     );
     let id = waiting.steps[0].run_id.clone().unwrap();
-    let handle = runtime.run_handle(&RunRef::new(&thread, id)).await?;
+    let handle = runtime.run_handle(&RunRef::new(&thread, id));
     let Outcome::Interrupted(asks) = handle.wait().await?.outcome else {
         panic!("expected a blocking question");
     };

@@ -1,7 +1,6 @@
 //! A public program desk limits a research team and also requests a weather report.
 use anyhow::{Result, ensure};
 use serde_json::json;
-use stonetread::TaskStatus;
 use stonetread::prelude::*;
 use stonetread::testing::{Reply, ScriptedProvider};
 
@@ -72,23 +71,18 @@ async fn main() -> Result<()> {
         .await?;
 
     // The research task and its one child can spend four model steps together.
-    let options = TaskOptions::new().subtree_limits(
-        "research",
-        Collaboration::new().max_tasks(2).max_depth(1).max_steps(4),
-    );
+    let research = Collaboration::new().max_tasks(2).max_depth(1).max_steps(4);
     let thread = ThreadId::from("viewing");
-    let root = rt
-        .start_task(
-            TaskRequest::new(
-                &thread,
-                "desk",
-                &Author::user("visitor"),
-                "tonight",
-                "What can we see tonight?",
-            )
-            .options(options),
-        )
-        .await?;
+    let visitor = Author::user("visitor");
+    let request = TaskRequest::new(
+        &thread,
+        "desk",
+        &visitor,
+        "tonight",
+        "What can we see tonight?",
+    )
+    .subtree_limits("research", research);
+    let root = rt.start_task(request).await?;
     ensure!(root.wait().await?.status == TaskStatus::Completed);
     let tasks = rt.tasks(&thread).await?;
     ensure!(tasks.len() == 4 && tasks.iter().all(|t| t.status == TaskStatus::Completed));

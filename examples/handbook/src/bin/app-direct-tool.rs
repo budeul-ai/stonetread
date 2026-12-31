@@ -1,6 +1,5 @@
 use serde_json::json;
-use stonetread::prelude::*;
-use stonetread::testing::tool_context;
+use stonetread::{prelude::*, testing::tool_context};
 
 #[derive(Default, Clone)]
 struct Mailer(std::sync::Arc<std::sync::Mutex<Vec<String>>>);

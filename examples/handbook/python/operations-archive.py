@@ -1,6 +1,6 @@
 import asyncio
 
-from stonetread import Agent, MemoryStore, Message, Runtime
+from stonetread import Agent, MemoryStore, Message, Runtime, agui
 from stonetread.errors import ThreadArchivedError, ThreadDeletedError
 from stonetread.testing import Pause, Reply, ScriptedProvider
 
@@ -24,7 +24,7 @@ async def main() -> None:
         else:
             raise AssertionError("보관한 대화가 입력을 받았습니다.")
 
-        watch = await runtime.watch([thread]).open()
+        watch = await agui.watch(runtime, [thread]).open()
         try:
             await runtime.delete_thread(thread)
             update = await anext(watch)
@@ -32,7 +32,7 @@ async def main() -> None:
         finally:
             await watch.aclose()
         try:
-            await runtime.snapshot(thread)
+            await agui.snapshot(runtime, thread)
         except ThreadDeletedError as error:
             print(error.code)
         else:

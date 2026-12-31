@@ -1,7 +1,5 @@
 use serde_json::json;
-use stonetread::prelude::*;
-use stonetread::testing::ScriptedProvider;
-use stonetread::{Outcome, PendingQuestion, Remember};
+use stonetread::{PendingQuestion, Remember, agui, prelude::*, testing::ScriptedProvider};
 
 fn export_gate(args: &ExportListArgs, _cx: &ToolContext) -> PermissionDecision {
     match args.category.as_str() {
@@ -83,8 +81,7 @@ async fn main() -> anyhow::Result<()> {
     ));
     other.cancel().await?;
     assert!(
-        runtime
-            .snapshot(&ThreadId::from("other-chat"))
+        agui::snapshot(&runtime, &ThreadId::from("other-chat"))
             .await?
             .pending_questions
             .is_empty()

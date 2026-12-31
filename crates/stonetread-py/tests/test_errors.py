@@ -12,6 +12,7 @@ import pytest
 
 import stonetread
 from stonetread import (
+    agui,
     WorkerSettings,
     Agent,
     ContextAddition,
@@ -232,7 +233,7 @@ async def test_receive_with_metadata_that_contains_itself_is_a_type_error_and_th
     body = {"threadId": "t-1", "runId": "r-1", "messages": [{"id": "m-1", "role": "user", "content": "x", "metadata": looped()}]}
     async with runtime(Text("끝")) as (rt, _):
         with pytest.raises(TypeError) as caught:
-            await rt.receive("t-1", body, by="user:1")
+            await agui.receive(rt, "t-1", body, by="user:1")
         assert str(caught.value) == "request['messages'][0]['metadata'][0]: the value contains itself, so it is not JSON"
         result = await ask(rt)
     assert result.text == "끝"

@@ -1,11 +1,6 @@
 //! A museum checks staff access before either of its agents can use the model.
 use anyhow::{Result, ensure};
-use stonetread::{
-    Outcome, ResolveError,
-    definition::{AgentStore, MemoryAgents},
-    prelude::*,
-    testing::ScriptedProvider,
-};
+use stonetread::{prelude::*, testing::ScriptedProvider};
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -40,7 +35,10 @@ async fn main() -> Result<()> {
     let storage =
         AgentSpec::from_yaml("key: storage\nmodel: guide\ninstructions: Locate exhibits")?;
     editions
-        .create(runtime.check_agent(storage).await?, &Author::user("editor"))
+        .create(
+            runtime.validator()?.check(storage).await?,
+            &Author::user("editor"),
+        )
         .await?;
     for (agent, user, allowed) in [
         ("entrance", "visitor", true),
@@ -51,7 +49,7 @@ async fn main() -> Result<()> {
             .run(
                 RunRequest::threadless(agent)
                     .requested_by(Author::user(user))
-                    .message(Message::user("Where is the exhibition?")),
+                    .message("Where is the exhibition?"),
             )
             .await?
             .wait()

@@ -1,6 +1,7 @@
 //! The private child journal must never be copied into the public thread.
 use super::*;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use stonetread::agui;
 use stonetread::{ErrorCode, Outcome, agui::AguiRunOptions, dispatch::DispatchPlan};
 
 #[derive(Clone)]
@@ -131,8 +132,7 @@ async fn delegated_approval_resume_and_visibility_replay(store: Arc<dyn Store>) 
     let initial = start(&thread);
     // A second reader saw the receipt before the first reader chose a
     // stopping point. It must still honor the winner after the child ends.
-    let mut slow = rt
-        .respond_run(&thread, "lead", &initial, &sam())
+    let mut slow = agui::respond_run(&rt, &thread, "lead", &initial, &sam())
         .await
         .unwrap();
     let mut delayed = Vec::new();
@@ -159,14 +159,13 @@ async fn delegated_approval_resume_and_visibility_replay(store: Arc<dyn Store>) 
     );
     assert_eq!(policy.sent.load(Ordering::SeqCst), 0);
     let history = held(&rt, &thread).await;
-    let public = serde_json::to_string(&rt.snapshot(&thread).await.unwrap()).unwrap();
+    let public = serde_json::to_string(&agui::snapshot(&rt, &thread).await.unwrap()).unwrap();
     assert!(!public.contains("private-memo") && !public.contains(id));
     let reply = resume(&thread, "resume", &ask);
 
     policy.allowed.store(false, Ordering::SeqCst);
     assert_eq!(card(&respond(&rt, &thread, &initial).await), ask);
-    let denied = rt
-        .respond_run(&thread, "lead", &reply, &sam())
+    let denied = agui::respond_run(&rt, &thread, "lead", &reply, &sam())
         .await
         .unwrap_err();
     assert_eq!(denied.code(), ErrorCode::AnswerNotAllowed);
@@ -175,7 +174,7 @@ async fn delegated_approval_resume_and_visibility_replay(store: Arc<dyn Store>) 
     let mut mixed = reply.clone();
     mixed.messages.push(ag_ui::Message::user("m2", "extra"));
     assert_eq!(
-        rt.respond_run(&thread, "lead", &mixed, &sam())
+        agui::respond_run(&rt, &thread, "lead", &mixed, &sam())
             .await
             .unwrap_err()
             .code(),
@@ -186,7 +185,7 @@ async fn delegated_approval_resume_and_visibility_replay(store: Arc<dyn Store>) 
 
     // Lose the whole response after the answer and its receipt committed.
     drop(
-        rt.respond_run(&thread, "lead", &reply, &sam())
+        agui::respond_run(&rt, &thread, "lead", &reply, &sam())
             .await
             .unwrap(),
     );
@@ -211,7 +210,7 @@ async fn delegated_approval_resume_and_visibility_replay(store: Arc<dyn Store>) 
     assert_eq!(card(&respond(&rt, &thread, &initial).await), ask);
     let late = resume(&thread, "late", &ask);
     assert_eq!(
-        rt.respond_run(&thread, "lead", &late, &sam())
+        agui::respond_run(&rt, &thread, "lead", &late, &sam())
             .await
             .unwrap_err()
             .code(),
@@ -260,37 +259,45 @@ async fn delegated_answer_entrypoints(store: Arc<dyn Store>) {
         for _ in 0..2 {
             match route {
                 "receive" => {
-                    let received = rt.receive(&thread, &reply, &sam()).await.unwrap();
+                    let received = agui::receive(&rt, &thread, &reply, &sam()).await.unwrap();
                     assert_eq!(received.messages, []);
                     assert_eq!(received.continued.len(), 1);
                     assert_eq!(received.continued[0].conversation_id(), Some(&thread));
                 }
-                "accept" => rt
-                    .accept_agui(&thread, "lead", &reply, &sam())
+                "accept" => agui::accept(&rt, &thread, "lead", &reply, &sam())
                     .await
                     .unwrap(),
                 "dispatch" => {
-                    let plans = rt
-                        .dispatch_agui(&thread, &reply, &sam(), |_, _| -> Option<DispatchPlan> {
-                            panic!("echoed history routed again")
-                        })
-                        .await
-                        .unwrap();
+                    let plans = agui::dispatch(
+                        &rt,
+                        &thread,
+                        &reply,
+                        &sam(),
+                        |_, _| -> Option<DispatchPlan> { panic!("echoed history routed again") },
+                    )
+                    .await
+                    .unwrap();
                     assert!(
                         plans.is_empty(),
                         "a replay unexpectedly dispatched {plans:?}"
                     );
                 }
                 "thread" => drop(
-                    rt.respond_thread(&thread, "lead", &reply, &sam(), None)
+                    agui::respond_thread(&rt, &thread, "lead", &reply, &sam(), None)
                         .await
                         .unwrap(),
                 ),
                 _ => {
-                    let targets = rt
-                        .accept_agui_with(&thread, "lead", &reply, &sam(), AguiRunOptions::new())
-                        .await
-                        .unwrap();
+                    let targets = agui::accept_with(
+                        &rt,
+                        &thread,
+                        "lead",
+                        &reply,
+                        &sam(),
+                        AguiRunOptions::new(),
+                    )
+                    .await
+                    .unwrap();
                     assert_eq!(targets.len(), 1);
                 }
             }
@@ -337,14 +344,8 @@ async fn parallel_delegated_answers(store: Arc<dyn Store>) {
     })
     .await;
     let parent = parked(&store, &thread).await;
-    let progress = rt
-        .run_handle(&parent)
-        .await
-        .unwrap()
-        .progress(&sam())
-        .await
-        .unwrap();
-    assert_eq!(progress.current.status, RunStatus::Interrupted);
+    let progress = rt.run_handle(&parent).progress(&sam()).await.unwrap();
+    assert_eq!(progress.current.status, Some(RunStatus::Interrupted));
     assert_eq!(progress.current.run_ref(), parent);
     let history = held(&rt, &thread).await;
     let b = resume(&thread, "b", &first);
@@ -386,10 +387,10 @@ async fn approver_without_requester_history(store: Arc<dyn Store>) {
         json!([]),
     );
     for response in [
-        rt.respond_run(&thread, "lead", &reply, &manager).await,
-        rt.respond_thread(&thread, "lead", &reply, &manager, Some(0))
-            .await,
-        rt.respond_with(
+        agui::respond_run(&rt, &thread, "lead", &reply, &manager).await,
+        agui::respond_thread(&rt, &thread, "lead", &reply, &manager, Some(0)).await,
+        agui::respond_with(
+            &rt,
             &thread,
             "lead",
             &reply,
@@ -413,7 +414,7 @@ async fn approver_without_requester_history(store: Arc<dyn Store>) {
             .all(|frame| !frame.text().contains(open[0].id.as_str()))
     );
     let parent = runs(&store, &thread).await[0].run_ref();
-    let result = rt.run_handle(&parent).await.unwrap().wait().await.unwrap();
+    let result = rt.run_handle(&parent).wait().await.unwrap();
     assert_eq!(result.text(), "All done.");
     assert_eq!(policy.sent.load(Ordering::SeqCst), 1);
     model.assert_done();
@@ -544,7 +545,7 @@ async fn another_requester_only_gets_an_ack(store: Arc<dyn Store>) {
             .script("researcher", child);
         let rt = policy.runtime(store.clone(), &model).await;
         let first = read(
-            rt.respond_run(&thread, "lead", &start(&thread), &sam())
+            agui::respond_run(&rt, &thread, "lead", &start(&thread), &sam())
                 .await
                 .unwrap(),
         );
@@ -566,7 +567,7 @@ async fn another_requester_only_gets_an_ack(store: Arc<dyn Store>) {
             json!([]),
         );
         let reader = read(
-            rt.respond_run(&thread, "lead", &request, &other)
+            agui::respond_run(&rt, &thread, "lead", &request, &other)
                 .await
                 .unwrap(),
         );
@@ -579,7 +580,7 @@ async fn another_requester_only_gets_an_ack(store: Arc<dyn Store>) {
         let frames = reader.await.unwrap();
         verified(&[], &frames);
         assert_eq!(outcome(&frames), "success");
-        let queued = rt.run_handle(&RunRef::new(&thread, "other")).await.unwrap();
+        let queued = rt.run_handle(&RunRef::new(&thread, "other"));
         if matches!(timing, Question::Never) {
             assert!(
                 !text(&frames).is_empty(),
@@ -612,7 +613,7 @@ async fn another_requester_only_gets_an_ack(store: Arc<dyn Store>) {
         }
         assert_eq!(queued.wait().await.unwrap().outcome, Outcome::Succeeded);
         let repeated = read(
-            rt.respond_run(&thread, "lead", &request, &other)
+            agui::respond_run(&rt, &thread, "lead", &request, &other)
                 .await
                 .unwrap(),
         )

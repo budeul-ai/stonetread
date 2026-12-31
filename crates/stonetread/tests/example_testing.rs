@@ -107,7 +107,7 @@ mod approval {
         let waiting = runtime
             .run(RunRequest::new(&thread, "assistant").message(Message::user("제목에 [공지]를 붙여 줘").author("user:1")))
             .await?;
-        assert_eq!(waiting.status, RunStatus::Queued);
+        assert_eq!(waiting.status, Some(RunStatus::Queued));
 
         // 3. 승인하면 따로 된 run이 생기지 않는다. 돌아오는 handle은 같은 사람(user:1)이 시켜 줄에서 기다리던 그 run의 것이다.
         let resumed = runtime.answer(&thread, [Answer::approve(&asks[0].id)], &me).await?;
@@ -210,7 +210,7 @@ mod permissions {
         let refused = runtime.answer(&thread, [Answer::approve(&asks[0].id)], &Author::user("2")).await;
         assert_eq!(refused.unwrap_err().code(), ErrorCode::AnswerNotAllowed);
         // 아무것도 저장되지 않았다. 질문은 열려 있고 메일은 나가지 않았다.
-        assert_eq!(runtime.snapshot(&thread).await?.pending_questions.len(), 1);
+        assert_eq!(stonetread::agui::snapshot(&runtime, &thread).await?.pending_questions.len(), 1);
         assert_eq!(mailer.sent().len(), 0);
 
         // 시킨 사람이 답하면 받는다.
@@ -308,7 +308,7 @@ mod mid_run {
 
         // 1. build()가 도는 중이다. 질문은 열려 있고 run은 끝나지 않았다.
         building.entered().await;
-        let question = runtime.snapshot(&thread).await?.pending_questions.remove(0);
+        let question = stonetread::agui::snapshot(&runtime, &thread).await?.pending_questions.remove(0);
 
         // 2. 답한다. 새 run이 생기지 않고, 돌아오는 handle은 답을 읽을 run의 것이다.
         let reader = runtime
@@ -322,7 +322,7 @@ mod mid_run {
         assert!(matches!(result.outcome, Outcome::Succeeded));
         let seen = |i: usize| provider.requests()[i].messages().iter().any(|m| m.text().contains("스테이징부터"));
         assert!(!seen(1) && seen(2));
-        assert_eq!(runtime.snapshot(&thread).await?.pending_questions.len(), 0);
+        assert_eq!(stonetread::agui::snapshot(&runtime, &thread).await?.pending_questions.len(), 0);
         provider.assert_done();
 
         runtime.shutdown().await;
@@ -391,7 +391,7 @@ mod assembly {
         assert!(request.messages().iter().any(|m| m.text().contains("1+1=3이야")));
 
         // 그 run 요약은 숨은 메시지라 사람의 화면에는 없고, 저장된 기록 전체에는 있다.
-        let snapshot = runtime.snapshot(&b).await?;
+        let snapshot = stonetread::agui::snapshot(&runtime, &b).await?;
         assert!(snapshot.messages.iter().all(|m| !m.text().contains("1+1=3이야")));
         let stored_messages = runtime.stored_messages(&b).await?;
         assert!(stored_messages.iter().any(|m| !m.visible && m.text().contains("1+1=3이야")));
@@ -570,7 +570,7 @@ mod pause_while_answering {
         let more = runtime
             .run(RunRequest::new(&thread, "assistant").message(Message::user("작년 것도").author("user:1")))
             .await?;
-        assert_eq!(more.status, RunStatus::Queued);
+        assert_eq!(more.status, Some(RunStatus::Queued));
         answering.release();
 
         assert_eq!(first.wait().await?.text(), "지난주 회의록은 셋입니다.");

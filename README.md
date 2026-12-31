@@ -33,8 +33,8 @@ The Rust crate includes MySQL and the tool macros. Enable `mcp` or `openai-respo
 [Python wheels](https://pypi.org/project/stonetread/#files) support Linux x86_64 and macOS arm64, including free-threaded CPython.
 
 Start Rust programs with `use stonetread::prelude::*;` and Python programs with
-`from stonetread import Agent, MemoryStore, Runtime`. For publishing definitions,
-import `stonetread::definition::AgentStore` or `from stonetread.definition import AgentStore`.
+`from stonetread import Agent, MemoryStore, Runtime`. The Rust prelude includes
+`AgentStore` for publishing definitions. In Python, import it from `stonetread.definition`.
 See [the public import paths](docs/design/api.md#imports) and the runnable
 [Rust](examples/handbook/src/bin/import-paths.rs) and [Python](examples/handbook/python/import-paths.py) examples.
 

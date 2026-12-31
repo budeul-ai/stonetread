@@ -3,8 +3,8 @@
 use pyo3::prelude::*;
 use pyo3::types::{PyList, PyTuple};
 use stonetread::{
-    Collaboration, TaskHandle, TaskSnapshot, task::TaskEvent, task::TaskInputKey,
-    task::TaskInputReceipt,
+    Collaboration, TaskHandle, TaskSnapshot,
+    task::{TaskEvent, TaskInputKey, TaskInputReceipt},
 };
 
 use crate::convert::{self, Record};

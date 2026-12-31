@@ -1,6 +1,7 @@
 """Filter the screen's client tools in a dedicated FastAPI test application."""
 
 # ruff: noqa
+from stonetread import agui
 from fastapi import Depends, FastAPI, Request
 
 from app.server import receive, sse
@@ -17,7 +18,7 @@ async def run(thread: str, request: Request, after: int | None = None, me: User 
     await db.require_member(thread, me)
 
     # 클라이언트가 가진 위치에서 시작한다. 위치가 없으면 요청을 받기 전의 상태부터 보낸다.
-    stream = await runtime.sse(thread, after=after, until_idle=True).open()
+    stream = await agui.sse(runtime, thread, after=after, until_idle=True).open()
     try:
         # 질문의 답, 브라우저가 실행한 도구의 결과, 새 메시지를 함께 받는다.
         # 결과가 있으면 그 도구를 부른 agent의 run이 줄에 선다(received.continued).

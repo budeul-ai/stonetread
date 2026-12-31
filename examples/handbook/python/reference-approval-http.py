@@ -5,7 +5,7 @@ from typing import Literal
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request
 from pydantic import BaseModel
-from stonetread import Agent, Answer, PermissionDecision, MemoryStore, Message, Runtime, ToolContext, tool
+from stonetread import Agent, Answer, PermissionDecision, MemoryStore, Message, Runtime, ToolContext, tool, agui
 from stonetread.errors import AnswerNotAllowedError, QuestionNotPendingError
 from stonetread.testing import Call, ScriptedProvider, Text
 
@@ -43,7 +43,7 @@ app = FastAPI(lifespan=lifespan)
 @app.get("/question")
 async def question(request: Request):
     runtime: Runtime = request.app.state.runtime
-    pending = (await runtime.snapshot("minutes"))["pendingQuestions"]
+    pending = (await agui.snapshot(runtime, "minutes"))["pendingQuestions"]
     if not pending:
         raise HTTPException(404, "열린 질문이 없습니다.")
     return {"id": pending[0]["id"], "message": pending[0]["message"]}

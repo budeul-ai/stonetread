@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 
-from stonetread import WorkerSettings, Agent, MemoryStore, Message, Runtime, Stream
+from stonetread import WorkerSettings, Agent, MemoryStore, Message, Runtime, Stream, agui
 from stonetread.agui import Frame, ThreadUpdated, last_event_id
 from stonetread.errors import ShutDownError, ThreadDeletedError
 from stonetread import _invoke
@@ -65,7 +65,7 @@ def runtime(model: ScriptedProvider | None = None) -> Runtime:
 async def test_eager_open_is_shared_by_open_waiters_and_first_read(monkeypatch: pytest.MonkeyPatch) -> None:
     async with runtime() as rt, asyncio.timeout(5):
         opening = Delivery(monkeypatch, lambda value: value is None)
-        stream = rt.subscribe("thread")
+        stream = agui.subscribe(rt, "thread")
         await opening.arrived.wait()  # Nobody has yet called open() or anext().
         cancelled = asyncio.create_task(stream.open())
         opened = asyncio.create_task(stream.open())
@@ -90,7 +90,7 @@ async def test_close_releases_a_stream_before_registration_is_delivered(
 ) -> None:
     async with runtime() as rt, asyncio.timeout(5):
         opening = Delivery(monkeypatch, lambda value: value is None)
-        stream = rt.watch(["thread"])
+        stream = agui.watch(rt, ["thread"])
         await opening.arrived.wait()
         waiter = asyncio.create_task(stream.open())
         await asyncio.sleep(0)
@@ -105,7 +105,7 @@ async def test_close_releases_a_stream_before_registration_is_delivered(
 @pytest.mark.asyncio
 async def test_aclose_ends_an_active_watch_read() -> None:
     async with runtime() as rt, asyncio.timeout(5):
-        watch = await rt.watch([]).open()
+        watch = await agui.watch(rt, []).open()
         reader = asyncio.create_task(anext(watch))
         await asyncio.sleep(0)
         assert not reader.done()
@@ -132,11 +132,11 @@ async def test_cancelled_waiter_does_not_report_the_stream_outcome_to_the_loop(
                 await rt.append("thread", [Message.user("hello")])
                 await rt.delete_thread("thread")
                 delivery = Delivery(monkeypatch, lambda value: isinstance(value, ThreadDeletedError))
-                stream = rt.sse("thread")
+                stream = agui.sse(rt, "thread")
                 waiter = asyncio.create_task(stream.open())
                 await delivery.arrived.wait()
             else:
-                watch = await rt.watch([]).open()
+                watch = await agui.watch(rt, []).open()
                 delivery = Delivery(monkeypatch, lambda value: isinstance(value, (ShutDownError, StopAsyncIteration)))
                 waiter = asyncio.create_task(anext(watch))
             await asyncio.sleep(0)
@@ -179,7 +179,7 @@ async def test_dropping_an_eager_stream_does_not_leave_an_unhandled_open_error(
         loop.set_exception_handler(lambda _loop, context: errors.append(context))
         try:
             opening = Delivery(monkeypatch, lambda value: isinstance(value, ThreadDeletedError))
-            stream = rt.sse("thread")
+            stream = agui.sse(rt, "thread")
             await opening.arrived.wait()
             ref = weakref.ref(stream)
             del stream
@@ -198,8 +198,8 @@ async def test_cancel_after_native_read_keeps_the_frame_and_shutdown_cursor(
 ) -> None:
     async with runtime(ScriptedProvider([Text("hello")])) as rt, asyncio.timeout(5):
         stream: Stream[Frame] | Stream[bytes] = (
-            rt.subscribe("thread", beginning=True) if wire == "frames"
-            else rt.sse("thread", beginning=True)
+            agui.subscribe(rt, "thread", beginning=True) if wire == "frames"
+            else agui.sse(rt, "thread", beginning=True)
         )
         await stream.open()
         run = await rt.run("thread", "assistant")
@@ -240,7 +240,7 @@ async def test_shutdown_during_catch_up_uses_the_registered_cursor(
     async with runtime() as rt, asyncio.timeout(5):
         await rt.append("thread", [Message.user("before opening")])
         before = await rt.last_event_seq("thread")
-        stream = await rt.subscribe("thread").open()
+        stream = await agui.subscribe(rt, "thread").open()
         await rt.append("thread", [Message.user("after opening")])
         assert await rt.last_event_seq("thread") > before
 
@@ -271,7 +271,7 @@ async def test_deleted_frame_preserves_the_pending_item_and_last_cursor(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     async with runtime(ScriptedProvider([Text("hello")])) as rt, asyncio.timeout(5):
-        stream = await rt.subscribe("thread", beginning=True).open()
+        stream = await agui.subscribe(rt, "thread", beginning=True).open()
         run = await rt.run("thread", "assistant")
         await run.wait()
         delivery = Delivery(monkeypatch, lambda value: isinstance(value, Frame))
@@ -302,7 +302,7 @@ async def test_cancelled_watch_read_precedes_one_final_deletion(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     async with runtime() as rt, asyncio.timeout(5):
-        watch = await rt.watch(["one", "one", "two"]).open()
+        watch = await agui.watch(rt, ["one", "one", "two"]).open()
         await rt.append("one", [Message.user("hello")])
         delivery = Delivery(monkeypatch, lambda value: isinstance(value, ThreadUpdated))
         waiter = asyncio.create_task(anext(watch))
@@ -329,7 +329,7 @@ async def test_cancelled_watch_read_precedes_one_final_deletion(
 @pytest.mark.asyncio
 async def test_sse_sends_a_keep_alive_comment_then_resumes_reading() -> None:
     async with runtime() as rt, asyncio.timeout(25):
-        stream = await rt.sse("thread", beginning=True).open()
+        stream = await agui.sse(rt, "thread", beginning=True).open()
         assert await anext(stream) == b": keep-alive\n\n"
         await rt.append("thread", [Message.user("hello")])
         assert sse.events((await anext(stream)).decode())[0][0] == 1

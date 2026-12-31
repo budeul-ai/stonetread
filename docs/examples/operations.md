@@ -211,7 +211,7 @@ run은 `TOO_MANY_ATTEMPTS`로 실패하고 `RUN_ERROR`가 나간다.
 
 ```rust
 let runtime = worker("handbook-second", model.clone()).await?;
-let run = runtime.run_handle(&RunRef::new(&thread, "minutes")).await?;
+let run = runtime.run_handle(&RunRef::new(&thread, "minutes"));
 let result = tokio::time::timeout(Duration::from_secs(40), run.wait()).await??;
 ```
 
@@ -221,7 +221,7 @@ let result = tokio::time::timeout(Duration::from_secs(40), run.wait()).await??;
 
 ```python
 async with await worker("handbook-second", model) as runtime:
-    run = await runtime.run_handle(RunRef(thread, "minutes"))
+    run = runtime.run_handle(RunRef(thread, "minutes"))
     result = await asyncio.wait_for(run.wait(), 40)
     assert result.outcome == "succeeded", result.error
     stored = await runtime.stored_messages(thread)
@@ -300,7 +300,7 @@ async def send_mail(ctx: ToolContext, to: str) -> str:
 
 ```rust
 let mut request =
-    RunRequest::new(&thread, "writer").message(Message::user("글자를 읽어 줘."));
+    RunRequest::new(&thread, "writer").message("글자를 읽어 줘.");
 if name == "widget" {
     request = request.output_speed(OutputSpeed::Unlimited);
 }
@@ -397,11 +397,13 @@ MemoryStore에 만든 대화에서 실행 중인 모델을 잠시 멈추고 대�
 **Rust**
 
 ```rust
-let mut watch = runtime.watch([&thread]).await?;
+use stonetread::agui;
+
+let mut watch = agui::watch(&runtime, [&thread]).await?;
 runtime.delete_thread(&thread).await?;
 let update = watch.next().await.expect("삭제 알림")?;
 assert!(update.deleted && update.thread_id == thread);
-let error = runtime.snapshot(&thread).await.unwrap_err();
+let error = agui::snapshot(&runtime, &thread).await.unwrap_err();
 assert_eq!(error.code(), ErrorCode::ThreadDeleted);
 println!("{}", error.code());
 ```
@@ -411,7 +413,9 @@ println!("{}", error.code());
 **Python**
 
 ```python
-watch = await runtime.watch([thread]).open()
+from stonetread import agui
+
+watch = await agui.watch(runtime, [thread]).open()
 try:
     await runtime.delete_thread(thread)
     update = await anext(watch)

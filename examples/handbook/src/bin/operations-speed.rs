@@ -1,8 +1,6 @@
 use std::time::Duration;
-use stonetread::agui::Event;
-use stonetread::prelude::*;
-use stonetread::testing::ScriptedProvider;
-use stonetread::{OutputSpeed, Subscribe};
+use stonetread::agui::{Event, Subscribe};
+use stonetread::{OutputSpeed, agui, prelude::*, testing::ScriptedProvider};
 
 #[tokio::main]
 async fn main() -> stonetread::Result<()> {
@@ -16,24 +14,22 @@ async fn main() -> stonetread::Result<()> {
         .store(MemoryStore::new())
         .model_provider(model)
         .agent(agent)
-        .worker(stonetread::WorkerSettings {
+        .worker(WorkerSettings {
             flush_interval: Duration::from_millis(100),
-            ..stonetread::WorkerSettings::default()
+            ..WorkerSettings::default()
         })
         .build()
         .await?;
     for name in ["chat", "widget"] {
         let thread = ThreadId::parse(name)?;
-        let mut request =
-            RunRequest::new(&thread, "writer").message(Message::user("글자를 읽어 줘."));
+        let mut request = RunRequest::new(&thread, "writer").message("글자를 읽어 줘.");
         if name == "widget" {
             request = request.output_speed(OutputSpeed::Unlimited);
         }
         let result = runtime.run(request).await?.wait().await?;
         assert_eq!(result.text(), text);
-        let mut stream = runtime
-            .subscribe(&thread, Subscribe::beginning().until_idle())
-            .await?;
+        let mut stream =
+            agui::subscribe(&runtime, &thread, Subscribe::beginning().until_idle()).await?;
         let mut pieces = Vec::new();
         while let Some(frame) = stream.next().await {
             if let Some(Event::TextMessageContent(content)) = frame?.event()? {

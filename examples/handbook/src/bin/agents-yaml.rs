@@ -1,5 +1,4 @@
-use stonetread::definition::AgentDir;
-use stonetread::{prelude::*, testing::ScriptedProvider};
+use stonetread::{definition::AgentDir, prelude::*, testing::ScriptedProvider};
 
 /// 테스트용 서비스의 현재 상태를 확인한다.
 #[tool(open)]
@@ -26,7 +25,7 @@ async fn main() -> anyhow::Result<()> {
         .build()
         .await?;
     let run = runtime
-        .run(RunRequest::new("t1", "devops").message(Message::user("상태 알려줘")))
+        .run(RunRequest::new("t1", "devops").message("상태 알려줘"))
         .await?;
     let result = run.wait().await?;
     assert_eq!(result.text(), "서비스는 정상입니다.");

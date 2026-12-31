@@ -12,7 +12,7 @@ Rust는 1.100 이상, Python은 일반 또는 free-threaded CPython 3.14 이상�
 ```sh
 cargo new hello-stonetread-rs
 cd hello-stonetread-rs
-cargo add stonetread@0.1
+cargo add stonetread@0.4.5
 cargo add tokio@1 --features macros,rt-multi-thread
 cargo add serde_json@1
 ```
@@ -22,7 +22,7 @@ cargo add serde_json@1
 ```sh
 uv init --python 3.14 hello-stonetread-py
 cd hello-stonetread-py
-uv add "stonetread==0.1.0"
+uv add "stonetread==0.4.5"
 ```
 
 Python wheel 대상은 Linux x86_64(glibc 2.28 이상)와 macOS 11 이상 arm64다.
@@ -139,16 +139,18 @@ AG-UI 클라이언트를 쓰는 HTTP 서버에서는 `respond()`가 새 사용�
 **Rust**
 
 ```rust
-let stream = runtime
-    .respond(
-        &thread,
-        "assistant",
-        &request,
-        &Author::user("demo"),
-        cursor.after,
-    )
-    .await
-    .map_err(http_error)?;
+use stonetread::agui;
+
+let stream = agui::respond(
+    &runtime,
+    &thread,
+    "assistant",
+    &request,
+    &Author::user("demo"),
+    cursor.after,
+)
+.await
+.map_err(http_error)?;
 Ok(agui::sse(stream))
 ```
 
@@ -157,10 +159,12 @@ Ok(agui::sse(stream))
 **Python**
 
 ```python
+from stonetread import agui
+
 @app.post("/threads/{thread}/runs")
 async def start(thread: str, request: Request, after: int | None = None) -> StreamingResponse:
     runtime: Runtime = request.app.state.runtime
-    stream = await runtime.respond(thread, "assistant", await request.body(), by="user:demo", after=after)
+    stream = await agui.respond_thread(runtime, thread, "assistant", await request.body(), by="user:demo", after=after)
     return sse_response(stream.as_sse())
 ```
 

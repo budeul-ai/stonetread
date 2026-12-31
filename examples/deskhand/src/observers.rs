@@ -1,10 +1,6 @@
 //! What the help desk does with finished runs, and who may answer what.
 
-use stonetread::prelude::*;
-use stonetread::{
-    FinishedRun, ObserverError, Outcome, PendingQuestion, QuestionKind, RunObserver, ToolCall,
-    callbacks::BoxFuture,
-};
+use stonetread::{FinishedRun, ObserverError, PendingQuestion, RunObserver, ToolCall, prelude::*};
 
 use crate::shop::{FeedItem, Shop};
 
@@ -95,8 +91,6 @@ impl Handoff {
         // This applies even when support just resumed from a client tool call.
         if let Some(plan) = runtime
             .run_handle(&RunRef::new(thread, run.run_id.clone()))
-            .await
-            .map_err(ObserverError::from_error)?
             .dispatch()
             .await
             .map_err(ObserverError::from_error)?

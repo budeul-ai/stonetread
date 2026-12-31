@@ -22,6 +22,7 @@ mod support;
 
 use std::path::PathBuf;
 use std::time::Duration;
+use stonetread::agui;
 
 use serde_json::json;
 use stonetread::agui::RunAgentInput;
@@ -37,7 +38,7 @@ use app::{ConnectorRow, Db, Instance, Instances, SkillRow, User};
 #[rustfmt::skip]
 async fn skills_block_2(app: &app::App, thread: ThreadId, request: RunAgentInput, me: &User) -> Result<(), app::ApiError> {
     // HTTP 서버에 붙이기의 run 핸들러 안에서.
-    let received = app.runtime.receive(&thread, &request, &me.author()).await?;
+    let received = agui::receive(&app.runtime, &thread, &request, &me.author()).await?;
 
     // "/이름"으로 시작하는 메시지는 그 스킬을 고른 것이다. 메시지는 그대로 저장되어 있다.
     let picked = received

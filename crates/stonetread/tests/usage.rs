@@ -104,7 +104,7 @@ async fn check(store: Arc<dyn Store>) {
     assert_eq!(direct.runs[1].usage, Some(tokens(2)));
 
     let root = rt
-        .start_task(stonetread::TaskRequest::new(
+        .start_task(TaskRequest::new(
             &thread,
             "lead",
             &owner,
@@ -146,9 +146,7 @@ async fn check(store: Arc<dyn Store>) {
     assert_eq!(root.wait().await.unwrap().status, TaskStatus::Completed);
     let other = Author::user("another");
     let separate = rt
-        .start_task(stonetread::TaskRequest::new(
-            &thread, "other", &other, "r-2", "private",
-        ))
+        .start_task(TaskRequest::new(&thread, "other", &other, "r-2", "private"))
         .await
         .unwrap();
     separate.wait().await.unwrap();

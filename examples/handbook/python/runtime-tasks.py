@@ -26,13 +26,14 @@ async def main() -> None:
         )
         try:
             await pause.entered()
-            b = await rt.start_task(
-                thread, "office", maple, by=owner, inherit_context=True,
-            )
+            # B에는 단풍실 질문만 보낸다. 앞 대화와 자동 공개는 기본으로 꺼져 있다.
+            b = await rt.start_task(thread, "office", maple, by=owner)
             # B의 답은 검토 후 공유한다. 그동안 A에만 추가 지시를 보낸다.
             review = await b.wait()
             if review.status != "completed" or review.result != "단풍실은 12명입니다.":
                 raise RuntimeError("단풍실 정원을 확인할 수 없습니다.")
+            assert all("팀 회의 준비" not in m.text for m in model.requests[1].messages)
+            assert all(m.text != review.result for m in await rt.stored_messages(thread))
             await b.publish_result(by=owner)
             await a.steer("장비 두 자리 제외", by=owner, message_id="equipment")
         finally:

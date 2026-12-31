@@ -75,7 +75,7 @@ async fn changes(first: impl stonetread::IntoStore, second: impl stonetread::Int
     let mut mine = observer.watch_tasks(&thread, &sam).await.unwrap();
     let mut theirs = observer.watch_tasks(&thread, &pat).await.unwrap();
     let task = publisher
-        .start_task(stonetread::TaskRequest::new(
+        .start_task(TaskRequest::new(
             &thread,
             "lead",
             &sam,
@@ -233,9 +233,9 @@ async fn a_tombstone_hides_both_private_journals_and_public_messages() -> stonet
         "public"
     );
     let child = rt.subagent_runs(&thread).await?.remove(0).run;
-    let child_handle = rt.run_handle(&child).await?;
+    let child_handle = rt.run_handle(&child);
     let task = rt
-        .start_task(stonetread::TaskRequest::new(
+        .start_task(TaskRequest::new(
             &thread,
             "lead",
             &by,
@@ -245,7 +245,7 @@ async fn a_tombstone_hides_both_private_journals_and_public_messages() -> stonet
         .await?;
     let instance = RunId::from(support::within("task", task.wait()).await?.instance_id);
     let private = RunRef::new(ExecutionScope::standalone(&instance), instance);
-    let private_handle = rt.run_handle(&private).await?;
+    let private_handle = rt.run_handle(&private);
     for (handle, expected) in [(&child_handle, "child"), (&private_handle, "private")] {
         let journal = handle.messages().await?;
         assert_eq!(journal.last().unwrap().message.text(), expected);

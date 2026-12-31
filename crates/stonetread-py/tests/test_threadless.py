@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 import pytest
 
 from stonetread import (
+    agui,
     WorkerSettings,
     Agent,
     Answer,
@@ -87,7 +88,7 @@ async def reconnect_and_retry(first: MemoryStore | MysqlStore, second: MemorySto
 
     idle = ScriptedProvider()
     async with runtime(second, idle, writer) as b:
-        handle = await b.run_handle(RunRef(None, "revision-1"))
+        handle = b.run_handle(RunRef(None, "revision-1"))
         assert handle.thread_id is None and handle.run_ref == RunRef(None, "revision-1")
         assert "thread_id=None" in repr(handle)
         assert await handle.dispatch() is None
@@ -97,10 +98,10 @@ async def reconnect_and_retry(first: MemoryStore | MysqlStore, second: MemorySto
         assert (await draft_wiki(b, writer, [Message.user("private sources")], "revision-1")).text == "wiki draft"
         with pytest.raises(InvalidArgumentError):
             await draft_wiki(b, writer, [Message.user("changed sources")], "revision-1")
-        named = await b.run_handle(RunRef("revision-1", "revision-1"))
+        named = b.run_handle(RunRef("revision-1", "revision-1"))
         assert named.thread_id == "revision-1" and (await named.wait()).text == "conversation response"
         with pytest.raises(RunNotFoundError):
-            await b.run_handle(RunRef(None, "unknown"))
+            await b.run_handle(RunRef(None, "unknown")).current_status()
         assert await b.last_event_seq("unknown") == 0
     idle.assert_done()
 
@@ -144,7 +145,7 @@ async def parallel_and_cancel(first: MemoryStore | MysqlStore, second: MemorySto
                 assert other.run_id != held.run_id and other.thread_id is None
                 assert (await other.wait()).text == "independent result"
                 assert all("first" not in m.text for m in model.requests[-1].messages)
-                remote = await b.run_handle(held.run_ref)
+                remote = b.run_handle(held.run_ref)
                 assert await remote.current_status() == "running"
                 replay = await b.run(agent="wiki", threadless=True, run_id=held.run_id,
                                      messages=[Message.user("first")])
@@ -206,7 +207,7 @@ async def approve_after_shutdown(first: MemoryStore | MysqlStore, second: Memory
 
     resumed = ScriptedProvider([Text("wiki is ready")])
     async with worker(second, resumed) as b:
-        reopened = await b.run_handle(root.run_ref)
+        reopened = b.run_handle(root.run_ref)
         replay = await b.run(agent="writer", threadless=True, messages=[Message.user("wiki sources")],
                              run_id=root.run_id, requested_by="editor")
         assert replay.run_ref == reopened.run_ref and (await replay.wait()).outcome == "interrupted"
@@ -214,8 +215,10 @@ async def approve_after_shutdown(first: MemoryStore | MysqlStore, second: Memory
         assert child.thread_id is None
         assert child.run_ref == RunRef(None, child.run_id, root.run_id)
         assert (await child.wait()).text == "wiki is ready"
-        durable = await b.run_handle(child.run_ref)
+        durable = b.run_handle(child.run_ref)
         assert durable.run_ref == child.run_ref and (await durable.wait()).text == "wiki is ready"
+        progress = await reopened.progress(by="editor")
+        assert progress.origin == root.run_ref and progress.current.run_ref == durable.run_ref
         await observers_delivered(b)
         assert len(calls) == 1 and all(s.thread_id is None for s in starts)
         assert {r.run_id for r in finished} == {root.run_id, child.run_id}
@@ -223,7 +226,7 @@ async def approve_after_shutdown(first: MemoryStore | MysqlStore, second: Memory
             assert r.thread_id is None and (r.run_summary is None or r.run_summary.thread_id is None)
             assert r.root_run_id == (root.run_id if r.run_id == child.run_id else None)
         assert "published once" in [m.text for m in resumed.requests[0].messages if m.role == "tool"]
-        assert (await b.snapshot(root.run_id))["messages"] == []
+        assert (await agui.snapshot(b, root.run_id))["messages"] == []
         assert await b.last_event_seq(root.run_id) == 0
     resumed.assert_done()
 

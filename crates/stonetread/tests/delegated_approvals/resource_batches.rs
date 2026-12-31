@@ -22,7 +22,7 @@ async fn pair(app: &App, rt: &Runtime) -> TaskHandle {
     );
     rt.start_task(
         stonetread::TaskRequest::new(&app.thread, "records", &app.user, "batch", "Inspect")
-            .options(options()),
+            .reuse_resource_grants(true),
     )
     .await
     .unwrap()
@@ -184,7 +184,7 @@ async fn grant_lost(app: App, revoke: bool) {
             .is_none()
     );
     assert_eq!(service.calls(), 1);
-    let fresh = task(&app, &rt, "fresh", options()).await;
+    let fresh = task(&app, &rt, approved_resource(&app, "fresh")).await;
     let ask = app.question(&fresh).await;
     assert_eq!(ask.kind, QuestionKind::Approval);
     app.answer(&rt, Answer::reject(ask.id)).await;

@@ -3,8 +3,9 @@
 mod lost_receipt;
 
 use stonetread::{
-    AgentCatalog, AgentSpec, Author, ErrorCode, Runtime, definition::AgentStore,
-    definition::MemoryAgents, testing::ScriptedProvider,
+    AgentCatalog, AgentSpec, Author, ErrorCode, Runtime,
+    definition::{AgentStore, MemoryAgents},
+    testing::ScriptedProvider,
 };
 use stonetread_store::testing::TestDatabase;
 

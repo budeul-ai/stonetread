@@ -116,11 +116,8 @@ async fn durable_tool_effect_survives_a_worker_process_exit() -> anyhow::Result<
     child.0.kill()?;
     child.0.wait()?;
     let survivor = worker(&store, "surviving").await?;
-    let result = tokio::time::timeout(
-        Duration::from_secs(20),
-        survivor.run_handle(&run).await?.wait(),
-    )
-    .await??;
+    let result =
+        tokio::time::timeout(Duration::from_secs(20), survivor.run_handle(&run).wait()).await??;
     assert_eq!(result.text(), "checked the incomplete call");
     let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM qa_bookings")
         .fetch_one(store.pool())

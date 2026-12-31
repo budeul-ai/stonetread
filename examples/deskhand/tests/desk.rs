@@ -3,15 +3,13 @@
 
 use std::path::PathBuf;
 use std::time::Duration;
+use stonetread::agui;
 
 use deskhand::agents::DeskConfig;
 use deskhand::shop::Shop;
 use serde_json::json;
-use stonetread::prelude::*;
 use stonetread::testing::{Reply, ScriptedProvider, observers_delivered};
-use stonetread::{
-    ClientToolResult, ErrorCode, ModelSpec, Outcome, QuestionId, Remember, Subscribe,
-};
+use stonetread::{ClientToolResult, ModelSpec, QuestionId, Remember, agui::Subscribe, prelude::*};
 
 fn config() -> DeskConfig {
     DeskConfig {
@@ -26,9 +24,9 @@ async fn desk(model: &ScriptedProvider, shop: &Shop) -> anyhow::Result<Runtime> 
     Ok(deskhand::desk_builder(shop.clone(), config(), "test")
         .store(MemoryStore::new())
         .model_provider(model.clone())
-        .worker(stonetread::WorkerSettings {
+        .worker(WorkerSettings {
             flush_interval: Duration::from_millis(1),
-            ..stonetread::WorkerSettings::default()
+            ..WorkerSettings::default()
         })
         .build()
         .await?)
@@ -259,7 +257,10 @@ async fn only_the_order_owner_may_approve_a_refund() -> anyhow::Result<()> {
         .answer(&t, [Answer::approve(&asks[0].id)], &Author::user("sam"))
         .await;
     assert_eq!(refused.unwrap_err().code(), ErrorCode::AnswerNotAllowed);
-    assert_eq!(runtime.snapshot(&t).await?.pending_questions.len(), 1);
+    assert_eq!(
+        agui::snapshot(&runtime, &t).await?.pending_questions.len(),
+        1
+    );
     assert!(shop.effects().await?.is_empty());
 
     // Alice owns A-1001: her approval runs it.
@@ -534,9 +535,9 @@ async fn only_the_requester_may_send_the_screens_result() -> anyhow::Result<()> 
         "messages": [{"id": "tm-1", "role": "tool", "toolCallId": call.id.to_string(), "content": "moved to 1 Evil Road"}]
     });
     let input = stonetread::agui::decode(serde_json::to_vec(&body)?.as_slice())?;
-    let refused = runtime.receive(&t, &input, &Author::user("mallory")).await;
+    let refused = agui::receive(&runtime, &t, &input, &Author::user("mallory")).await;
     assert_eq!(refused.unwrap_err().code(), ErrorCode::AnswerNotAllowed);
-    let received = runtime.receive(&t, &input, &Author::user("alice")).await?;
+    let received = agui::receive(&runtime, &t, &input, &Author::user("alice")).await?;
     assert_eq!(received.continued.len(), 1);
     received.continued[0].wait().await?;
     model.assert_done();
@@ -653,16 +654,14 @@ async fn support_calling_ops_hands_the_work_over() -> anyhow::Result<()> {
     )
     .store(MemoryStore::new())
     .model_provider(model.clone())
-    .worker(stonetread::WorkerSettings {
+    .worker(WorkerSettings {
         flush_interval: Duration::from_millis(1),
-        ..stonetread::WorkerSettings::default()
+        ..WorkerSettings::default()
     })
     .build()
     .await?;
     let t = thread(&shop, &["user:alice"]).await;
-    let mut frames = runtime
-        .subscribe(&t, Subscribe::beginning().until_idle())
-        .await?;
+    let mut frames = agui::subscribe(&runtime, &t, Subscribe::beginning().until_idle()).await?;
     runtime
         .run(
             RunRequest::new(&t, "support")
@@ -745,9 +744,9 @@ async fn the_directive_model_follows_a_script() -> anyhow::Result<()> {
     )
     .store(MemoryStore::new())
     .model_provider(DirectiveModel::new("qwen", ModelSpec::new()))
-    .worker(stonetread::WorkerSettings {
+    .worker(WorkerSettings {
         flush_interval: Duration::from_millis(1),
-        ..stonetread::WorkerSettings::default()
+        ..WorkerSettings::default()
     })
     .build()
     .await?;

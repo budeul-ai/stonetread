@@ -2,10 +2,6 @@
 use anyhow::{Result, ensure};
 use stonetread::prelude::*;
 use stonetread::testing::{ScriptedProvider, ScriptedToolset};
-use stonetread::{
-    ResolveError, ToolsetPolicy,
-    definition::{AgentStore, MemoryAgents},
-};
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -58,9 +54,9 @@ skills: [checkout]",
 
     let declared = spec.declared_resources();
     ensure!(declared.members["books"].allows_only(|name| name == "find"));
-    let checked = runtime.check_agent(spec).await?;
+    let checked = runtime.validator()?.check(spec).await?;
     let resources: &stonetread::AgentResources = checked.resources();
-    let plan = checked.tool_requirements().expect("publication check");
+    let plan = checked.tool_requirements();
     let checkout = &plan.by_skill["checkout"];
     // Both sources refer to find. Only checkout contributes lend.
     ensure!(resources.tools.contains("books__lend"));
@@ -73,7 +69,7 @@ skills: [checkout]",
 
     roles.create(checked, &Author::user("editor")).await?;
     let run = runtime
-        .run(RunRequest::new("lobby", "counter").message(Message::user("Hello")))
+        .run(RunRequest::new("lobby", "counter").message("Hello"))
         .await?;
     ensure!(run.wait().await?.text() == "Welcome!");
     let requests = model.requests();

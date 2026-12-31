@@ -30,7 +30,9 @@ Agent Navigator에서 Client Tool은 모델이 지정한 페이지나 메시지�
 **Rust**
 
 ```rust
-let received = runtime.receive(&thread, &input, &me).await?;
+use stonetread::agui;
+
+let received = agui::receive(&runtime, &thread, &input, &me).await?;
 let screen_tools = received.client_tools.into_iter().filter(|t| {
     thread.as_str() == "private-1" && ["open_page", "show_message"].contains(&t.name.as_str())
 });
@@ -50,7 +52,9 @@ let first = runtime
 **Python**
 
 ```python
-received = await runtime.receive(thread, request, by=user)
+from stonetread import agui
+
+received = await agui.receive(runtime, thread, request, by=user)
 screen_tools = [
     t
     for t in received.client_tools
@@ -76,12 +80,14 @@ Agent Navigator는 CopilotKit의 `addTool`로 개인 대화에 두 handler를 �
 **Rust**
 
 ```rust
+use stonetread::agui;
+
 request["runId"] = json!("web-2");
 request["messages"].as_array_mut().unwrap().push(json!({
     "role": "tool", "id": "m2", "toolCallId": call.id.as_str(), "content": "봄 행사 화면을 열었다"
 }));
 let input = agui::decode(request.to_string().as_bytes())?;
-let received = runtime.receive(&thread, &input, &me).await?;
+let received = agui::receive(&runtime, &thread, &input, &me).await?;
 println!("{}", received.continued[0].wait().await?.text());
 ```
 
@@ -94,7 +100,7 @@ request["runId"] = "web-2"
 request["messages"].append(
     {"role": "tool", "id": "m2", "toolCallId": call.id, "content": "봄 행사 화면을 열었다"}
 )
-received = await runtime.receive(thread, request, by=user)
+received = await agui.receive(runtime, thread, request, by=user)
 print((await received.continued[0].wait()).text)
 ```
 

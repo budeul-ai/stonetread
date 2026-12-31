@@ -1,6 +1,5 @@
 use serde_json::json;
-use stonetread::prelude::*;
-use stonetread::testing::ScriptedProvider;
+use stonetread::{prelude::*, testing::ScriptedProvider};
 
 /// 주문 금액으로 배송비를 계산한다.
 #[tool]
@@ -43,7 +42,7 @@ async fn main() -> stonetread::Result<()> {
     let question = format!("{amount} 주문 시 배송비는?");
     println!("{question}");
     let thread = ThreadId::generate();
-    let request = RunRequest::new(&thread, "shop").message(Message::user(question));
+    let request = RunRequest::new(&thread, "shop").message(question);
     let result = runtime.run(request).await?.wait().await?;
     assert!(
         model.requests()[1]

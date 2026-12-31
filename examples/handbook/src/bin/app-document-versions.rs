@@ -1,16 +1,12 @@
 //! 앱이 `ArtifactStore`를 구현해 문서의 버전을 보관한다. 실제 앱에서는 문서와 호출 키를
 //! 한 트랜잭션으로 DB에 저장한다.
 use serde_json::json;
-use std::pin::Pin;
 use std::sync::{Arc, Mutex};
-use stonetread::Outcome;
 use stonetread::artifact::{ArtifactRef, ArtifactStore, ArtifactWrite};
 use stonetread::prelude::*;
-use stonetread::testing::ScriptedProvider;
 #[cfg(test)]
-use stonetread::{TaskStatus, task::TaskEvent};
-
-type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+use stonetread::task::TaskEvent;
+use stonetread::testing::ScriptedProvider;
 
 #[derive(Clone, Debug)]
 struct Edition {
@@ -272,15 +268,14 @@ async fn review_event_keeps_the_save_limit_after_restart() -> anyhow::Result<()>
     };
 
     let first = app().await?;
-    let task = first
-        .start_task(TaskRequest::new(
-            &thread,
-            "writer",
-            &owner,
-            "draft-1",
-            "공지를 저장하고 검토 결과를 기다리세요.",
-        ))
-        .await?;
+    let request = TaskRequest::new(
+        &thread,
+        "writer",
+        &owner,
+        "draft-1",
+        "공지를 저장하고 검토 결과를 기다리세요.",
+    );
+    let task = first.start_task(request).await?;
     let id = task.id().to_owned();
     let mut watch = first.watch_tasks(&thread, &owner).await?;
     let limit = Duration::from_secs(10);

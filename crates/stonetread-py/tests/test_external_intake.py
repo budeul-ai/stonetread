@@ -10,6 +10,7 @@ from typing import Any
 import pytest
 
 from stonetread import (
+    agui,
     WorkerSettings,
     AcceptedMessage,
     Agent,
@@ -199,18 +200,18 @@ async def test_accept_agui_commits_once_without_a_stream() -> None:
         "tools": [], "context": [], "forwardedProps": {}, "state": {},
     }
     async with asyncio.timeout(5), host(MemoryStore(), model) as rt:
-        await rt.accept_agui("t", "assistant", MappingProxyType(body), by="user:sam")
-        await rt.accept_agui("t", "assistant", json.dumps(body), by="user:sam")
-        await rt.accept_agui("t", "assistant", json.dumps(body).encode(), by="user:sam")
-        async for event in rt.subscribe("t", beginning=True, until_idle=True):
+        await agui.accept(rt, "t", "assistant", MappingProxyType(body), by="user:sam")
+        await agui.accept(rt, "t", "assistant", json.dumps(body), by="user:sam")
+        await agui.accept(rt, "t", "assistant", json.dumps(body).encode(), by="user:sam")
+        async for event in agui.subscribe(rt, "t", beginning=True, until_idle=True):
             if event.event["type"] == "RUN_FINISHED" and (await rt.read_output_page("t")).messages:
                 break
         [message] = (await rt.read_output_page("t")).messages
         assert message.text == "response"
         with pytest.raises(RunNotFoundError):
-            await rt.run_handle(RunRef(None, "independent"))
+            await rt.run_handle(RunRef(None, "independent")).current_status()
         with pytest.raises(RunNotFoundError):
-            await rt.run_handle(RunRef("t", "missing"))
+            await rt.run_handle(RunRef("t", "missing")).current_status()
         with pytest.raises(TypeError):
-            await rt.run_handle("bad-ref")  # type: ignore[arg-type]
+            rt.run_handle("bad-ref")  # type: ignore[arg-type]
     model.assert_done()

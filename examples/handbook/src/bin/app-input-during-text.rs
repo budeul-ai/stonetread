@@ -1,5 +1,4 @@
 use std::time::Duration;
-use stonetread::RunStatus;
 use stonetread::prelude::*;
 use stonetread::testing::{Pause, Reply, ScriptedProvider};
 
@@ -18,9 +17,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .store(MemoryStore::new())
         .model_provider(provider.clone())
         .agent(Agent::builder("assistant").model("scripted").build()?)
-        .worker(stonetread::WorkerSettings {
+        .worker(WorkerSettings {
             flush_interval: Duration::from_millis(1),
-            ..stonetread::WorkerSettings::default()
+            ..WorkerSettings::default()
         })
         .build()
         .await?;
@@ -41,7 +40,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .message(Message::user("작년 것도").author("user:1")),
         )
         .await?;
-    assert_eq!(more.status, RunStatus::Queued);
+    assert_eq!(more.status, Some(RunStatus::Queued));
     answering.release();
 
     assert_eq!(first.wait().await?.text(), "지난주 회의록은 셋입니다.");

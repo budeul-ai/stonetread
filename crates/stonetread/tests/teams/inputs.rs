@@ -3,9 +3,11 @@ use super::{
     Arc, ClockOffset, Duration, Pause, Reply, ScriptedProvider, Shared, TaskHandle, TaskStatus,
     TestDatabase, author, host, model_input, spawn, start, support, wait, waiting,
 };
+use stonetread::agui;
 use stonetread::prelude::*;
 use stonetread::{
-    ErrorCode, ExecutionScope, RunStatus, StoredMessage, Subscribe,
+    ErrorCode, ExecutionScope, RunStatus, StoredMessage,
+    agui::Subscribe,
     task::{TaskEvent, TaskInputKey, TaskInputStatus},
 };
 
@@ -130,8 +132,7 @@ async fn check_private_reads(store: &Shared, one: &Runtime, two: &Runtime, task:
         one.stored_messages(thread).await.unwrap(),
         Vec::<StoredMessage>::new()
     );
-    let mut public = two
-        .subscribe(thread, Subscribe::beginning().until_idle())
+    let mut public = agui::subscribe(two, thread, Subscribe::beginning().until_idle())
         .await
         .unwrap();
     while let Some(frame) = public.next().await {
@@ -387,7 +388,7 @@ async fn waiting_for_an_event_releases_the_only_slot(store: Shared, clock: Clock
     let original = start(&rt, &thread).await;
     waiting(&original).await;
     let other = rt
-        .start_task(stonetread::TaskRequest::new(
+        .start_task(TaskRequest::new(
             &thread,
             "lead",
             &by,

@@ -1,6 +1,7 @@
 import asyncio
 
 from stonetread import (
+    agui,
     WorkerSettings,
     Agent,
     Answer,
@@ -65,7 +66,7 @@ async def main():
 
         # 1. build()가 도는 중이다. 질문은 열려 있고 run은 끝나지 않았다.
         await building.entered()
-        question = (await runtime.snapshot("t-1"))["pendingQuestions"][0]
+        question = (await agui.snapshot(runtime, "t-1"))["pendingQuestions"][0]
 
         # 2. 답한다. 새 run이 생기지 않고, 돌아오는 handle은 답을 읽을 run의 것이다.
         reader = await runtime.answer(
@@ -79,7 +80,7 @@ async def main():
         assert result.outcome == "succeeded"
         seen = lambda i: any("스테이징부터" in m.text for m in provider.requests[i].messages)
         assert not seen(1) and seen(2)
-        assert (await runtime.snapshot("t-1"))["pendingQuestions"] == []
+        assert (await agui.snapshot(runtime, "t-1"))["pendingQuestions"] == []
         provider.assert_done()
     print("모든 검증을 통과했습니다.")
 

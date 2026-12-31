@@ -10,6 +10,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from stonetread import (
+    agui,
     ExecutionLimits,
     WorkerSettings,
     Agent,
@@ -100,7 +101,7 @@ async def delegate(store: MemoryStore | MysqlStore) -> None:
         [done] = await rt.subagent_runs("t")
         assert done.run == pending.run and done.status == "succeeded"
         assert (await rt.thread_activity("t")).is_idle()
-        journal = await (await rt.run_handle(done.run)).messages()
+        journal = await rt.run_handle(done.run).messages()
         assert journal[-1].text == "Verified."
         assert journal[0].role == "developer" and "Check." in journal[0].text
         with pytest.raises(InvalidArgumentError):
@@ -404,8 +405,8 @@ async def task_events(writer: MemoryStore | MysqlStore, reader: MemoryStore | My
                 ("room", task.id, "user:pat"), ("other", task.id, "user:sam"), ("room", "unknown", "user:sam"),
             ]:
                 with pytest.raises(InvalidArgumentError, match="unknown task"):
-                    await observer.subscribe_task(thread, task_id, by=owner).open()
-            stream = await observer.subscribe_task("room", task.id, by="user:sam").open()
+                    await agui.subscribe_task(observer, thread, task_id, by=owner).open()
+            stream = await agui.subscribe_task(observer, "room", task.id, by="user:sam").open()
             seen = []
             async for part in stream:
                 seen.append(part)
@@ -413,7 +414,7 @@ async def task_events(writer: MemoryStore | MysqlStore, reader: MemoryStore | My
                     break
             assert seen[-1].event["delta"] == "Dr"
             await stream.aclose()
-            resume = await observer.subscribe_task("room", task.id, by="user:sam", after=seen[-1].seq).open()
+            resume = await agui.subscribe_task(observer, "room", task.id, by="user:sam", after=seen[-1].seq).open()
             with pytest.raises(TimeoutError):
                 await asyncio.wait_for(anext(resume), 0.04)
             await task.steer("Revise.", by="user:sam", message_id="edit")
@@ -422,13 +423,13 @@ async def task_events(writer: MemoryStore | MysqlStore, reader: MemoryStore | My
         seen.extend([f async for f in resume])
         assert "".join(f.event["delta"] for f in seen if f.event["type"] == "TEXT_MESSAGE_CONTENT") == "DraftRevised"
         assert (await task.wait()).status == "completed"
-        assert [f async for f in rt.subscribe_task("room", task.id, by="user:sam")] == seen
-        assert [f async for f in rt.subscribe_task("room", task.id, by="user:sam", after=seen[-1].seq)] == []
+        assert [f async for f in agui.subscribe_task(rt, "room", task.id, by="user:sam")] == seen
+        assert [f async for f in agui.subscribe_task(rt, "room", task.id, by="user:sam", after=seen[-1].seq)] == []
         with pytest.raises(InvalidArgumentError, match="invalid task cursor"):
-            await rt.subscribe_task("room", task.id, by="user:sam", after=2**64-1).open()
+            await agui.subscribe_task(rt, "room", task.id, by="user:sam", after=2**64-1).open()
         await rt.delete_thread("room")
         with pytest.raises(ThreadDeletedError):
-            await rt.subscribe_task("room", task.id, by="user:sam").open()
+            await agui.subscribe_task(rt, "room", task.id, by="user:sam").open()
     model.assert_done()
 
 

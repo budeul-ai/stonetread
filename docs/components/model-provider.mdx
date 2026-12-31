@@ -281,7 +281,7 @@ let runtime = Runtime::builder()
     .agent(agent)
     .build().await?;
 let request = RunRequest::new("demo", "converter")
-    .message(Message::user("도구로 3 km를 미터로 변환해 줘."));
+    .message("도구로 3 km를 미터로 변환해 줘.");
 let answer = runtime.run(request).await?.wait().await?;
 println!("{}", answer.text());
 runtime.shutdown().await;

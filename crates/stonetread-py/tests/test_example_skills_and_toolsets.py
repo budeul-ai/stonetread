@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 
-from stonetread import Agent, MemoryStore, Message, RunResult, Runtime, WorkerSettings
+from stonetread import Agent, MemoryStore, Message, RunResult, Runtime, WorkerSettings, agui
 from stonetread.errors import SkillNotFoundError
 from stonetread import Skill as _Skill
 from stonetread.mcp import McpToolset
@@ -23,7 +23,7 @@ from support.wait import wait_idle, wait_until
 
 async def skills_block_2(runtime: Runtime, thread: str, request: Any, me: User, db: Db) -> None:
     # HTTP 서버에 붙이기의 run 핸들러 안에서.
-    received = await runtime.receive(thread, request, by=me.author)
+    received = await agui.receive(runtime, thread, request, by=me.author)
 
     # "/이름"으로 시작하는 메시지는 그 스킬을 고른 것이다. 메시지는 그대로 저장되어 있다.
     first = received.messages[0].text if received.messages else ""

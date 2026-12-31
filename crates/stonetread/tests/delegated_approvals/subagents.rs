@@ -75,8 +75,6 @@ async fn successive_approvals(app: App) {
     let old = RunRef::threadless(&first.run_id);
     assert_eq!(
         rt.run_handle(&old)
-            .await
-            .unwrap()
             .answer([Answer::approve(&second.id)], &app.user)
             .await
             .unwrap_err()
@@ -86,8 +84,6 @@ async fn successive_approvals(app: App) {
     let active = RunRef::standalone_child(first.run_id, second.run_id);
     let final_parent = rt
         .run_handle(&active)
-        .await
-        .unwrap()
         .answer([Answer::approve(second.id)], &app.user)
         .await
         .unwrap();
@@ -167,8 +163,6 @@ async fn cancelling_the_parent_closes_the_continuation(app: App) {
     assert_eq!(parent.wait().await.unwrap().outcome, Outcome::Cancelled);
     assert_eq!(
         rt.run_handle(&asking)
-            .await
-            .unwrap()
             .answer([Answer::approve(&second.id)], &app.user)
             .await
             .unwrap_err()
@@ -186,7 +180,7 @@ async fn cancelling_a_paused_child_delivers_once(app: App) {
     let rt = host(&app, worker()).await;
     let parent = start(&app, &rt).await;
     let q = interrupt(&parent).await;
-    let child = rt.run_handle(&RunRef::threadless(&q.run_id)).await.unwrap();
+    let child = rt.run_handle(&RunRef::threadless(&q.run_id));
     child.cancel().await.unwrap();
     child.cancel().await.unwrap();
     assert_eq!(parent.wait().await.unwrap().text(), "Child was stopped");
@@ -249,8 +243,6 @@ async fn threadless_parent_can_answer_by_child_run(app: App) {
     let child = RunRef::standalone_child(q.origin.subagent.unwrap(), q.run_id);
     let resumed = rt
         .run_handle(&child)
-        .await
-        .unwrap()
         .answer([Answer::approve(&q.id)], &app.user)
         .await
         .unwrap();
@@ -438,16 +430,12 @@ async fn keyed_subagent_answer_keeps_the_parent_waiting_for_the_next_question(ap
     let second = interrupt(&parent).await;
     let initial = RunRef::threadless(first.run_id.clone());
     rt.run_handle(&initial)
-        .await
-        .unwrap()
         .answer_once("first", [Answer::approve(&first.id)], &app.user)
         .await
         .unwrap();
     let continuation = RunRef::standalone_child(first.run_id, second.run_id.clone());
     let blocked = rt
         .run_handle(&continuation)
-        .await
-        .unwrap()
         .answer_once("first", [Answer::approve(&second.id)], &app.user)
         .await
         .unwrap_err();

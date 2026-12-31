@@ -69,7 +69,7 @@ async fn submit(rt: &Runtime, applicant: Author, curator: Author) -> stonetread:
     let state = rt.tool_invocation(input.root_id(), &curator).await?;
     if let Some(question) = state.question {
         // 인증한 관리자가 이 판본을 확인하고 승인한 경우에만 실행한다.
-        rt.run_handle(&state.run).await?
+        rt.run_handle(&state.run)
             .answer([Answer::approve(question.id)], &curator)
             .await?.wait().await?;
     }
@@ -85,7 +85,7 @@ async fn submit(rt: &Runtime, applicant: Author, curator: Author) -> stonetread:
 
 단건을 접수하거나 실행 핸들을 다시 열어 `wait()`를 호출하면 실행 상태와 사용량만 확인할 수 있다. 공용 관찰자도 메시지·질문·결과 본문이나 오류 상세를 받지 않는다. `Outcome::Interrupted`의 목록은 비어 있으므로 승인 카드는 해당 사용자의 `tool_invocation`에서 읽는다. 일반 독립 실행과 하위 Agent의 메시지 조회는 그대로 사용할 수 있다.
 
-`status`는 실행의 상태다. 실제 결과는 `call.status`, `allowed_by`, `approved_by`, `grant_id`로 구분한다. `result`에는 원래 호출과 결과 메시지를 대조한 성공 응답만 들어간다. 전송 후 도구가 panic하거나 결과가 불명확하면 `Unknown`으로 남기고 멱등 도구라도 자동 재시도하지 않는다. 취소는 `rt.run_handle(&RunRef::threadless(root)).await?.cancel().await?`로 승인 이후 실행까지 중단한다. `expires_at`은 접수와 승인, 실행 시작의 절대 한도다. 두 저장소 모두 마이크로초 미만을 버려 기한이 늘어나지 않는다. 외부 전송과 결과 공개 시점의 권한 및 실제 반영 여부는 앱이 확인한다.
+`status`는 실행의 상태다. 실제 결과는 `call.status`, `allowed_by`, `approved_by`, `grant_id`로 구분한다. `result`에는 원래 호출과 결과 메시지를 대조한 성공 응답만 들어간다. 전송 후 도구가 panic하거나 결과가 불명확하면 `Unknown`으로 남기고 멱등 도구라도 자동 재시도하지 않는다. 취소는 `rt.run_handle(&RunRef::threadless(root)).cancel().await?`로 승인 이후 실행까지 중단한다. `expires_at`은 접수와 승인, 실행 시작의 절대 한도다. 두 저장소 모두 마이크로초 미만을 버려 기한이 늘어나지 않는다. 외부 전송과 결과 공개 시점의 권한 및 실제 반영 여부는 앱이 확인한다.
 
 질문을 읽는 사이 다른 워커가 응답·취소를 반영하면 실행과 호출의 변경을 확인해 최대 세 번까지 다시 읽는다. 그동안 계속 바뀌면 `STORE_FAILED`를 반환한다. 이 경우 조회만 다시 시도한다. 앱에서 실행 완료를 확정하거나 외부 요청을 다시 보내지 않는다.
 
@@ -109,7 +109,7 @@ async fn withdraw(
     asking: &RunRef,
     original: &PendingQuestion,
 ) -> stonetread::Result<bool> {
-    runtime.run_handle(asking).await?.withdraw_approval(original).await
+    runtime.run_handle(asking).withdraw_approval(original).await
 }
 ~~~
 
@@ -173,7 +173,7 @@ Rust 앱이 독립 Task 사이에서 특정 문서의 미리보기만 다시 허
 
 ```rust
 use std::time::Duration;
-use stonetread::{Ask, PermissionDecision, RememberOffer, TaskOptions};
+use stonetread::{Ask, PermissionDecision, RememberOffer, TaskRequest};
 
 fn preview(resource: &[u8]) -> stonetread::Result<PermissionDecision> {
     let offer = RememberOffer::for_resource("preview", resource, Duration::from_secs(300))?;
@@ -182,7 +182,9 @@ fn preview(resource: &[u8]) -> stonetread::Result<PermissionDecision> {
     ))
 }
 
-let options = TaskOptions::new().reuse_resource_grants(true);
+let request = TaskRequest::new(&thread, "desk", &owner, key, "문서 미리보기")
+    .reuse_resource_grants(true);
+let task = runtime.start_task(request).await?;
 ```
 
 - `resource`에는 앱이 확인한 업무 ID, 연결 판본, 문서 ID와 버전 등 승인 경계를 결정하는 값을 순서가 고정된 형태로 직렬화한다. 모델이 제시한 값은 먼저 원본과 대조한다. 도구 인자가 달라도 같은 범위로 승인할 수 있는지 앱의 gate에서 판단한다.

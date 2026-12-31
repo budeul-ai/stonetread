@@ -18,9 +18,7 @@ use serde_json::{Value, json};
 use stonetread::model::{
     ChatMessage, ModelError, ModelProvider, ModelRequest, ModelStream, ModelToolContext,
 };
-use stonetread::prelude::*;
-use stonetread::{ChatContent, ChatOptions, OpenAiCompatible};
-use stonetread::{Outcome, callbacks::BoxFuture};
+use stonetread::{ChatContent, ChatOptions, OpenAiCompatible, prelude::*};
 use tokio::sync::Notify;
 
 const ROUTE: &str = "gallery-east-wing";
@@ -223,7 +221,7 @@ async fn visit(model: &str) -> Result<()> {
         .build()
         .await?;
     let thread = ThreadId::generate();
-    let request = RunRequest::new(&thread, "guide").message(Message::user("M-7을 소개해 줘."));
+    let request = RunRequest::new(&thread, "guide").message("M-7을 소개해 줘.");
     let run = rt.run(request).await?;
     if model == "paused" {
         gallery.waiting.notified().await;

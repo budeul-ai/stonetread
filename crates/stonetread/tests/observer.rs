@@ -11,6 +11,7 @@ mod support;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use stonetread::agui;
 
 use stonetread::prelude::*;
 use stonetread::testing::{ScriptedProvider, observers_delivered};
@@ -161,8 +162,7 @@ impl RunObserver for Reader {
             let Some(thread) = run.scope.conversation_id() else {
                 return Ok(());
             };
-            let snapshot = runtime
-                .snapshot(thread)
+            let snapshot = agui::snapshot(runtime, thread)
                 .await
                 .map_err(ObserverError::from)?;
             self.read.lock().unwrap().push(snapshot.messages.len());
@@ -476,8 +476,8 @@ async fn cancelled_before_start_retries_after_restart() -> stonetread::Result<()
             &|_| vec![],
         )
         .await?;
-    runtime.run_handle(&run).await?.cancel().await?;
-    runtime.run_handle(&run).await?.cancel().await?;
+    runtime.run_handle(&run).cancel().await?;
+    runtime.run_handle(&run).cancel().await?;
     assert_eq!(store.undelivered_observers().await?, 1);
     runtime.shutdown().await;
     let runtime = make().await?;

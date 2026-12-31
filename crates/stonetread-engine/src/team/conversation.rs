@@ -13,58 +13,38 @@ use super::{Inner, TaskSnapshot, Team, invalid};
 
 /// Per-request choices made by the application. All options default to off.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[non_exhaustive]
 #[expect(
     clippy::struct_excessive_bools,
     reason = "independent, opt-in settings"
 )]
-pub struct TaskOptions {
+pub(super) struct TaskOptions {
     /// Additional limits for each delegated task with the specified agent key.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub subtree_limits: BTreeMap<AgentKey, Collaboration>,
+    pub(super) subtree_limits: BTreeMap<AgentKey, Collaboration>,
     /// Skills selected by the host for the root task, in first-selection order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub skills: Vec<String>,
+    pub(super) skills: Vec<String>,
     /// Optional wall-clock limit for this task tree, measured from admission.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub task_timeout: Option<Duration>,
+    pub(super) task_timeout: Option<Duration>,
     /// Copy recent public text once, before the task instruction.
-    pub inherit_context: bool,
+    pub(super) inherit_context: bool,
     /// Store the root's final answer as an assistant message on completion.
-    pub publish_result: bool,
+    pub(super) publish_result: bool,
     /// Sequence of an existing public question from this requester, if any.
-    pub reply_to: Option<u64>,
+    pub(super) reply_to: Option<u64>,
     /// Never open a question for this task or its descendants.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub refuse_questions: bool,
+    pub(super) refuse_questions: bool,
     /// Use this conversation's grants when checking a call made by the task.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub reuse_thread_grants: bool,
+    pub(super) reuse_thread_grants: bool,
     /// Allow the root task to share only explicit resource offers in this conversation.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub reuse_resource_grants: bool,
+    pub(super) reuse_resource_grants: bool,
 }
 
 impl TaskOptions {
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Limit each subtree led by a delegated task of `agent`. The task itself
-    /// counts as one task at relative depth zero. Its descendants and their
-    /// follow-ups share the task and model-step budgets, even across restarts.
-    /// All enclosing limits still apply. A sibling starts its own subtree.
-    ///
-    /// Only `max_tasks`, `max_depth` and `max_steps` can be set here. Leave
-    /// messaging and shared work at their defaults. The root controls both.
-    /// Repeating a key replaces its earlier entry.
-    #[must_use]
-    pub fn subtree_limits(mut self, agent: impl Into<AgentKey>, limits: Collaboration) -> Self {
-        self.subtree_limits.insert(agent.into(), limits);
-        self
-    }
-
     pub(super) fn validate(&self) -> Result<()> {
         for (agent, limits) in &self.subtree_limits {
             agent.validate()?;
@@ -84,84 +64,6 @@ impl TaskOptions {
             return Err(invalid("task_timeout must be between 1 ms and 366 days"));
         }
         Ok(())
-    }
-
-    /// Select a skill for the root's first model input and subsequent turns.
-    /// As for [`RunRequest::skill`](stonetread_core::RunRequest::skill), the
-    /// host authorizes reading the instructions. Tool gates still apply.
-    /// Children receive only the skills configured on their own agents.
-    #[must_use]
-    pub fn skill(mut self, name: impl Into<String>) -> Self {
-        let name = name.into();
-        if !self.skills.contains(&name) {
-            self.skills.push(name);
-        }
-        self
-    }
-
-    /// Select several root skills in order. Repeated names are loaded once.
-    #[must_use]
-    pub fn skills<T: Into<String>>(self, names: impl IntoIterator<Item = T>) -> Self {
-        names.into_iter().fold(self, Self::skill)
-    }
-
-    /// Set a fixed deadline for this task tree (1 ms to 366 days). Queueing,
-    /// message waits and human decisions all count towards this limit.
-    /// The runtime's operation timeout still bounds actual execution time.
-    /// Reusing a request ID with the same options keeps the original deadline.
-    /// By default the root uses the operation or subagent timeout with credit
-    /// for eligible approval waits.
-    #[must_use]
-    pub const fn task_timeout(mut self, timeout: Duration) -> Self {
-        self.task_timeout = Some(timeout);
-        self
-    }
-
-    /// Disable new questions for unattended work. A valid grant can still apply.
-    #[must_use]
-    pub const fn refuse_questions(mut self, enabled: bool) -> Self {
-        self.refuse_questions = enabled;
-        self
-    }
-
-    /// Let this task tree use and remember matching grants in its parent conversation.
-    /// This is independent of the runtime's permission to ask a person.
-    #[must_use]
-    pub const fn reuse_thread_grants(mut self, enabled: bool) -> Self {
-        self.reuse_thread_grants = enabled;
-        self
-    }
-
-    /// Let this root task use and remember resource-scoped approvals in its
-    /// originating conversation. This does not enable ordinary thread grants,
-    /// or pass this permission to delegated children. The gate must supply a
-    /// [resource offer](stonetread_core::RememberOffer::for_resource) on each call.
-    #[must_use]
-    pub const fn reuse_resource_grants(mut self, enabled: bool) -> Self {
-        self.reuse_resource_grants = enabled;
-        self
-    }
-
-    /// Give the root the preceding public conversation, excluding tool and hidden data.
-    #[must_use]
-    pub const fn inherit_context(mut self, enabled: bool) -> Self {
-        self.inherit_context = enabled;
-        self
-    }
-
-    /// Authorize publishing the root's successful final answer to all participants.
-    #[must_use]
-    pub const fn publish_result(mut self, enabled: bool) -> Self {
-        self.publish_result = enabled;
-        self
-    }
-
-    /// Answer an already stored user message. The snapshot stops before this sequence.
-    /// The source message ID is included in the published reply's `replyTo` metadata.
-    #[must_use]
-    pub const fn reply_to(mut self, seq: u64) -> Self {
-        self.reply_to = Some(seq);
-        self
     }
 }
 
@@ -428,15 +330,17 @@ mod approval_tests {
                 .is_none()
         );
         verify_replay(&original, &team, "r").unwrap();
-        for options in [
-            TaskOptions::new().task_timeout(Duration::from_hours(1)),
-            TaskOptions::new().skill("notes"),
-            TaskOptions::new().reuse_thread_grants(true),
-            TaskOptions::new().reuse_resource_grants(true),
-            TaskOptions::new().refuse_questions(true),
+        let request =
+            super::super::TaskRequest::new("room", "lead", &Author::user("sam"), "r", "digest");
+        for request in [
+            request.clone().task_timeout(Duration::from_hours(1)),
+            request.clone().skill("notes"),
+            request.clone().reuse_thread_grants(true),
+            request.clone().reuse_resource_grants(true),
+            request.refuse_questions(true),
         ] {
             let mut candidate = team.clone();
-            candidate.options = options;
+            candidate.options = request.options;
             assert!(verify_replay(&original, &candidate, "r").is_err());
         }
     }

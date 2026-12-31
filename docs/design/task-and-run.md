@@ -93,7 +93,7 @@ Rust에서 `Runtime::builder().task_observer("receipts", desk)`로 `TaskObserver
 
 ## 대화 상속과 답변 공개
 
-`start_task`는 기본적으로 비공개다. Rust에서는 `TaskRequest::new(...).options(options)`로 `TaskOptions`를 전달한다. Python에서는 `start_task`의 키워드 인자로 선택한다. 모델이 대화에서 호출하는 `start_task` 도구는 이 옵션을 켤 수 없다.
+`start_task`는 기본적으로 비공개다. Rust에서는 `TaskRequest::new`와 `TaskRequest::for_message`로 요청을 만들고 필요한 설정만 이어서 지정한다. Python에서는 `start_task`의 키워드 인자로 선택한다. 모델이 대화에서 호출하는 `start_task` 도구는 이 옵션을 켤 수 없다.
 
 | 선택 | 적용 시점과 범위 |
 | --- | --- |
@@ -109,11 +109,11 @@ Rust에서 `Runtime::builder().task_observer("receipts", desk)`로 `TaskObserver
 
 새 공개 질문은 `start_task(TaskRequest::for_message(...))`로 제출한다. 사용자 메시지와 Task 예약이 같은 트랜잭션에서 저장된다. 메시지 ID가 요청 키이며 재전송할 때 원문, 메타데이터, 요청자, 대상과 옵션을 유지한다. 다른 호출이 먼저 메시지를 추가하면 새 순서에 맞춰 배경을 다시 읽는다. 이 API는 원문을 직접 연결하므로 `reply_to`를 따로 지정하지 않는다.
 
-기존에 저장한 질문에 답할 때는 Rust의 `TaskOptions` 또는 Python의 `start_task`에 `reply_to`를 지정한다. 재전송한 `append`의 반환값은 현재 대화의 마지막 순번일 수 있으므로 원래 메시지의 `seq`를 보관한다.
+기존에 저장한 질문에 답할 때는 Rust의 `TaskRequest::new(...).reply_to(seq)` 또는 Python의 `start_task(..., reply_to=seq)`를 쓴다. 재전송한 `append`의 반환값은 현재 대화의 마지막 순번일 수 있으므로 원래 메시지의 `seq`를 보관한다.
 
 ### 사용자가 고른 Skill로 시작하기
 
-Rust의 `TaskOptions::new().skill("lookup").skill("booking")`과 Python의 `skills=["lookup", "booking"]`은 두 가지 접수 API에서 모두 사용할 수 있다. 같은 이름은 처음 나온 순서대로 한 번만 쓴다. 같은 요청 키의 재접수에서 선택이나 순서를 바꾸면 거절한다. Rust에서 같은 옵션을 여러 요청에 넘길 때는 목록을 소유하는 `TaskOptions`를 `clone()`한다.
+Rust의 `request.skills(["lookup", "booking"])`과 Python의 `skills=["lookup", "booking"]`은 비공개 지시와 공개 질문에 모두 사용할 수 있다. 같은 이름은 처음 나온 순서대로 한 번만 쓴다. 같은 요청 키의 재접수에서 선택이나 순서를 바꾸면 거절한다. 같은 요청을 재전송하려면 처음 접수한 `TaskRequest`를 복제해 둔다.
 
 앱은 사용자가 해당 지침을 읽어도 되는지 먼저 확인한다. 일반 Run과 같이 앱이 선택한 Skill의 본문은 `read_skill` 질문 없이 제공된다. 읽기 승인이 필요하면 선택 목록에 넣지 않고 모델이 읽을 때 승인받는다. 실제 도구 호출은 여전히 원래 Gate를 통과해야 한다. 실행 시점에 Agent가 제공하지 않는 Skill을 고른 Task는 모델 호출 전에 실패한다.
 
@@ -168,12 +168,10 @@ runtime = Runtime(store=store, model_providers=[model], agent_source=source,
 루트의 `Collaboration`은 전체 요청에 적용된다. 앱은 요청을 접수할 때 특정 Agent가 맡는 각 하위 Task에 추가 한도를 지정할 수 있다. Agent 이름은 모델이 제출한 인자에서 가져오지 않고 앱이 허용한 등록 키를 쓴다.
 
 ```rust
-let options = TaskOptions::new().subtree_limits(
-    "research",
-    Collaboration::new().max_tasks(2).max_depth(1).max_steps(4),
-);
-let request = TaskRequest::new(&room, "desk", &visitor, "tonight", "관측 계획을 세워 줘");
-let root = rt.start_task(request.options(options)).await?;
+let research = Collaboration::new().max_tasks(2).max_depth(1).max_steps(4);
+let request = TaskRequest::new(&room, "desk", &visitor, "tonight", "관측 계획을 세워 줘")
+    .subtree_limits("research", research);
+let root = rt.start_task(request).await?;
 ```
 
 ```python
@@ -199,19 +197,16 @@ root = await rt.start_task(
 
 ### 두 질문을 보내고 결과 모으기
 
-예제의 A는 답을 자동 공개한다. B는 먼저 끝나고, 앱이 답을 검토한 뒤 `publish_result`로 공개한다. B가 진행되는 동안 A의 모델 호출을 멈춰 두어 동시 실행을 확인한다. C에 두 답을 수동으로 복사할 필요가 없다.
+예제의 A는 기존 대화를 읽고 답을 자동 공개한다. B는 현재 질문만 읽고 먼저 끝나며, 앱이 답을 검토한 뒤 `publish_result`로 공개한다. B가 진행되는 동안 A의 모델 호출을 멈춰 두어 동시 실행을 확인한다. C에 두 답을 수동으로 복사할 필요가 없다.
 
 **Rust**
 
 ```rust
-let inherit = TaskOptions::new().inherit_context(true);
-let a = rt.start_task(
-    TaskRequest::for_message(&thread, "office", &owner, pine)
-        .options(inherit.clone().publish_result(true)),
-).await?;
-let b = rt.start_task(
-    TaskRequest::for_message(&thread, "office", &owner, maple).options(inherit),
-).await?;
+let pine_task = TaskRequest::for_message(&thread, "office", &owner, pine)
+    .inherit_context(true)
+    .publish_result(true);
+let a = rt.start_task(pine_task).await?;
+let b = rt.start_task(TaskRequest::for_message(&thread, "office", &owner, maple)).await?;
 let review = b.wait().await?;
 anyhow::ensure!(review.result.as_deref() == Some("단풍실은 12명입니다."));
 b.publish_result(&owner).await?;
@@ -231,7 +226,7 @@ let tasks = rt.wait_tasks(&thread, [&a, &b], &owner).await?;
 a = await rt.start_task(
     thread, "office", pine, by=owner, inherit_context=True, publish_result=True,
 )
-b = await rt.start_task(thread, "office", maple, by=owner, inherit_context=True)
+b = await rt.start_task(thread, "office", maple, by=owner)
 review = await b.wait()
 if review.result != "단풍실은 12명입니다.":
     raise RuntimeError("단풍실 정원을 확인할 수 없습니다.")

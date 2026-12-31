@@ -20,6 +20,7 @@ mod app;
 mod support;
 
 use std::time::Duration;
+use stonetread::agui;
 
 use futures::future::BoxFuture;
 use serde_json::json;
@@ -30,7 +31,7 @@ use stonetread::testing::{Pause, Reply, ScriptedProvider};
 use stonetread::{ClockOffset, ModelProvider, OpenAiCompatible, Store};
 use stonetread::{
     Compaction, ContextPolicy, ErrorCode, ModelSpec, Outcome, OutputSpeed, QuestionKind, RunStart,
-    Subscribe, SummaryPolicy, store::MysqlStore,
+    SummaryPolicy, agui::Subscribe, store::MysqlStore,
 };
 use support::{calls, questions, runs, wait_until, within};
 
@@ -308,7 +309,7 @@ async fn shutdown_ends_subscriptions_first_then_releases_runs() -> stonetread::R
         )
         .await?;
     within("the tool", hold.entered()).await;
-    let mut watching = runtime.subscribe(&thread, Subscribe::join()).await?;
+    let mut watching = agui::subscribe(&runtime, &thread, Subscribe::join()).await?;
 
     let shutting = tokio::spawn({
         let runtime = runtime.clone();
@@ -433,9 +434,7 @@ async fn a_dead_pods_run_is_taken_over(
         .worker(crate::support::test_worker())
         .build()
         .await?;
-    let mut frames = c
-        .subscribe(&thread, Subscribe::beginning().until_idle())
-        .await?;
+    let mut frames = agui::subscribe(&c, &thread, Subscribe::beginning().until_idle()).await?;
     let mut events = Vec::new();
     within("the whole stream", async {
         while let Some(frame) = frames.next().await {
@@ -752,7 +751,7 @@ async fn an_after_position_that_was_pruned_becomes_join() -> stonetread::Result<
 
     clock.advance(Duration::from_hours(25));
     runtime.test_control().tick_sweep().await;
-    let mut frames = runtime.subscribe(&thread, Subscribe::after(1)).await?;
+    let mut frames = agui::subscribe(&runtime, &thread, Subscribe::after(1)).await?;
     let first = within("the first frame", frames.next()).await.unwrap()?;
     assert_eq!(first.seq, None, "a catch-up, as for join");
     assert!(matches!(

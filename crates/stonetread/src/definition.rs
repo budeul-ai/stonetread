@@ -3,7 +3,8 @@ mod directory;
 pub use directory::AgentDir;
 pub use stonetread_core::definition::{
     AgentCatalog, AgentCatalogBuilder, AgentIssue, AgentLayer, AgentRead, AgentResources,
-    AgentRevision, AgentSource, AgentSpec, AgentSpecError, AgentStore, CandidateRef, CheckedAgent,
+    AgentRevision, AgentSource, AgentSpec, AgentSpecError, AgentStore, CandidateRef,
+    CatalogInventory, CatalogMember, CatalogSkill, CatalogTool, CatalogToolset, CheckedAgent,
     MAX_DEFINITION_BYTES, ModelRef, Reference, RunDefinition, RunDefinitionRead, SkillRef,
     SpecParams, SpecResult, StoredAgent, SubagentRef, ToolRef, ToolRequirements, ToolSelection,
     ToolsetRef, ToolsetRequest, ToolsetSelection,
@@ -71,10 +72,16 @@ impl AgentValidator {
         spec: AgentSpec,
         candidates: Option<Vec<CandidateRef>>,
     ) -> SpecResult<CheckedAgent> {
-        self.0
-            .prepare(spec, self.0.config.source.as_deref(), candidates, true)
-            .await
-            .map(|(checked, _)| checked)
+        let (_, tools) = self
+            .0
+            .prepare(
+                &spec,
+                candidates,
+                AgentCatalog::prepare_with_tools,
+                |tools| &tools.resources,
+            )
+            .await?;
+        Ok(CheckedAgent::from_validated(spec, tools))
     }
 }
 
@@ -191,7 +198,7 @@ impl Definitions {
             if !keys.insert(item.spec.key.clone()) {
                 return Err(AgentSpecError::one("key", "DUPLICATE_AGENT", item.spec.key));
             }
-            self.prepare(item.spec, Some(source), None, false).await?;
+            self.prepare_agent(&item.spec, None).await?;
         }
         Ok(())
     }
@@ -206,13 +213,29 @@ impl Definitions {
             .map_err(|e| AgentSpecError::one("model", "INVALID_MODEL", e))
     }
 
-    async fn prepare(
+    // Execution and startup need the union alone. Only publication collects origins.
+    async fn prepare_agent(
         &self,
-        spec: AgentSpec,
-        source: Option<&dyn AgentSource>,
+        spec: &AgentSpec,
         candidates: Option<Vec<CandidateRef>>,
-        for_publication: bool,
-    ) -> SpecResult<(CheckedAgent, AgentBuilder)> {
+    ) -> SpecResult<(AgentBuilder, AgentResources)> {
+        self.prepare(spec, candidates, AgentCatalog::prepare, |resources| {
+            resources
+        })
+        .await
+    }
+
+    async fn prepare<T>(
+        &self,
+        spec: &AgentSpec,
+        candidates: Option<Vec<CandidateRef>>,
+        bind: impl FnOnce(
+            &AgentCatalog,
+            &AgentSpec,
+            Option<(&DataMap, bool)>,
+        ) -> SpecResult<(AgentBuilder, T)>,
+        resources: fn(&T) -> &AgentResources,
+    ) -> SpecResult<(AgentBuilder, T)> {
         spec.validate()?;
         if self.keys.contains(&spec.key) {
             return Err(AgentSpecError::one(
@@ -229,14 +252,14 @@ impl Definitions {
         // Fill in delegation descriptions before binding tools so both draft
         // checks and execution prepare the catalog once. Keep the submitted
         // definition intact for publication.
-        let mut effective = spec.clone();
+        let mut effective = std::borrow::Cow::Borrowed(spec);
         let mut delegation_errors = Vec::new();
         let mut batch = candidates.map(candidate_descriptions).transpose()?;
-        for (i, child) in effective.subagents.iter_mut().enumerate() {
+        for (i, child) in spec.subagents.iter().enumerate() {
             if !self.keys.contains(&child.key) {
                 let description = if let Some(rows) = &mut batch {
                     rows.remove(&child.key)
-                } else if let Some(src) = source {
+                } else if let Some(src) = self.config.source.as_deref() {
                     self.lookup(src, &child.key)
                         .await?
                         .map(|r| r.spec.description)
@@ -245,7 +268,7 @@ impl Definitions {
                 };
                 if let Some(description) = description {
                     if child.description.is_none() {
-                        child.description = description;
+                        effective.to_mut().subagents[i].description = description;
                     }
                 } else {
                     delegation_errors.push(AgentIssue {
@@ -256,7 +279,7 @@ impl Definitions {
                     continue;
                 }
             }
-            if child
+            if effective.subagents[i]
                 .description
                 .as_ref()
                 .is_none_or(|s| s.trim().is_empty())
@@ -273,25 +296,14 @@ impl Definitions {
         }
         let mut errors = Vec::new();
         let runtime = Some((&self.data, self.strict));
-        let prepared = if for_publication {
-            catalog
-                .prepare_with_tools(&effective, runtime)
-                .map(|(builder, tools)| {
-                    let checked = CheckedAgent::from_validated_with_tools(spec, tools);
-                    (checked, builder)
-                })
-        } else {
-            catalog
-                .prepare(&effective, runtime)
-                .map(|(builder, uses)| (CheckedAgent::from_validated(spec, uses), builder))
-        };
+        let prepared = bind(catalog, &effective, runtime);
         if let Err(e) = &prepared {
             errors.extend(e.issues.clone());
         }
         if let ModelRef::Named { provider, name } = prepared
             .as_ref()
             .ok()
-            .and_then(|(checked, _)| checked.resources().model.as_ref())
+            .and_then(|(_, result)| resources(result).model.as_ref())
             .unwrap_or(&effective.model)
             && let Err(e) = self.validate_model(&format!("{provider}:{name}"))
         {
@@ -319,12 +331,8 @@ impl Definitions {
             .await?
             .ok_or_else(|| ResolveError::not_found(start.agent()))?;
         start.freeze_assembly()?;
-        let (checked, mut builder) = self
-            .prepare(row.spec.clone(), Some(source), candidates, false)
-            .await?;
-        start
-            .authorize_resources(checked.resources(), &self.models)
-            .await?;
+        let (mut builder, resources) = self.prepare_agent(&row.spec, candidates).await?;
+        start.authorize_resources(&resources, &self.models).await?;
         if let Some(layer) = &self.config.layer {
             builder = layer(start.clone(), row.clone()).await?.apply(builder);
             let agent = builder.clone().build()?;
@@ -398,11 +406,6 @@ impl Runtime {
             .cloned()
             .map(AgentValidator)
             .ok_or_else(|| AgentSpecError::invalid("configure catalog or agent_source first"))
-    }
-
-    /// Check names, data, permissions, providers and direct delegation targets without connecting.
-    pub async fn check_agent(&self, spec: AgentSpec) -> SpecResult<CheckedAgent> {
-        self.validator()?.check(spec).await
     }
 
     #[must_use]

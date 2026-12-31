@@ -10,10 +10,6 @@ use stonetread::{
 const ACTIVE: Duration = Duration::from_secs(60);
 const HOUR: Duration = Duration::from_hours(1);
 
-fn options() -> TaskOptions {
-    TaskOptions::new().task_timeout(2 * HOUR)
-}
-
 fn wait() -> Reply {
     Reply::call(
         "wait_agent",
@@ -34,7 +30,7 @@ async fn validate(app: &App, rt: &Runtime) {
         assert_eq!(
             rt.start_task(
                 stonetread::TaskRequest::new(&app.thread, "mail", &app.user, "invalid", "Read")
-                    .options(TaskOptions::new().task_timeout(invalid))
+                    .task_timeout(invalid)
             )
             .await
             .err()
@@ -73,9 +69,10 @@ async fn elapsed(app: App) {
     };
     let one = build(&app.store).build().await.unwrap();
     validate(&app, &one).await;
-    let first = app.task(&one, "first", options()).await;
+    let timed = |id| app.mail(id).task_timeout(2 * HOUR);
+    let first = one.start_task(timed("first")).await.unwrap();
     pause.entered().await;
-    let queued = app.task(&one, "queued", options()).await;
+    let queued = one.start_task(timed("queued")).await.unwrap();
     app.clock.advance(HOUR / 2 + Duration::from_secs(60));
     assert_eq!(queued.snapshot().await.unwrap().status, TaskStatus::Queued);
     pause.release();
@@ -88,15 +85,12 @@ async fn elapsed(app: App) {
     drop(one);
     app.clock.advance(HOUR / 2 + Duration::from_secs(60));
     let two = build(&app.peer).build().await.unwrap();
-    let same = app.task(&two, "queued", options()).await;
+    let same = two.start_task(timed("queued")).await.unwrap();
     assert_eq!(same.id(), queued.id());
     assert!(
-        two.start_task(
-            stonetread::TaskRequest::new(&app.thread, "mail", &app.user, "queued", "Send mail")
-                .options(TaskOptions::new().task_timeout(3 * HOUR))
-        )
-        .await
-        .is_err()
+        two.start_task(app.mail("queued").task_timeout(3 * HOUR))
+            .await
+            .is_err()
     );
     assert_eq!(app.model.requests_for("mail").len(), 2);
     let receipt = same.deliver_event(&app.user, event()).await.unwrap();
@@ -111,9 +105,9 @@ async fn elapsed(app: App) {
     );
     assert_eq!(app.sent().len(), 1);
 
-    let overdue = app.task(&two, "approval", options()).await;
+    let overdue = two.start_task(timed("approval")).await.unwrap();
     let pending = app.question(&overdue).await;
-    let waiting = app.task(&two, "external", options()).await;
+    let waiting = two.start_task(timed("external")).await.unwrap();
     support::wait_until("a second message wait", || async {
         waiting.snapshot().await.unwrap().status == TaskStatus::Waiting
     })
@@ -122,7 +116,7 @@ async fn elapsed(app: App) {
     drop(two);
     app.clock.advance(2 * HOUR + Duration::from_secs(1));
     let rt = build(&app.store).build().await.unwrap();
-    let expired = app.task(&rt, "approval", options()).await;
+    let expired = rt.start_task(timed("approval")).await.unwrap();
     assert_eq!(expired.id(), overdue.id());
     assert!(
         rt.answer(&app.thread, [Answer::approve(pending.id)], &app.user)
@@ -130,7 +124,7 @@ async fn elapsed(app: App) {
             .is_err()
     );
     assert_eq!(expired.wait().await.unwrap().status, TaskStatus::Expired);
-    let late = app.task(&rt, "external", options()).await;
+    let late = rt.start_task(timed("external")).await.unwrap();
     assert!(late.deliver_event(&app.user, event()).await.is_err());
     assert_eq!(late.wait().await.unwrap().status, TaskStatus::Expired);
     assert_eq!(app.sent().len(), 1);
@@ -153,7 +147,10 @@ async fn active_time(app: App) {
         .build()
         .await
         .unwrap();
-    let task = app.task(&rt, "active", options()).await;
+    let task = rt
+        .start_task(app.mail("active").task_timeout(2 * HOUR))
+        .await
+        .unwrap();
     pause.entered().await;
     // The persisted turn took more than the active budget. A new turn must
     // not get another budget just because it was woken by an event.

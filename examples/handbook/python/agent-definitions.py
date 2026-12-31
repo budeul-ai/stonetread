@@ -20,6 +20,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     agents = store.agents()
     model = ScriptedProvider()
     catalog = AgentCatalog(models={"local": ("scripted", "demo")})
+    # This demo editor may select only registered local aliases.
+    app.state.models = frozenset(catalog.inventory()["models"]).intersection({"local"})
     async with Runtime(
         store=store,
         agent_source=agents,
@@ -29,6 +31,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         agent_policy=lambda start, uses: start.requested_by == "user:editor",
     ) as runtime:
         app.state.runtime = runtime
+        app.state.validator = await runtime.validator()
         app.state.agents = agents
         app.state.model = model
         yield
@@ -73,14 +76,15 @@ async def parse(request: Request) -> AgentSpec:
     if not all(c.isascii() and (c.isalnum() or c in "-_") for c in spec.key):
         raise HTTPException(403)
     declared = spec.declared_resources()
-    if declared["model"] != "local" or declared["subagents"]:
+    alias = declared["model"]
+    if not isinstance(alias, str) or alias not in request.app.state.models or declared["subagents"]:
         raise HTTPException(403)
     return spec
 
 
 @app.post("/agents", status_code=201)
 async def create(request: Request):
-    checked = await app.state.runtime.check_agent(await parse(request))
+    checked = await app.state.validator.check(await parse(request))
     return (await app.state.agents.create(checked, by="user:editor")).to_dict()
 
 
@@ -97,7 +101,7 @@ async def update(key: str, request: Request):
     spec = await parse(request)
     if spec.key != key:
         raise HTTPException(422, "Agent key mismatch")
-    checked = await app.state.runtime.check_agent(spec)
+    checked = await app.state.validator.check(spec)
     return (
         await app.state.agents.update(checked, expected=version(request), by="user:editor")
     ).to_dict()

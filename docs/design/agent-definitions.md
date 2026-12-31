@@ -77,7 +77,7 @@ HTTP 예제는 [handbook 실행 방법](https://github.com/budeul-ai/stonetread/
 | 연결 함수에 요청자와 연결 ID를 전달한다. | 요청자가 쓸 수 있는 계정을 확인하고 토큰을 보관한다. |
 | 검사 결과와 필드 위치를 반환한다. | 편집 화면과 HTTP API를 제공하고 관리자 접근 권한을 정한다. |
 
-앱은 `catalog.inventory()`로 허용된 선택 목록을 만들고 `check_agent`로 게시 전에 검사한다. `AgentStore`에서 판본과 이력을 조회하고 저장 시 판본 충돌을 확인한다.
+앱은 `catalog.inventory()`로 허용된 선택 목록을 만들고 `validator.check`로 게시 전에 검사한다. `AgentStore`에서 판본과 이력을 조회하고 저장 시 판본 충돌을 확인한다.
 
 ## 결정한 값 {#decisions}
 
@@ -86,7 +86,7 @@ HTTP 예제는 [handbook 실행 방법](https://github.com/budeul-ai/stonetread/
 3. **정의는 권한을 좁힐 수만 있다.** 승인을 추가하거나 도구 일부만 고를 수 있다. 코드에 선언한 승인과 거절은 정의에서 풀 수 없다.
 4. **정의에는 서버 주소, 토큰, 환경 변수를 쓰지 않는다.** 이런 값은 `AgentCatalog`를 만드는 코드에 둔다. 사용자가 API로 정의를 만들 때 임의의 서버로 요청을 보내게 하지 못한다.
 5. **DB와 API는 JSON을 쓴다.** YAML은 파일로 작성할 때만 쓴다. 두 형식은 같은 `AgentSpec`으로 읽힌다.
-6. **정적 Agent와 정의의 키는 분리한다.** 시작 시와 `check_agent`에서 중복을 검사한다. 외부 소스에 직접 쓰는 앱도 정적 키를 예약해야 한다. 정적 키는 실행 시 소스 조회보다 우선한다.
+6. **정적 Agent와 정의의 키는 분리한다.** 시작 시와 `validator.check`에서 중복을 검사한다. 외부 소스에 직접 쓰는 앱도 정적 키를 예약해야 한다. 정적 키는 실행 시 소스 조회보다 우선한다.
 7. **정의끼리 상속하거나 템플릿으로 합치지 않는다.** 공통 내용은 Skill로 만들거나 `AgentLayer`로 덧붙인다.
 
 ## 1. 정의 형식 {#spec}
@@ -151,7 +151,7 @@ subagents:
 
 ## 2. AgentCatalog {#catalog}
 
-`AgentCatalog`에 넣은 항목은 정의를 작성할 수 있는 모든 사람에게 공개된다. 앱 내부에서만 쓸 도구는 넣지 않는다.
+`AgentCatalog`에 넣은 항목은 정의에서 이름으로 선택할 수 있다. 앱 내부에서만 쓸 도구는 넣지 않는다. 편집기에 보여 줄 항목은 앱에서 사용자별로 제한한다.
 
 | 메서드 | 정의에서 쓰는 곳 |
 | --- | --- |
@@ -164,7 +164,24 @@ subagents:
 
 `build()`는 이름이 겹치는 항목을 모두 찾아 오류로 돌려준다. `toolset`과 `toolset_provider`는 같은 이름 공간을 쓴다. 도구와 도구 그룹도 마찬가지다.
 
-`catalog.inventory()`는 등록한 항목의 이름, 설명, 권한 선언을 직렬화할 수 있는 값으로 돌려준다. 정의를 작성하는 화면에서 선택 목록을 만들 때 쓴다. `tools`와 `toolsets`의 `skill_only`가 참이면 기본 도구 선택 목록에서 빼고 Skill 참조 목록에서만 보여 준다.
+`catalog.inventory()`는 등록된 이름, 설명, 선언된 권한을 Rust의 `CatalogInventory<'_>`와 Python의 `CatalogInventory` 사전으로 돌려준다. Rust에서는 카탈로그에서 빌린 필드를 직접 읽고, Python에서는 `stonetread.definition`의 타입을 사용한다. 기본 선택 목록에는 `skill_only`가 거짓인 도구와 Toolset만 넣는다.
+
+```rust
+let inventory = catalog.inventory();
+let names: Vec<_> = inventory.tools.iter()
+    .filter(|tool| !tool.skill_only)
+    .map(|tool| tool.name)
+    .collect();
+```
+
+```python
+from stonetread.definition import CatalogInventory
+
+inventory: CatalogInventory = catalog.inventory()
+names = [tool["name"] for tool in inventory["tools"] if not tool["skill_only"]]
+```
+
+조회 시 공급자를 호출하지 않는다. 연결 ID, 자격, Skill 본문과 파일은 포함하지 않는다. 공유 Toolset의 `policy`는 선언이 없으면 `null`로 직렬화된다. 실행 때 연결되는 Toolset은 `connector`가 참이고 직렬화한 결과에서 `policy`를 생략한다. 실행 시에는 실제 연결의 현재 권한을 다시 검사한다.
 
 ### Skill에서 등록된 도구를 직접 참조하기
 
@@ -189,7 +206,7 @@ Skill을 활성화하기 전에도 준비 과정에서 공급자와 원격 목�
 
 ### 등록을 바꿔야 할 때
 
-기존 자원만 조합하는 역할 변경에는 `check_agent`와 `AgentStore`의 판본 갱신을 쓴다. [자료실 예제](https://github.com/budeul-ai/stonetread/blob/main/examples/handbook/README.md#catalog-turns)는 같은 워커에서 등록된 Skill을 교체하고, 등록하지 않은 이름은 기존 판본을 바꾸기 전에 거절한다. 새 구현 이름을 등록할 때는 그 이름을 포함한 `AgentCatalog`로 다음 워커를 준비한다.
+기존 자원만 조합하는 역할 변경에는 `validator.check`와 `AgentStore`의 판본 갱신을 쓴다. [자료실 예제](https://github.com/budeul-ai/stonetread/blob/main/examples/handbook/README.md#catalog-turns)는 같은 워커에서 등록된 Skill을 교체하고, 등록하지 않은 이름은 기존 판본을 바꾸기 전에 거절한다. 새 구현 이름을 등록할 때는 그 이름을 포함한 `AgentCatalog`로 다음 워커를 준비한다.
 
 예제에서는 기존 작업을 모두 종료한 뒤 교체한다. 진행 중 작업이 있다면 기존 판본을 처리할 워커를 유지하거나 새 워커에서 그 판본도 복원할 수 있어야 한다. 승인·재개에 필요한 원래 구현을 제공할 수 없으면 새 구현으로 기존 승인을 실행하지 않는다. 이전 등록을 제거하기 전에 대기·인계 중인 작업을 확인한다. 접근 회수는 각 워커의 현재 정책에 바로 반영한다.
 
@@ -270,7 +287,7 @@ pub trait AgentSource: Send + Sync + 'static {
 | `MysqlStore::agents()`, `MemoryStore::agents()`, `MemoryAgents` | 실행 중에 사용자가 정의를 만들고 고친다. |
 | 앱의 구현 | 조직별 테이블이나 게시 절차가 이미 있다. `get` 하나로 시작할 수 있다. |
 
-실행을 시작하거나 재개할 때 `get_for_run`을 호출한다. 기본 구현은 `get`으로 실행할 정의를 읽고, 런타임이 동적 후보를 하나씩 조회한다. `check_agent`와 `lookup_agent`는 실행용 콜백을 부르지 않는다.
+실행을 시작하거나 재개할 때 `get_for_run`을 호출한다. 기본 구현은 `get`으로 실행할 정의를 읽고, 런타임이 동적 후보를 하나씩 조회한다. `validator.check`와 `lookup_agent`는 실행용 콜백을 부르지 않는다.
 
 #### 직접 위임 후보를 함께 읽기 {#candidate-batch}
 
@@ -297,7 +314,7 @@ pub trait AgentStore: AgentSource {
 }
 ```
 
-- `create`와 `update`는 [`runtime.check_agent`](#check) 또는 [`AgentValidator`](#validator)가 돌려준 `CheckedAgent`를 받는다. 반환된 `StoredAgent`에 저장한 정의와 판본이 있다.
+- `create`와 `update`는 [`AgentValidator::check`](#check) 또는 [`AgentValidator::check_with_candidates`](#validator)가 돌려준 `CheckedAgent`를 받는다. 반환된 `StoredAgent`에 저장한 정의와 판본이 있다.
 - `expected`가 현재 버전과 다르면 `AGENT_REVISION_CONFLICT`를 돌려준다. 두 사람이 같은 정의를 고쳤을 때 나중 저장이 먼저 저장한 내용을 지우지 않는다.
 - 이미 사용한 키는 삭제 후에도 `AGENT_ALREADY_EXISTS`를 돌려준다. 기억한 승인이 다른 Agent에 이전되는 일을 막는다. 파일과 앱 저장소에서도 같은 실행 키를 다른 주체에게 재할당하지 않는다. `list`와 `history`는 1~100건을 받는다. 목록은 키 오름차순, 이력은 버전 내림차순이다.
 - `Store`와 별도의 트레이트로 둔다. `Store`를 직접 구현한 앱이 이 기능 때문에 코드를 고칠 필요가 없다.
@@ -375,11 +392,11 @@ SDK는 이 자료를 저장하지 않는다. 조립이 끝나면 보관한 `RunS
 | `AgentSpec::from_yaml`, `from_json` | 형식, 크기, 필드별 범위 |
 | `catalog.check(&spec)` | 도구, Toolset, Skill, 별칭의 이름. 고른 항목의 이름 충돌 |
 | `runtime.lookup_agent(key)` | 앱이 조회 권한을 확인한 뒤 저장된 정의와 버전을 읽는다. 실행 시와 같은 `limits.hook_timeout`과 키 검사를 적용한다. 키가 없으면 `None`을 돌려준다. |
-| `runtime.check_agent(spec)`, Rust의 `validator.check(spec)` | 정의와 등록을 검사한 뒤 모델 제공자, 도구에 필요한 `data`, 엄격 모드의 권한 선언, 코드로 등록한 Agent와의 키 충돌, 하위 Agent의 존재를 확인한다. `CheckedAgent`를 돌려준다. |
-| `RuntimeBuilder::build()` | `preloaded()`의 모든 정의를 `check_agent`와 같은 규칙으로 검사한다. 코드로 등록한 키를 `AgentSource`에서도 찾으면 실패한다. |
+| `validator.check(spec)` | 정의와 등록을 검사한 뒤 모델 제공자, 도구에 필요한 `data`, 엄격 모드의 권한 선언, 코드로 등록한 Agent와의 키 충돌, 하위 Agent의 존재를 확인한다. `CheckedAgent`를 돌려준다. |
+| `RuntimeBuilder::build()` | `preloaded()`의 모든 정의를 `validator.check`와 같은 규칙으로 검사한다. 코드로 등록한 키를 `AgentSource`에서도 찾으면 실패한다. |
 | 실행 시작, 재개, 인계 | 저장된 정의를 읽어 이름 검사부터 다시 한다. |
 
-`check_agent`는 연결 함수를 부르거나 원격 MCP 서버에 접속하지 않는다. 요청자가 있어야 알 수 있는 문제는 실행할 때 드러난다.
+`validator.check`는 연결 함수를 부르거나 원격 MCP 서버에 접속하지 않는다. 요청자가 있어야 알 수 있는 문제는 실행할 때 드러난다.
 
 ### 공통 실행 정책 {#execution-policy}
 
@@ -431,7 +448,7 @@ Rust와 Python은 `AgentResources`로 자원 요구 사항을 보여 준다. 접
 | 등록 확인 | `catalog.check(&spec)?`, `checked.resources()` | 모델 별칭과 도구 그룹을 풀고 Skill의 도구도 합친 요구 사항 |
 | 이번 실행 | `agent_policy(start, resources)` | 인계한 모델, 레이어와 실제 연결을 반영한 자원. 모델이 없는 실행에서 `model`은 `None`이다. |
 
-`catalog.tool_requirements(&spec)?`는 연결을 열거나 Skill을 활성화하지 않는다. 발행 검사에서 받은 `checked.tool_requirements()`를 쓰면 같은 검사를 반복하지 않아도 된다. `resources`는 합집합이고 `defaults`와 `by_skill`은 각각의 출처를 유지한다. 두 Skill과 기본 설정에 동시에 속한 도구라면 세 곳에 모두 나타난다.
+`catalog.tool_requirements(&spec)?`는 연결을 열거나 Skill을 활성화하지 않는다. 검증을 통과한 모든 `CheckedAgent`는 출처를 보존한다. Rust의 `checked.tool_requirements()`는 `&ToolRequirements`를 곧바로 돌려주며 Python은 동일한 내용의 사전을 돌려준다. 실행 조립은 정책에 필요한 합집합만 계산한다. `resources`는 합집합이고 `defaults`와 `by_skill`은 각각의 출처를 유지한다. 두 Skill과 기본 설정에 동시에 속한 도구라면 세 곳에 모두 나타난다.
 
 `members`에 제공자 이름이 없으면 해당 도구 묶음을 선택하지 않은 것이다. `ToolsetSelection::Selected`의 빈 집합은 도구를 하나도 고르지 않은 상태다. `ToolsetSelection::All`은 제공자가 허용한 전체 범위를 요청한다. 제한된 허용 목록을 검사할 때 `allows_only`는 전체 선택을 거절한다. 등록된 모든 멤버를 호스트가 확인할 수 있을 때만 전체 선택을 별도로 허용한다.
 
@@ -492,7 +509,7 @@ allowed = (books is not None and books["kind"] == "selected"
 async fn create_agent(State(app): State<App>, user: User, body: Bytes) -> Result<Json<StoredAgent>> {
     app.require_agent_editor(&user)?;
     let spec = AgentSpec::from_json(&body)?;
-    let checked = app.runtime.check_agent(spec).await?;
+    let checked = app.runtime.validator()?.check(spec).await?;
     app.may_use(&user, checked.resources())?;
     Ok(Json(app.agents.create(checked, &user.author()).await?))
 }
@@ -503,7 +520,8 @@ async fn create_agent(State(app): State<App>, user: User, body: Bytes) -> Result
 async def create_agent(request: Request, user: CurrentUser) -> dict[str, Any]:
     user.require_agent_editor()
     spec = AgentSpec.from_json(await request.body())
-    checked = await runtime.check_agent(spec)
+    validator = await runtime.validator()
+    checked = await validator.check(spec)
     user.require_tools(checked.resources())
     return (await agents.create(checked, by=user.id)).to_dict()
 
@@ -605,7 +623,7 @@ runtime = Runtime(
 | 위치 | 변경 |
 | --- | --- |
 | `crates/stonetread/src/builder.rs` | `catalog`, `agent_source`, `source_layer`. 함께 쓸 수 없는 설정과 `agent_resolver`의 두 번째 등록을 거절 |
-| `crates/stonetread/src/runtime.rs` | `check_agent`, `catalog` |
+| `crates/stonetread/src/definition.rs` | `validator.check`, `catalog` |
 | `crates/stonetread/src/definition.rs` (새 파일) | `AgentSource`, `Catalog`, `AgentLayer`를 합치는 내부 `AgentResolver` |
 | `crates/stonetread-core/src/agent/snapshot.rs` | `AgentSnapshot::definition_revision: Option<String>`. `serde(default)`로 기존 기록을 읽는다. |
 | `crates/stonetread-engine/src/assemble/prepare.rs` | 버전과 호출 한도를 기록하고 인계 시 새 위임 대상을 제한한다. |
@@ -627,7 +645,7 @@ runtime = Runtime(
 | --- | --- |
 | `crates/stonetread-py/src/definition.rs` (새 파일) | `AgentSpec`, `Catalog`, `AgentLayer`, `AgentDir`, `CheckedAgent`, `StoredAgent` |
 | `crates/stonetread-py/src/definition.rs`와 `bridge.rs` | 연결 함수, `source_layer`, `AgentSource.get`의 호출 |
-| `crates/stonetread-py/src/runtime.rs`, `python/stonetread/_runtime.py` | 새 설정과 `check_agent` |
+| `crates/stonetread-py/src/runtime.rs`, `python/stonetread/_runtime.py` | 새 설정과 `validator.check` |
 | `python/stonetread/_native.pyi`, `_errors.py`, `tests/parity.toml` | 타입, 오류, 같은 시나리오 목록 |
 
 **완료 조건:** B2와 B3의 시나리오가 Python에도 있다. `./scripts/check python`과 free-threaded 3.14t 검사를 통과한다.

@@ -1,9 +1,6 @@
 use anyhow::Context;
 use serde_json::json;
-use stonetread::ToolCallStatus;
-use stonetread::prelude::*;
-use stonetread::testing::ScriptedProvider;
-use stonetread::{Outcome, Remember, ToolEffect};
+use stonetread::{Remember, prelude::*, testing::ScriptedProvider};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {

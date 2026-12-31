@@ -1,9 +1,7 @@
 use std::{env, sync::Arc, time::Duration};
-use stonetread::Store;
-use stonetread::prelude::*;
-use stonetread::testing::ScriptedProvider;
 use stonetread::{
-    Compaction, ContextPolicy, ModelSpec, Outcome, OutputSpeed, SummaryPolicy, store::MysqlStore,
+    Compaction, ContextPolicy, ModelSpec, OutputSpeed, SummaryPolicy, prelude::*,
+    store::MysqlStore, testing::ScriptedProvider,
 };
 
 #[tokio::main]
@@ -36,15 +34,15 @@ async fn main() -> anyhow::Result<()> {
         .run_summary(SummaryPolicy::cut().request_chars(400).response_chars(800));
     let runtime = Runtime::builder()
         .store(store)
-        .worker(stonetread::WorkerSettings {
+        .worker(WorkerSettings {
             name: worker.clone(),
             max_concurrent_runs: 200,
-            ..stonetread::WorkerSettings::default()
+            ..WorkerSettings::default()
         })
-        .limits(stonetread::ExecutionLimits {
+        .limits(ExecutionLimits {
             operation_max_model_calls: Some(12),
             operation_timeout: Some(Duration::from_secs(180)),
-            ..stonetread::ExecutionLimits::default()
+            ..ExecutionLimits::default()
         })
         .model_provider(model)
         .output_speed(OutputSpeed::Unlimited)
@@ -54,7 +52,7 @@ async fn main() -> anyhow::Result<()> {
         .await?;
     let thread = ThreadId::generate();
     let run = runtime
-        .run(RunRequest::new(&thread, "writer").message(Message::user("배포 상태를 알려 줘.")))
+        .run(RunRequest::new(&thread, "writer").message("배포 상태를 알려 줘."))
         .await?;
     let result = run.wait().await?;
     assert_eq!(result.outcome, Outcome::Succeeded);

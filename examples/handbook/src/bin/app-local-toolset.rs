@@ -2,9 +2,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::json;
-use stonetread::prelude::*;
-use stonetread::testing::ScriptedProvider;
-use stonetread::{Outcome, ToolTarget};
+use stonetread::{ToolTarget, prelude::*, testing::ScriptedProvider};
 
 struct Issue {
     target: ToolTarget,

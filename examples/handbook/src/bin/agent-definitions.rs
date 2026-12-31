@@ -11,18 +11,9 @@ use axum::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::Arc;
-use stonetread::{
-    ErrorCode, Outcome, ResolveError,
-    callbacks::BoxFuture,
-    definition::{AgentSpecError, AgentStore, CheckedAgent, StoredAgent},
-    store::MysqlStore,
-};
-use stonetread::{
-    ModelProvider, Store,
-    model::{ModelError, ModelRequest, ModelStream},
-    prelude::*,
-    testing::ScriptedProvider,
-};
+use stonetread::definition::{AgentSpecError, CheckedAgent, StoredAgent};
+use stonetread::model::{ModelError, ModelRequest, ModelStream};
+use stonetread::{ModelProvider, prelude::*, store::MysqlStore, testing::ScriptedProvider};
 
 #[derive(Clone)]
 struct App {
@@ -86,7 +77,12 @@ async fn check(app: &App, body: Bytes) -> Result<CheckedAgent, ApiError> {
     {
         return Err((StatusCode::FORBIDDEN, Json(json!({"code":"NOT_ALLOWED"}))));
     }
-    app.rt.check_agent(spec).await.map_err(invalid)
+    app.rt
+        .validator()
+        .map_err(invalid)?
+        .check(spec)
+        .await
+        .map_err(invalid)
 }
 
 async fn create(

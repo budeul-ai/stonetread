@@ -10,6 +10,7 @@ mod support;
 
 use std::sync::Arc;
 use std::time::Duration;
+use stonetread::agui;
 
 use serde_json::json;
 use stonetread::prelude::*;
@@ -19,7 +20,7 @@ use stonetread::testing::{
 use stonetread::{ClockOffset, Store, Toolset, ToolsetTool};
 use stonetread::{
     ErrorCode, FinishedRun, ObserverError, Outcome, Question, RunObserver, StoredMessage,
-    Subscribe, ToolsetPolicy, callbacks::BoxFuture,
+    ToolsetPolicy, agui::Subscribe, callbacks::BoxFuture,
 };
 use support::{builder, within};
 use tokio::sync::Notify;
@@ -303,7 +304,7 @@ async fn tick_tail_delivers_the_live_frames_under_manual_ticks() -> stonetread::
     runtime
         .append(&thread, [Message::user("가").author("user:1")])
         .await?;
-    let mut frames = runtime.subscribe(&thread, Subscribe::join()).await?;
+    let mut frames = agui::subscribe(&runtime, &thread, Subscribe::join()).await?;
     // The catch-up reads the store itself; its last frame carries the position (the first frame
     // with an id). Waiting for it, not for a pause in the frames, holds on a slow machine too.
     within("the catch-up", async {

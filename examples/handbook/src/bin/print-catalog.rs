@@ -1,8 +1,6 @@
 //! A community print shop checks a catalog draft before publishing it to its workers.
 use anyhow::{Result, ensure};
-use stonetread::definition::AgentStore;
-use stonetread::definition::{CandidateRef, MemoryAgents};
-use stonetread::{prelude::*, testing::ScriptedProvider};
+use stonetread::{definition::CandidateRef, prelude::*, testing::ScriptedProvider};
 
 #[tokio::main]
 async fn main() -> Result<()> {

@@ -32,7 +32,8 @@ async def main() -> None:
         role = AgentSpec.from_yaml(
             "key: desk\nmodel: local\ninstructions: Help with deliveries.\nskills: [weekly]"
         )
-        await definitions.create(await runtime.check_agent(role), by="editor")
+        validator = await runtime.validator()
+        await definitions.create(await validator.check(role), by="editor")
         hello = await runtime.start_task("desk", "desk", "Hello", by="sam", request_id="hello")
         assert (await hello.wait()).status == "completed"
         request = Message.user("Weekly count", id="week-4")

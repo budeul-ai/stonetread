@@ -11,6 +11,7 @@ from typing import Any
 import pytest
 
 from stonetread import (
+    agui,
     WorkerSettings,
     Agent,
     Answer,
@@ -29,7 +30,7 @@ from stonetread import (
     ToolContext,
     tool,
 )
-from stonetread.agui import agui_interrupt
+from stonetread.agui import interrupt
 from stonetread.errors import (
     AnswerNotAllowedError,
     InvalidArgumentError,
@@ -57,7 +58,7 @@ def test_origin_and_the_standard_interrupt_encoder() -> None:
     assert q.origin.is_delegated and not CallOrigin().is_delegated
     assert q.default_may_answer("user:admin") and not q.default_may_answer(OWNER)
     assert replace(q, account_owner=None).default_may_answer(OWNER)
-    card = agui_interrupt(q)
+    card = interrupt(q)
     assert card["id"] == "q" and card["toolCallId"] == "call"
     assert card["subagentRunId"] == "child" and card["expiresAt"] == "2027-01-01T00:00:00.000Z"
     marks = card["metadata"]["stonetread"]
@@ -65,11 +66,11 @@ def test_origin_and_the_standard_interrupt_encoder() -> None:
     assert marks["accountOwner"] == {"id": "user:admin", "name": "Admin"}
     assert marks["remember"] == {"key": "send", "anyRequester": True, "upto": "always", "expiresIn": 60000}
     assert marks["arguments"] == q.arguments
-    assert "origin" not in agui_interrupt(replace(q, origin=CallOrigin()))["metadata"]["stonetread"]
+    assert "origin" not in interrupt(replace(q, origin=CallOrigin()))["metadata"]["stonetread"]
     schema = {"type": "string", "enum": ["one", "two"]}
     prompt = replace(q, kind="input", remember=None, response_schema=schema, choices=("one", "two"))
-    assert agui_interrupt(prompt)["responseSchema"] == schema
-    assert agui_interrupt(prompt)["metadata"]["stonetread"]["choices"] == ["one", "two"]
+    assert interrupt(prompt)["responseSchema"] == schema
+    assert interrupt(prompt)["metadata"]["stonetread"]["choices"] == ["one", "two"]
     with pytest.raises(TypeError, match="delegated_approvals"):
         Runtime(delegated_approvals=1)  # type: ignore[arg-type]
 
@@ -146,7 +147,7 @@ async def test_keyed_conversation_and_standalone_runs_have_distinct_namespaces()
                 await run.answer_once(answers, by=OWNER, request_id="publish")
             else:
                 await rt.answer_once(thread, answers, by=OWNER, request_id="publish")
-            reopened = await rt.run_handle(run.run_ref)
+            reopened = rt.run_handle(run.run_ref)
             await reopened.answer_once(answers, by=OWNER, request_id="publish")
             with pytest.raises(InvalidArgumentError):
                 await run.answer_once([Answer.reject(question.id)], by=OWNER, request_id="publish")
@@ -183,7 +184,7 @@ async def mixed_decisions(store: MemoryStore | MysqlStore) -> None:
             await task.context_agents(by="user:other")
         assert not await rt.questions_for("t", by="user:other")
         assert await rt.questions_for("t", by=OWNER) == questions
-        assert not (await rt.snapshot("t"))["pendingQuestions"]
+        assert not (await agui.snapshot(rt, "t"))["pendingQuestions"]
         unseen = asyncio.create_task(task.wait_for_questions(by="user:other"))
         try:
             with pytest.raises(TimeoutError):
@@ -194,7 +195,7 @@ async def mixed_decisions(store: MemoryStore | MysqlStore) -> None:
         origin = CallOrigin(thread_id="t", task_id=task.id, path=("mail",))
         assert yes.origin == no.origin == origin
         assert yes.remember is None and yes.default_may_answer(OWNER)
-        assert agui_interrupt(yes)["metadata"]["stonetread"]["origin"] == {
+        assert interrupt(yes)["metadata"]["stonetread"]["origin"] == {
             "threadId": "t", "taskId": task.id, "path": ["mail"],
         }
         with pytest.raises(RememberNotOfferedError):
@@ -369,7 +370,7 @@ async def test_successive_approvals(refuse: bool) -> None:
         if not refuse:
             [first] = (await parent.wait()).interrupts
             assert first.origin.subagent_run_id and first.origin.path == ("lead", "worker")
-            assert agui_interrupt(first)["subagentRunId"] == first.origin.subagent_run_id
+            assert interrupt(first)["subagentRunId"] == first.origin.subagent_run_id
             parent = await rt.answer("t", [Answer.approve(first.id)], by=OWNER)
             [second] = (await parent.wait()).interrupts
             assert first.id != second.id and first.origin == second.origin
@@ -406,7 +407,7 @@ async def test_delegated_approval_resume_and_visibility_replay() -> None:
         may_answer=lambda q, answer, by: can_answer and q.default_may_answer(by),
     ) as rt:
         async def post(run: str, resume: list[dict[str, Any]]) -> list[dict[str, Any]]:
-            stream = await rt.respond_run("t", "lead", {
+            stream = await agui.respond_run(rt, "t", "lead", {
                 "threadId": "t", "runId": run, "protocolVersion": "1.0", "resume": resume,
                 "state": {}, "tools": [], "context": [], "forwardedProps": {},
                 "messages": [{"role": "user", "id": "m", "content": "Deliver"}],
@@ -416,7 +417,7 @@ async def test_delegated_approval_resume_and_visibility_replay() -> None:
         initial = await post("one", [])
         [card] = initial[-1]["outcome"]["interrupts"]
         [q] = await rt.questions_for("t", by=OWNER)
-        assert agui_interrupt(q) == card
+        assert interrupt(q) == card
         assert card["subagentRunId"] == q.origin.subagent_run_id
         resume = [{"interruptId": q.id, "status": "resolved", "payload": {"approved": True}}]
         result = await post("two", resume)
@@ -455,7 +456,7 @@ async def test_respond_with_keeps_the_requesters_history_out_of_the_approval_rec
         may_answer=lambda q, answer, by: by == manager,
     ) as rt:
         body = {"threadId": "t", "protocolVersion": "1.0", "tools": [], "context": [], "state": {}, "forwardedProps": {}}
-        initial = await rt.respond_with("t", "lead", {
+        initial = await agui.respond_with(rt, "t", "lead", {
             **body, "runId": "owner", "messages": [{"role": "user", "id": "m", "content": "Private request"}],
         }, by=OWNER)
         assert [f.event async for f in initial][-1]["outcome"] == {"type": "success"}
@@ -465,12 +466,12 @@ async def test_respond_with_keeps_the_requesters_history_out_of_the_approval_rec
             "resume": [{"interruptId": question.id, "status": "resolved", "payload": {"approved": True}}],
         }
         for after in (0, None, 0):
-            stream = await rt.respond_with("t", "lead", reply, by=manager, after=after)
+            stream = await agui.respond_with(rt, "t", "lead", reply, by=manager, after=after)
             ack = [frame.event async for frame in stream]
             assert [e["type"] for e in ack] == ["RUN_STARTED", "RUN_FINISHED"]
             assert ack[-1]["runId"] == "approval" and ack[-1]["outcome"] == {"type": "success"}
             assert all(value not in str(ack) for value in (question.id, "Private request", "private-address"))
-        assert (await (await rt.run_handle(RunRef("t", "owner"))).wait()).text == "Parent done"
+        assert (await rt.run_handle(RunRef("t", "owner")).wait()).text == "Parent done"
         assert delivered == ["private-address"]
     provider.assert_done()
 
@@ -498,7 +499,7 @@ async def test_another_requester_only_gets_an_ack() -> None:
         delegated_approvals=True,
     ) as rt:
         async def post(run: str, by: str, text: str) -> list[dict[str, Any]]:
-            stream = await rt.respond_run("t", "lead", {
+            stream = await agui.respond_run(rt, "t", "lead", {
                 "threadId": "t", "runId": run, "protocolVersion": "1.0",
                 "state": {}, "tools": [], "context": [], "forwardedProps": {},
                 "messages": [{"role": "user", "id": f"m-{run}", "content": text}],
@@ -514,7 +515,7 @@ async def test_another_requester_only_gets_an_ack() -> None:
         assert ack[-1]["outcome"] == {"type": "success"}
         assert all(value not in str(ack) for value in (card["id"], card["subagentRunId"], "private-address"))
         assert not delivered and not await rt.questions_for("t", by=other)
-        queued = await rt.run_handle(RunRef("t", "other"))
+        queued = rt.run_handle(RunRef("t", "other"))
         assert await queued.current_status() == "queued"
         # Even the authenticated owner cannot redirect a decision to a different run.
         answers = [Answer.approve(card["id"])]

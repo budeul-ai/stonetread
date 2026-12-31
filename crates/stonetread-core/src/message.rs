@@ -141,6 +141,19 @@ fn yes() -> bool {
     true
 }
 
+/// Unannotated text is a user message with a generated ID.
+impl From<&str> for Message {
+    fn from(content: &str) -> Self {
+        Self::user(content)
+    }
+}
+
+impl From<String> for Message {
+    fn from(content: String) -> Self {
+        Self::user(content)
+    }
+}
+
 impl Message {
     fn new(role: Role, content: String) -> Self {
         Self {

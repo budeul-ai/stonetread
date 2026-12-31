@@ -1,6 +1,6 @@
 """Typed dictionaries for definition inspection and runtime policy callbacks."""
 
-from typing import Literal, TypedDict
+from typing import Literal, NotRequired, TypedDict
 
 
 class _All(TypedDict):
@@ -48,3 +48,39 @@ class ToolRequirements(TypedDict):
     resources: AgentResources
     defaults: ToolSelection
     by_skill: dict[str, ToolSelection]
+
+
+class _CatalogMember(TypedDict):
+    name: str
+    description: str
+    permission: Literal["Open", "Approval", "Custom", "Deny", "Undeclared"] | None
+
+
+class _CatalogTool(TypedDict):
+    name: str
+    members: list[_CatalogMember]
+    skill_only: bool
+
+
+class _CatalogSkill(TypedDict):
+    name: str
+    description: str
+    tools: list[str]
+    toolsets: list[str]
+    approval: bool
+
+
+class _CatalogToolset(TypedDict):
+    name: str
+    connector: bool
+    skill_only: bool
+    policy: NotRequired[dict[str, object] | None]
+
+
+class CatalogInventory(TypedDict):
+    """Registered declarations. Filter by the caller's access before sharing."""
+
+    models: dict[str, _NamedModel]
+    tools: list[_CatalogTool]
+    skills: list[_CatalogSkill]
+    toolsets: list[_CatalogToolset]

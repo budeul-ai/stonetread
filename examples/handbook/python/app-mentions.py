@@ -76,7 +76,7 @@ async def main() -> None:
         await resumed.wait()
         print((await summary.wait()).text)
         await observers_delivered(runtime)
-        next_run = await runtime.run_handle(RunRef(thread, f"{summary.run_id}-search"))
+        next_run = runtime.run_handle(RunRef(thread, f"{summary.run_id}-search"))
         print((await next_run.wait()).text)
         assert any(
             "[검색봇] 회의록을 게시했습니다." in m.text

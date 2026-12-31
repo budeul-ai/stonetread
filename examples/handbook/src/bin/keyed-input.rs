@@ -1,9 +1,7 @@
 //! A ticket desk retries an approval after losing its web response.
 use anyhow::{Context, ensure};
 use serde_json::json;
-use stonetread::PendingQuestion;
-use stonetread::prelude::*;
-use stonetread::testing::ScriptedProvider;
+use stonetread::{PendingQuestion, prelude::*, testing::ScriptedProvider};
 
 /// Hold one seat in a local example.
 #[tool(approval)]
@@ -39,25 +37,10 @@ async fn main() -> anyhow::Result<()> {
         .await?;
     let visitor = Author::user("sam");
     let room = ThreadId::generate();
-    let first = runtime
-        .start_task(TaskRequest::new(
-            &room,
-            "desk",
-            &visitor,
-            "visit-1",
-            "Reserve A1",
-        ))
-        .await?;
+    let reserve = |id, text| TaskRequest::new(&room, "desk", &visitor, id, text);
+    let first = runtime.start_task(reserve("visit-1", "Reserve A1")).await?;
     let one = waiting(&first, &visitor).await?;
-    let next = runtime
-        .start_task(TaskRequest::new(
-            &room,
-            "desk",
-            &visitor,
-            "visit-2",
-            "Reserve C3",
-        ))
-        .await?;
+    let next = runtime.start_task(reserve("visit-2", "Reserve C3")).await?;
     let two = waiting(&next, &visitor).await?;
 
     // One UI action has one stable key. Retransmit the exact original answer.

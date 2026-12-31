@@ -39,8 +39,6 @@ async fn answer(
     by: &stonetread::Author,
 ) {
     rt.run_handle(&run.run_ref())
-        .await
-        .unwrap()
         .answer([answer], by)
         .await
         .unwrap()

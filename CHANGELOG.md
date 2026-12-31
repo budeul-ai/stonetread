@@ -7,10 +7,12 @@
 - Replace `AgentUses` with `AgentResources`. Inspect declarations separately from resolved resources. A missing toolset, an explicit empty selection and all tools are distinct.
 - Register implementations once. Defaults belong to the agent and conditional members to Skills. Host restrictions on Skill-only implementations still apply.
 - Apply the runtime resource policy to fixed, sourced and custom-resolved agents. Keep authorization before SDK-managed provider calls and check changed resources.
-- Use handles for operations on one execution and `TaskRequest` to start work. Configure optional worker settings and execution limits together.
+- Attach a Run handle synchronously from its reference. A reattached handle has no submission status. Read current state or progress with the original requester. Rust and Python no longer read the run twice to reconnect and check progress.
+- Pass the message or instruction and options directly on `TaskRequest`. Use the `agui` module for transport operations. Configure optional worker settings and execution limits together.
 - Import specialized APIs explicitly and inject the writable definition store only at publication sites.
 - Validate agent definitions without starting a worker. Supply a batch of trusted candidate references to check the declared delegates without an extra lookup per candidate.
-- Inspect default and per-Skill tool requirements, including overlapping members. Listing requirements does not activate a Skill or grant access.
+- Use typed catalog inventory and read complete default and per-Skill tool requirements from a checked draft. Listing requirements does not activate a Skill or grant access.
+- Use `AgentValidator.check` for draft checks. Python now supports candidate batches and immutable installs through the same native code.
 - Share immutable application data during a single assembly attempt. The host still checks live authority before model and tool calls and disclosure.
 - `AgentStore::install` checks immutable deployment keys before creating missing definitions, with bounded head reads on MySQL. Identical batches can be retried after a partial write.
 - No database migration is required.

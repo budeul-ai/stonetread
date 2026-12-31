@@ -9,8 +9,8 @@ from ._definitions import (
     RunDefinition,
     ToolsetRequest,
 )
-from ._native import AgentDir, AgentStore, CheckedAgent, StoredAgent
-from ._resources import ToolRequirements, ToolSelection
+from ._native import AgentDir, AgentStore, AgentValidator, CheckedAgent, StoredAgent
+from ._resources import CatalogInventory, ToolRequirements, ToolSelection
 
 __all__ = [
     "AgentDir",
@@ -19,7 +19,9 @@ __all__ = [
     "AgentSource",
     "AgentSpecError",
     "AgentStore",
+    "AgentValidator",
     "CandidateRef",
+    "CatalogInventory",
     "CheckedAgent",
     "RunDefinition",
     "StoredAgent",

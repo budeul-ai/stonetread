@@ -9,7 +9,10 @@ use stonetread::{
     QuestionKind, TaskSnapshot,
     task::{TaskGraph, TaskNode, TaskPlan},
 };
-use stonetread::{TaskStatus as S, task::TaskAction as A, task::TaskObservation as O};
+use stonetread::{
+    TaskStatus as S,
+    task::{TaskAction as A, TaskObservation as O},
+};
 
 fn fork() -> TaskGraph {
     TaskGraph::new([
@@ -437,20 +440,11 @@ async fn recover() {
     let origin = host(store.clone(), &model).await;
     let thread = ThreadId::generate();
     let by = Author::user("owner");
-    let options = TaskOptions::new().task_timeout(Duration::from_secs(60));
-    let submit = |rt: &Runtime| {
-        let options = options.clone();
-        let (thread, by, rt) = (thread.clone(), by.clone(), rt.clone());
-        async move {
-            rt.start_task(
-                stonetread::TaskRequest::new(&thread, "worker", &by, "stable-1", "First")
-                    .options(options),
-            )
-            .await
-            .unwrap()
-        }
+    let request = |id: &str, text: &str| {
+        TaskRequest::new(&thread, "worker", &by, id, text).task_timeout(Duration::from_secs(60))
     };
-    let first = submit(&origin).await;
+    let original = request("stable-1", "First");
+    let first = origin.start_task(original.clone()).await.unwrap();
     assert_eq!(first.wait().await.unwrap().status, S::Completed);
     origin.shutdown().await;
     let resumed = host(store, &model).await;
@@ -458,7 +452,7 @@ async fn recover() {
     let initial = watch.next().await.unwrap().unwrap();
     assert_eq!(initial.len(), 1);
     // A caller may reconcile a lost response with its original admission key.
-    let replay = submit(&resumed).await;
+    let replay = resumed.start_task(original).await.unwrap();
     assert_eq!(replay.id(), first.id());
     let saved = O::from_snapshot(&initial[0]).unwrap();
     assert!(!format!("{saved:?}").contains("private result"));
@@ -475,10 +469,7 @@ async fn recover() {
         .unwrap();
     assert_eq!(actions(&plan), [A::Settled, A::Start]);
     let second = resumed
-        .start_task(
-            stonetread::TaskRequest::new(&thread, "worker", &by, "stable-2", "Second")
-                .options(options),
-        )
+        .start_task(request("stable-2", "Second"))
         .await
         .unwrap();
     paused.entered().await;
@@ -549,7 +540,7 @@ async fn restores_exclusive_key_while_approval_is_pending() {
         let by = Author::user("owner");
         let initial = open().await.unwrap();
         let task = initial
-            .start_task(stonetread::TaskRequest::new(
+            .start_task(TaskRequest::new(
                 &thread,
                 "operator",
                 &by,

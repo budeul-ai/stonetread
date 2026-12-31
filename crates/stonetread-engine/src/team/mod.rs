@@ -21,7 +21,6 @@ mod commands;
 mod context;
 mod conversation;
 mod wait;
-pub use conversation::TaskOptions;
 pub(crate) use wait::wait_for_tasks;
 mod foreground;
 pub(crate) use foreground::foreground_specs;
@@ -38,12 +37,14 @@ use std::time::Duration;
 
 use crate::engine::{Engine, Inner};
 pub(crate) use commands::{before_step, execute, guard, specs};
-use conversation::TaskInput;
+use conversation::{TaskInput, TaskOptions};
 pub(crate) use scheduler::{Scheduler, kick, sweep};
 use sha2::{Digest, Sha256};
 pub use state::{TaskSnapshot, TaskStatus};
 use state::{Team, invalid, text};
-use stonetread_core::{AgentKey, Author, Error, Result, TeamRecord, TeamStore, ThreadId};
+use stonetread_core::{
+    AgentKey, Author, Collaboration, Error, Result, TeamRecord, TeamStore, ThreadId,
+};
 
 pub(crate) fn policies(
     agents: &[stonetread_core::Agent],
@@ -291,18 +292,18 @@ impl TaskRequest {
     /// Reserve a private instruction under a stable application request ID.
     #[must_use]
     pub fn new(
-        thread: &ThreadId,
+        thread: impl Into<ThreadId>,
         agent: impl Into<AgentKey>,
         by: &Author,
         request_id: &str,
         instruction: &str,
     ) -> Self {
         Self {
-            thread: thread.clone(),
+            thread: thread.into(),
             agent: agent.into(),
             by: by.clone(),
             input: TaskInput::Instruction(request_id.into(), instruction.into()),
-            options: TaskOptions::new(),
+            options: TaskOptions::default(),
         }
     }
 
@@ -310,24 +311,109 @@ impl TaskRequest {
     /// request key. The message must belong to the requester.
     #[must_use]
     pub fn for_message(
-        thread: &ThreadId,
+        thread: impl Into<ThreadId>,
         agent: impl Into<AgentKey>,
         by: &Author,
         message: stonetread_core::Message,
     ) -> Self {
         Self {
-            thread: thread.clone(),
+            thread: thread.into(),
             agent: agent.into(),
             by: by.clone(),
             input: TaskInput::Question(Box::new(message)),
-            options: TaskOptions::new(),
+            options: TaskOptions::default(),
         }
     }
 
-    /// Set the conversation, delegation and tool choices for this submission.
+    /// Limit each subtree led by a delegated task of `agent`. The task itself
+    /// counts as one task at relative depth zero. Its descendants and their
+    /// follow-ups share the task and model-step budgets, even across restarts.
+    /// All enclosing limits still apply. A sibling starts its own subtree.
+    ///
+    /// Only `max_tasks`, `max_depth` and `max_steps` can be set here. Leave
+    /// messaging and shared work at their defaults. The root controls both.
+    /// Repeating a key replaces its earlier entry.
     #[must_use]
-    pub fn options(mut self, options: TaskOptions) -> Self {
-        self.options = options;
+    pub fn subtree_limits(mut self, agent: impl Into<AgentKey>, limits: Collaboration) -> Self {
+        self.options.subtree_limits.insert(agent.into(), limits);
+        self
+    }
+
+    /// Select a skill for the root's first model input and subsequent turns.
+    /// As for [`RunRequest::skill`](stonetread_core::RunRequest::skill), the
+    /// host authorizes reading the instructions. Tool gates still apply.
+    /// Children receive only the skills configured on their own agents.
+    #[must_use]
+    pub fn skill(mut self, name: impl Into<String>) -> Self {
+        let name = name.into();
+        if !self.options.skills.contains(&name) {
+            self.options.skills.push(name);
+        }
+        self
+    }
+
+    /// Select several root skills in order. Repeated names are loaded once.
+    #[must_use]
+    pub fn skills<T: Into<String>>(self, names: impl IntoIterator<Item = T>) -> Self {
+        names.into_iter().fold(self, Self::skill)
+    }
+
+    /// Set a fixed deadline for this task tree (1 ms to 366 days). Queueing,
+    /// message waits and human decisions all count towards this limit.
+    /// The runtime's operation timeout still bounds actual execution time.
+    /// Reusing a request ID with the same options keeps the original deadline.
+    /// By default the root uses the operation or subagent timeout with credit
+    /// for eligible approval waits.
+    #[must_use]
+    pub const fn task_timeout(mut self, timeout: Duration) -> Self {
+        self.options.task_timeout = Some(timeout);
+        self
+    }
+
+    /// Disable new questions for unattended work. A valid grant can still apply.
+    #[must_use]
+    pub const fn refuse_questions(mut self, enabled: bool) -> Self {
+        self.options.refuse_questions = enabled;
+        self
+    }
+
+    /// Let this task tree use and remember matching grants in its parent conversation.
+    /// This is independent of the runtime's permission to ask a person.
+    #[must_use]
+    pub const fn reuse_thread_grants(mut self, enabled: bool) -> Self {
+        self.options.reuse_thread_grants = enabled;
+        self
+    }
+
+    /// Let this root task use and remember resource-scoped approvals in its
+    /// originating conversation. This does not enable ordinary thread grants,
+    /// or pass this permission to delegated children. The gate must supply a
+    /// [resource offer](stonetread_core::RememberOffer::for_resource) on each call.
+    #[must_use]
+    pub const fn reuse_resource_grants(mut self, enabled: bool) -> Self {
+        self.options.reuse_resource_grants = enabled;
+        self
+    }
+
+    /// Give the root the preceding public conversation, excluding tool and hidden data.
+    #[must_use]
+    pub const fn inherit_context(mut self, enabled: bool) -> Self {
+        self.options.inherit_context = enabled;
+        self
+    }
+
+    /// Authorize publishing the root's successful final answer to all participants.
+    #[must_use]
+    pub const fn publish_result(mut self, enabled: bool) -> Self {
+        self.options.publish_result = enabled;
+        self
+    }
+
+    /// Answer an already stored user message. The snapshot stops before this sequence.
+    /// The source message ID is included in the published reply's `replyTo` metadata.
+    #[must_use]
+    pub const fn reply_to(mut self, seq: u64) -> Self {
+        self.options.reply_to = Some(seq);
         self
     }
 }

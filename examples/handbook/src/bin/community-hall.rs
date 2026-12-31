@@ -12,18 +12,11 @@ use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
 };
-use stonetread::definition::AgentStore;
+use stonetread::mcp::{McpBinding, McpServer};
+use stonetread::testing::{Reply, ScriptedProvider};
 use stonetread::{
-    PendingQuestion, QuestionKind, RunStart, TaskStatus, ToolEffect, ToolOutcomeReason,
-    ToolsetPolicy,
-    definition::{MemoryAgents, ToolsetRequest},
-};
-use stonetread::{
-    ToolCallStatus,
-    mcp::{McpBinding, McpServer},
-    prelude::*,
+    PendingQuestion, ToolOutcomeReason, definition::ToolsetRequest, prelude::*,
     store::ToolObservation,
-    testing::{Reply, ScriptedProvider},
 };
 
 #[derive(Clone)]
@@ -124,15 +117,8 @@ async fn exercise(
         model.queue_for("desk", Reply::call("hall__reserve", json!({"slot":7})));
         model.queue_for("desk", Reply::text("Checked the outcome."));
         let thread = ThreadId::generate();
-        let root = runtime
-            .start_task(TaskRequest::new(
-                &thread,
-                "lead",
-                account,
-                action,
-                "Book a hall",
-            ))
-            .await?;
+        let request = TaskRequest::new(&thread, "lead", account, action, "Book a hall");
+        let root = runtime.start_task(request).await?;
         let question = root
             .wait_for_questions(account)
             .await?
@@ -271,7 +257,7 @@ async fn example() -> anyhow::Result<()> {
     )?;
     for definition in [desk, lead] {
         source
-            .create(runtime.check_agent(definition).await?, &account)
+            .create(runtime.validator()?.check(definition).await?, &account)
             .await?;
     }
     exercise(&runtime, &model, &active, &entries, &account).await?;

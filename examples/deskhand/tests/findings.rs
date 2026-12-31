@@ -2,10 +2,9 @@
 //! states what the pages promise; a failing test is an open finding.
 
 use std::time::Duration;
+use stonetread::agui;
 
-use stonetread::prelude::*;
-use stonetread::testing::ScriptedProvider;
-use stonetread::{OutputSpeed, RecentRuns, Subscribe};
+use stonetread::{OutputSpeed, RecentRuns, agui::Subscribe, prelude::*, testing::ScriptedProvider};
 
 /// D1. memory.md: "RecentRuns가 볼 thread는 앱이 고른다 ... 프로젝트 사이에 기억이 새지 않는다";
 /// api.md: RecentRuns::in_threads(threads) gives the summaries "그 thread들에서". An app that
@@ -96,15 +95,17 @@ async fn d6_stop_while_the_last_words_go_out_before_an_approval() -> anyhow::Res
         .build()
         .await?;
     let t = ThreadId::generate();
-    let mut frames = runtime
-        .subscribe(&t, Subscribe::beginning().until_idle())
-        .await?;
+    let mut frames = agui::subscribe(&runtime, &t, Subscribe::beginning().until_idle()).await?;
     runtime
         .run(RunRequest::new(&t, "ops").message(Message::user("refund A-1").author("user:alice")))
         .await?;
     // The model's answer is complete (the question is open) while the words still go out.
     for _ in 0..200 {
-        if !runtime.snapshot(&t).await?.pending_questions.is_empty() {
+        if !agui::snapshot(&runtime, &t)
+            .await?
+            .pending_questions
+            .is_empty()
+        {
             break;
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
@@ -120,7 +121,7 @@ async fn d6_stop_while_the_last_words_go_out_before_an_approval() -> anyhow::Res
         }
     }
     let (finished, after) = finished.expect("the run finishes");
-    let open = runtime.snapshot(&t).await?.pending_questions.len();
+    let open = agui::snapshot(&runtime, &t).await?.pending_questions.len();
     println!("RUN_FINISHED {after:?} after the stop: {finished}; open questions: {open}");
     let outcome = finished["outcome"]["type"].as_str().unwrap_or("");
     assert!(
@@ -163,9 +164,7 @@ async fn d6b_stop_from_the_other_process_while_the_last_words_go_out() -> anyhow
     };
     let (one, two) = (build("one").await?, build("two").await?);
     let t = ThreadId::generate();
-    let mut frames = two
-        .subscribe(&t, Subscribe::beginning().until_idle())
-        .await?;
+    let mut frames = agui::subscribe(&two, &t, Subscribe::beginning().until_idle()).await?;
     one.run(RunRequest::new(&t, "ops").message(Message::user("refund A-1").author("user:alice")))
         .await?;
     // The scripted answer is complete at once; the screen gets it at 20 chars/s. Stop (from the
@@ -190,7 +189,7 @@ async fn d6b_stop_from_the_other_process_while_the_last_words_go_out() -> anyhow
         }
     }
     let (finished, after) = finished.expect("the run finishes");
-    let open = two.snapshot(&t).await?.pending_questions.len();
+    let open = agui::snapshot(&two, &t).await?.pending_questions.len();
     println!("RUN_FINISHED {after:?} after the stop: {finished}; open questions: {open}");
     let outcome = finished["outcome"]["type"].as_str().unwrap_or("");
     assert!(
@@ -653,7 +652,7 @@ mod r2_unknown {
             .await?
             .wait()
             .await?;
-        let open = rt.snapshot(&t).await?.pending_questions;
+        let open = stonetread::agui::snapshot(&rt, &t).await?.pending_questions;
         println!(
             "wire: ran {} times; outcome {:?}; open: {:?}",
             WIRES.load(Ordering::SeqCst),

@@ -116,7 +116,7 @@ async fn an_answer_lets_the_queued_run_of_the_same_person_carry_on() {
         .run(ask(&t, "a").requested_by(person("1")))
         .await
         .unwrap();
-    assert_eq!(queued.status, RunStatus::Queued);
+    assert_eq!(queued.status, Some(RunStatus::Queued));
     let carrying = h
         .a()
         .engine
@@ -240,7 +240,7 @@ async fn the_carrying_run_starts_only_when_every_blocking_question_of_the_agent_
         .answer(&t, vec![approve(&c1)], &person("1"))
         .await
         .unwrap();
-    assert_eq!(carrying.status, RunStatus::Queued);
+    assert_eq!(carrying.status, Some(RunStatus::Queued));
     let again = h
         .a()
         .engine

@@ -30,10 +30,14 @@ Removed export stonetread.OutputCursor
 Removed export stonetread.OutputMessage
 Removed export stonetread.OutputPage
 Removed export stonetread.QuestionNotPendingError
+Removed export stonetread.Received
 Removed export stonetread.RememberNotOfferedError
+Removed export stonetread.ResponseStream
 Removed export stonetread.RunDefinition
 Removed export stonetread.RunNotFoundError
 Removed export stonetread.RunSnapshot
+Removed export stonetread.RunTextCursor
+Removed export stonetread.RunTextEvent
 Removed export stonetread.RunToolCall
 Removed export stonetread.SSE_HEADERS
 Removed export stonetread.ShutDownError
@@ -104,10 +108,14 @@ stonetread OutputCursor: Public object was removed
 stonetread OutputMessage: Public object was removed
 stonetread OutputPage: Public object was removed
 stonetread QuestionNotPendingError: Public object was removed
+stonetread Received: Public object was removed
 stonetread RememberNotOfferedError: Public object was removed
+stonetread ResponseStream: Public object was removed
 stonetread RunDefinition: Public object was removed
 stonetread RunNotFoundError: Public object was removed
 stonetread RunSnapshot: Public object was removed
+stonetread RunTextCursor: Public object was removed
+stonetread RunTextEvent: Public object was removed
 stonetread RunToolCall: Public object was removed
 stonetread Runtime.__init__(agent_layer): Parameter was removed
 stonetread Runtime.__init__(client_tool_timeout): Parameter was removed
@@ -129,16 +137,32 @@ stonetread Runtime.__init__(store_write_timeout): Parameter was removed
 stonetread Runtime.__init__(subagent_timeout): Parameter was removed
 stonetread Runtime.__init__(tool_timeout): Parameter was removed
 stonetread Runtime.__init__(worker_name): Parameter was removed
+stonetread Runtime.accept_agui: Public object was removed
+stonetread Runtime.accept_agui_with: Public object was removed
 stonetread Runtime.agent_source: Public object was removed
 stonetread Runtime.cancel: Public object was removed
+stonetread Runtime.check_agent: Public object was removed
+stonetread Runtime.dispatch_agui: Public object was removed
 stonetread Runtime.dispatch_for_run: Public object was removed
+stonetread Runtime.receive: Public object was removed
+stonetread Runtime.respond: Public object was removed
+stonetread Runtime.respond_run: Public object was removed
+stonetread Runtime.respond_thread: Public object was removed
+stonetread Runtime.respond_with: Public object was removed
 stonetread Runtime.run_handle(root_run_id): Parameter was removed
 stonetread Runtime.run_handle(run): Parameter was added as required
 stonetread Runtime.run_handle(run_id): Parameter was removed
 stonetread Runtime.run_handle(thread): Parameter was removed
 stonetread Runtime.run_messages: Public object was removed
+stonetread Runtime.run_snapshot: Public object was removed
+stonetread Runtime.snapshot: Public object was removed
+stonetread Runtime.sse: Public object was removed
 stonetread Runtime.start_task_for_message: Public object was removed
+stonetread Runtime.subscribe: Public object was removed
+stonetread Runtime.subscribe_run_text: Public object was removed
+stonetread Runtime.subscribe_task: Public object was removed
 stonetread Runtime.task_usage: Public object was removed
+stonetread Runtime.watch: Public object was removed
 stonetread SSE_HEADERS: Public object was removed
 stonetread ShutDownError: Public object was removed
 stonetread Skill.__new__(tools): Parameter was removed

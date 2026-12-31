@@ -2,7 +2,6 @@
 use serde_json::json;
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
-use stonetread::ToolEffect;
 use stonetread::prelude::*;
 use stonetread::testing::{Reply, ScriptedProvider};
 
@@ -121,7 +120,7 @@ async fn main() -> stonetread::Result<()> {
 
     // Replaying the same policy update after a restart is harmless.
     let next = open(store, &library, &model).await?;
-    let batch = next.run_handle(&original).await?;
+    let batch = next.run_handle(&original);
     assert!(batch.withdraw_approval(held).await?);
     let remaining = next.questions_for(&thread, &librarian).await?;
     assert_eq!(remaining.len(), 1);

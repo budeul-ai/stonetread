@@ -1,11 +1,8 @@
 //! A parcel desk reads one dispatch slip for the definition, policy and language layer.
 use anyhow::{Result, ensure};
 use std::sync::Arc;
-use stonetread::{
-    Instruction, ResolveError, RunStart,
-    definition::{AgentLayer, AgentRead, AgentSource, RunDefinitionRead, StoredAgent},
-};
-use stonetread::{prelude::*, testing::ScriptedProvider};
+use stonetread::definition::{AgentLayer, AgentRead, RunDefinitionRead, StoredAgent};
+use stonetread::{Instruction, prelude::*, testing::ScriptedProvider};
 
 struct ParcelDesk;
 struct Slip {
@@ -70,7 +67,7 @@ async fn main() -> Result<()> {
         .model_provider(model.clone())
         .build()
         .await?;
-    let request = RunRequest::threadless("labels").message(Message::user("Label this parcel."));
+    let request = RunRequest::threadless("labels").message("Label this parcel.");
     let reply = rt.run(request).await?.wait().await?;
     ensure!(
         model.requests()[0]

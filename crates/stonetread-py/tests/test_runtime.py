@@ -11,6 +11,7 @@ from typing import Any
 import pytest
 
 from stonetread import (
+    agui,
     ExecutionLimits,
     WorkerSettings,
     Agent,
@@ -194,7 +195,7 @@ async def test_a_runtime_without_a_store_is_invalid_argument() -> None:
     with pytest.raises(InvalidArgumentError, match="a store is required"):
         await runtime.start()
     with pytest.raises(RuntimeError, match="not started"):
-        await runtime.snapshot("t-1")
+        await agui.snapshot(runtime, "t-1")
 
 
 @pytest.mark.asyncio
@@ -223,7 +224,7 @@ async def test_receive_reads_the_request_and_hands_it_to_the_engine() -> None:
             "resume": [{"interruptId": first.interrupts[0].id, "status": "resolved", "payload": {"approved": True}}],
             "tools": [pick_date],
         }
-        received = await rt.receive("t-1", body, by="user:1")
+        received = await agui.receive(rt, "t-1", body, by="user:1")
         assert [m.id for m in received.messages] == ["u-new"]
         assert received.messages[0].author == "user:1"
         assert [t["name"] for t in received.client_tools] == ["pick_date"]
@@ -257,7 +258,7 @@ async def test_cancel_takes_the_run_ref_of_a_handle() -> None:
         run = await rt.run("t-1", "assistant", messages=[Message.user("안녕", author="user:1")])
         await hold.entered()
         assert run.run_ref == RunRef("t-1", run.run_id)
-        await (await rt.run_handle(run.run_ref)).cancel()
+        await rt.run_handle(run.run_ref).cancel()
         hold.release()
         result = await asyncio.wait_for(run.wait(), 5)
         assert result.outcome == "cancelled"
@@ -281,7 +282,7 @@ async def test_stored_messages_include_hidden_ones() -> None:
         stored = await rt.stored_messages("t-1")
         assert len(stored) == 2
         assert any(not m.visible and m.text == "숨은 맥락" and m.for_agent == "assistant" for m in stored)
-        snapshot = await rt.snapshot("t-1")
+        snapshot = await agui.snapshot(rt, "t-1")
         assert [m["content"] for m in snapshot["messages"]] == ["보이는 글"]
         json.dumps(snapshot)  # a dict a server returns as JSON as it is
 
@@ -289,7 +290,7 @@ async def test_stored_messages_include_hidden_ones() -> None:
 @pytest.mark.asyncio
 async def test_watch_yields_each_thread_that_moved() -> None:
     async with make(ScriptedProvider()) as rt:
-        watch = await rt.watch(["t-a", "t-b", "t-a"]).open()
+        watch = await agui.watch(rt, ["t-a", "t-b", "t-a"]).open()
         updates: asyncio.Queue[ThreadUpdated] = asyncio.Queue()
 
         async def follow() -> None:
@@ -405,7 +406,7 @@ async def test_an_empty_watch_stays_open_until_shutdown() -> None:
     seen: list[ThreadUpdated] = []
 
     async def follow() -> None:
-        async for update in rt.watch([]):
+        async for update in agui.watch(rt, []):
             seen.append(update)
 
     follower = asyncio.create_task(follow())
@@ -446,7 +447,7 @@ async def test_after_shutdown_each_call_that_needs_the_engine_is_shut_down() -> 
     with pytest.raises(ShutDownError):
         await rt.cancel_thread("t-1")
     # Reads still answer.
-    assert len((await rt.snapshot("t-1"))["messages"]) == 1
+    assert len((await agui.snapshot(rt, "t-1"))["messages"]) == 1
     assert len(await rt.stored_messages("t-1")) == 1
 
 
@@ -523,7 +524,7 @@ async def test_receive_refuses_a_client_tool_result_the_app_does_not_allow() -> 
             "messages": [{"id": "res-1", "role": "tool", "toolCallId": call, "content": "화요일"}],
         }
         with pytest.raises(AnswerNotAllowedError):
-            await rt.receive("t-1", body, by="user:2")
+            await agui.receive(rt, "t-1", body, by="user:2")
         assert len(await rt.stored_messages("t-1")) == before
     model.assert_done()
 
@@ -546,9 +547,9 @@ async def test_submit_tool_results_is_not_checked_by_may_answer() -> None:
 async def test_after_and_beginning_together_are_a_type_error() -> None:
     async with make(ScriptedProvider()) as rt:
         with pytest.raises(TypeError, match="after= or beginning=True, not both"):
-            rt.subscribe("t-1", after=3, beginning=True)
+            agui.subscribe(rt, "t-1", after=3, beginning=True)
         with pytest.raises(InvalidIdError):
-            rt.subscribe("has space")  # the id is checked at the call
+            agui.subscribe(rt, "has space")  # the id is checked at the call
 
 
 @pytest.mark.asyncio
@@ -562,7 +563,7 @@ async def test_a_tool_emits_progress_the_subscribers_see() -> None:
 
     model = ScriptedProvider([Call("progress", {}), Text("끝")])
     async with make(model, Agent("assistant", model="scripted", tools=[progress])) as rt:
-        frames = rt.subscribe("t-1", beginning=True, until_idle=True)
+        frames = agui.subscribe(rt, "t-1", beginning=True, until_idle=True)
         await (await rt.run("t-1", "assistant", messages=[Message.user("해 줘", author="user:1")])).wait()
         events = [f.event async for f in frames]
     assert {"type": "STATE_SNAPSHOT", "snapshot": {"step": 1}}.items() <= next(e for e in events if e["type"] == "STATE_SNAPSHOT").items()
@@ -603,7 +604,7 @@ async def test_after_shutdown_the_store_reads_still_work() -> None:
     await rt.start()
     await (await rt.run("t-1", "assistant", messages=[Message.user("안녕", author="user:1")])).wait()
     await rt.shutdown()
-    assert len((await rt.snapshot("t-1"))["messages"]) == 2
+    assert len((await agui.snapshot(rt, "t-1"))["messages"]) == 2
     assert len(await rt.stored_messages("t-1")) == 2
     assert await rt.last_event_seq("t-1") > 0
     assert len(await rt.run_summaries(threads=["t-1"])) == 1
@@ -673,11 +674,19 @@ async def test_a_drop_after_shutdown_logs_nothing(caplog: pytest.LogCaptureFixtu
 async def test_run_handle_of_an_unknown_run_is_run_not_found() -> None:
     model = ScriptedProvider([Text("끝")])
     async with make(model) as rt:
+        missing = rt.run_handle(RunRef("never-used", "r-1"))
+        assert missing.status is None
         with pytest.raises(RunNotFoundError):
-            await rt.run_handle(RunRef("never-used", "r-1"))
+            await missing.current_status()
+        with pytest.raises(RunNotFoundError):
+            await missing.progress(by="user:1")
+        with pytest.raises(RunNotFoundError):
+            await missing.cancel()
+        with pytest.raises(InvalidIdError):
+            await rt.run_handle(RunRef("never-used", "")).progress(by="user:1")
         await (await rt.run("t-1", "assistant", messages=[Message.user("해 줘", author="user:1")])).wait()
         with pytest.raises(RunNotFoundError):
-            await rt.run_handle(RunRef("t-1", "r-unknown"))
+            await rt.run_handle(RunRef("t-1", "r-unknown")).current_status()
     model.assert_done()
 
 
@@ -692,7 +701,7 @@ def held_tool(hold: Hold) -> Any:
 
 
 @pytest.mark.asyncio
-async def test_run_handle_status_is_the_status_at_the_read() -> None:
+async def test_a_reattached_handle_never_caches_status() -> None:
     hold = Hold()
     model = ScriptedProvider()
     model.script("first", [Call("held", {}), Text("하나")]).script("other", [Text("둘")])
@@ -701,12 +710,13 @@ async def test_run_handle_status_is_the_status_at_the_read() -> None:
         first = await rt.run("t-1", "assistant", messages=[Message.user("하나", author="user:1")])
         await hold.entered()
         queued = await rt.run("t-1", "other", messages=[Message.user("둘", author="user:1")])
-        read = await rt.run_handle(queued.run_ref)
-        assert read.status == "queued"
+        read = rt.run_handle(queued.run_ref)
+        assert read.status is None
+        assert await read.current_status() == "queued"
         hold.release()
         await first.wait()
         await read.wait()
-        assert read.status == "queued"  # the field does not move
+        assert read.status is None  # reads do not turn an address into a snapshot
         assert await read.current_status() == "succeeded"
     model.assert_done()
 
@@ -723,8 +733,8 @@ async def test_a_handle_made_on_another_runtime_waits_to_the_result() -> None:
         await hold.entered()
         # B reads A's running run; only start B once A has claimed it.
         async with b:
-            on_b = await b.run_handle(run.run_ref)
-            assert on_b.status == "running"
+            on_b = b.run_handle(run.run_ref)
+            assert on_b.status is None and await on_b.current_status() == "running"
             assert on_b.run_ref == run.run_ref
             hold.release()
             assert (await asyncio.wait_for(on_b.wait(), 5)).text == "A가 끝냈다"
@@ -740,8 +750,8 @@ async def test_run_handle_works_after_shutdown() -> None:
     run = await rt.run("t-1", "assistant", messages=[Message.user("해 줘", author="user:1")])
     await run.wait()
     await rt.shutdown()
-    read = await rt.run_handle(run.run_ref)
-    assert (read.status, (await read.wait()).text) == ("succeeded", "끝")
+    read = rt.run_handle(run.run_ref)
+    assert read.status is None and (await read.wait()).text == "끝"
     model.assert_done()
 
 

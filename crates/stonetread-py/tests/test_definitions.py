@@ -4,6 +4,7 @@ from pathlib import Path
 from typing import Any
 import pytest
 from stonetread import (
+    agui,
     AgentSpec,
     Author,
     Instruction,
@@ -18,6 +19,8 @@ from stonetread import (
     a2ui,
 )
 from stonetread.definition import (
+    AgentStore,
+    AgentValidator,
     CandidateRef,
     RunDefinition,
     AgentSpecError,
@@ -54,26 +57,29 @@ async def test_preflight_shares_runtime_definition_settings_without_starting_a_w
         catalog=catalog(), model_providers=[model],
         worker=WorkerSettings(max_attempts=0), limits=ExecutionLimits(hook_timeout=5),
     )
-    checked = await runtime.check_agent(spec)
+    validator = await runtime.validator()
+    checked = await validator.check(spec)
     assert checked.spec.to_dict() == spec.to_dict()
     assert checked.resources()["model"] == {"provider": "scripted", "name": "local"}
     assert _native._live_runtimes() == before and not model.requests
     with pytest.raises(RuntimeError, match="not started"):
         await runtime.lookup_agent("devops")
     with pytest.raises(AgentSpecError):
-        await runtime.check_agent(AgentSpec.from_yaml(BASE + "tools: [missing]"))
+        await validator.check(AgentSpec.from_yaml(BASE + "tools: [missing]"))
     invalid = Runtime(
         catalog=catalog(), model_providers=[model], limits=ExecutionLimits(tool_timeout=0),
     )
     with pytest.raises(InvalidArgumentError, match=r"limits\.tool_timeout"):
-        await invalid.check_agent(spec)
+        await invalid.validator()
     assert _native._live_runtimes() == before
 
     store = MemoryStore()
     reusable = Runtime(store=store, catalog=catalog(), model_providers=[model], agent_source=store.agents())
-    initial = await reusable.check_agent(spec)
+    before_start = await reusable.validator()
+    initial = await before_start.check(spec)
     async with reusable:
-        assert (await reusable.check_agent(spec)).resources() == initial.resources()
+        live = await reusable.validator()
+        assert (await live.check(spec)).resources() == initial.resources()
     assert _native._live_runtimes() == before and not model.requests
 
 
@@ -141,9 +147,12 @@ async def lifecycle(store: MemoryStore | MysqlStore) -> None:
         source_layer=project,
     ) as rt:
         assert not hasattr(rt, "agent_source")
-        checked = await rt.check_agent(AgentSpec.from_yaml(BASE))
+        validator = await rt.validator()
+        checked = await validator.check(AgentSpec.from_yaml(BASE))
         assert checked.resources()["model"] == {"provider": "scripted", "name": "local"}
-        assert checked.tool_requirements() == catalog().tool_requirements(checked.spec)
+        plan = checked.tool_requirements()
+        assert plan["resources"] == checked.resources()
+        assert plan == catalog().tool_requirements(checked.spec)
         assert await rt.lookup_agent("devops") is None
         one = await agents.create(checked, by="editor")
         published = await rt.lookup_agent("devops")
@@ -156,11 +165,11 @@ async def lifecycle(store: MemoryStore | MysqlStore) -> None:
         assert await rt.thread_exists("t")
         first = await rt.run("t", "devops", messages=[Message.user("go")])
         assert (await first.wait()).text == "one"
-        view = await rt.run_snapshot("t", first.run_id)
+        view = await agui.run_snapshot(rt, "t", first.run_id)
         first_revision = view["definitionRevision"]
         assert first_revision == "1"
         assert view["text"] == "one"
-        two = await rt.check_agent(AgentSpec.from_yaml(BASE.replace("original", "updated")))
+        two = await validator.check(AgentSpec.from_yaml(BASE.replace("original", "updated")))
         await agents.update(two, expected="1", by="editor")
         original = await agents.get_revision("devops", first_revision)
         assert isinstance(original, AgentRevision) and original.spec
@@ -208,7 +217,8 @@ async def test_published_agent_accepts_tasks_by_opt_in_and_retains_reply_links()
                        task_leads={"devops": Collaboration(max_tasks=1)})
 
     async with host() as rt:
-        await agents.create(await rt.check_agent(AgentSpec.from_yaml(BASE)), by="editor")
+        validator = await rt.validator()
+        await agents.create(await validator.check(AgentSpec.from_yaml(BASE)), by="editor")
         a = await rt.start_task("room", "devops", Message.user("A", id="first"),
                                             by="user:sam", inherit_context=True)
         assert (await a.wait()).result == "North"
@@ -217,7 +227,7 @@ async def test_published_agent_accepts_tasks_by_opt_in_and_retains_reply_links()
         assert (await b.wait()).result == "South"
         await b.publish_result(by="user:lee")
         await a.publish_result(by="user:sam")
-        edit = await rt.check_agent(AgentSpec.from_yaml(BASE.replace("original", "updated")))
+        edit = await validator.check(AgentSpec.from_yaml(BASE.replace("original", "updated")))
         await agents.update(edit, expected="1", by="editor")
     async with host() as rt:
         c = await rt.start_task("room", "devops", Message.user("Combine", id="third"),
@@ -263,7 +273,8 @@ async def test_a_task_selects_skill_members_with_optional_defaults(base: bool) -
     ) as rt:
         defaults = "toolsets: [{use: calendar, tools: [free]}]\n" if base else ""
         spec = AgentSpec.from_yaml(BASE + defaults + "skills: [lookup, booking]")
-        await roles.create(await rt.check_agent(spec), by="editor")
+        validator = await rt.validator()
+        await roles.create(await validator.check(spec), by="editor")
         assert not providers
         for key, names in [("basic", []), ("lookup", ["lookup"])]:
             task = await rt.start_task("room", "devops", "Find", request_id=key, by="sam", skills=names)
@@ -312,7 +323,8 @@ async def test_task_lead_policy_checks_definitions_published_after_startup() -> 
         with pytest.raises(InvalidArgumentError):
             await rt.start_task("room", "devops", question, by="user:sam")
         assert await rt.stored_messages("room") == []
-        await agents.create(await rt.check_agent(AgentSpec.from_yaml(BASE)), by="editor")
+        validator = await rt.validator()
+        await agents.create(await validator.check(AgentSpec.from_yaml(BASE)), by="editor")
         task = await rt.start_task("room", "devops", question, by="user:sam")
         assert (await task.wait()).result == "Done"
         retry = await rt.start_task("room", "devops", question, by="user:sam")
@@ -418,11 +430,12 @@ async def test_render() -> None:
         store=store, model_providers=[model], agent_source=store.agents(), catalog=registry
     ) as rt:
         spec = AgentSpec.from_yaml(BASE + "tools: [render_a2ui]")
-        await store.agents().create(await rt.check_agent(spec), "me")
+        validator = await rt.validator()
+        await store.agents().create(await validator.check(spec), "me")
         for _ in range(2):
             run = await rt.run("t", "devops", messages=[Message.user("draw")])
             assert (await run.wait()).text == "done"
-        view = await rt.snapshot("t")
+        view = await agui.snapshot(rt, "t")
         assert sum(row.get("activityType") == "a2ui-surface" for row in view["messages"]) == 3
 
 
@@ -520,12 +533,13 @@ async def test_lookup_during_approval_does_not_restore_old_tools(remove: bool) -
     model = ScriptedProvider([Call("museum__find", {}), Text("done")])
     async with Runtime(store=store, agent_source=agents, model_providers=[model], catalog=registry) as rt:
         tools = "toolsets: [{use: museum, approval: true}]"
-        first = await rt.check_agent(AgentSpec.from_yaml(BASE + tools))
+        validator = await rt.validator()
+        first = await validator.check(AgentSpec.from_yaml(BASE + tools))
         await agents.create(first, by="editor")
         run = await rt.run("t", "devops", requested_by="me", messages=[Message.user("find")])
         question = (await run.wait()).interrupts[0]
         updated = BASE.replace("original", "updated") + ("" if remove else tools)
-        second = await rt.check_agent(AgentSpec.from_yaml(updated))
+        second = await validator.check(AgentSpec.from_yaml(updated))
         await agents.update(second, expected="1", by="editor")
         row = await agents.get_revision("devops", "1")
         assert row and row.spec and row.spec.instructions == "original"
@@ -575,7 +589,7 @@ async def test_unknown_frame_preserves_extensions_and_continues(mysql_url: str) 
     async with Runtime(
         store=store, model_providers=[ScriptedProvider()], agents=[Agent("a", model="scripted")]
     ) as rt:
-        frames = [f async for f in rt.subscribe("events", beginning=True, until_idle=True)]
+        frames = [f async for f in agui.subscribe(rt, "events", beginning=True, until_idle=True)]
         future = next(f for f in frames if f.event["type"] == "FUTURE_EVENT")
         assert future.event["extra"] == 42
         assert frames[-1].event["type"] == "RUN_FINISHED"
@@ -594,10 +608,11 @@ async def test_invalid_provider_and_policy_do_not_call_model() -> None:
         agent_policy=lambda *_: False,
     ) as rt:
         bad = AgentSpec.from_yaml(BASE.replace("balanced", "{provider: typo, name: demo}"))
+        validator = await rt.validator()
         with pytest.raises(AgentSpecError) as error:
-            await rt.check_agent(bad)
+            await validator.check(bad)
         assert error.value.issues[0]["code"] == "UNKNOWN_PROVIDER"
-        await agents.create(await rt.check_agent(AgentSpec.from_yaml(BASE)), "editor")
+        await agents.create(await validator.check(AgentSpec.from_yaml(BASE)), "editor")
         result = await (await rt.run("t", "devops", messages=[Message.user("go")])).wait()
         assert result.error and result.error.code == "AGENT_SETUP_FAILED"
         assert not model.requests
@@ -637,3 +652,76 @@ async def test_only_an_absent_batch_falls_back_to_get() -> None:
         assert not reads
         assert await run("individual") == "two"
         assert reads == ["devops"]
+
+
+@pytest.mark.asyncio
+async def test_publication_uses_only_the_authorized_batch() -> None:
+    import asyncio
+    from stonetread import _native
+
+    reads: list[str] = []
+    loop = asyncio.get_running_loop()
+
+    class Source:
+        async def get(self, key: str) -> StoredAgent:
+            assert asyncio.get_running_loop() is loop
+            reads.append(key)
+            return StoredAgent(AgentSpec.from_yaml(BASE), "1")
+
+    before = _native._live_runtimes()
+    model = ScriptedProvider()
+    validator = await Runtime(
+        catalog=catalog(), agent_source=Source(), model_providers=[model],
+    ).validator()
+    assert isinstance(validator, AgentValidator)
+    spec = AgentSpec.from_yaml(
+        "key: desk\nmodel: balanced\ninstructions: Guide\n"
+        "subagents: [{key: devops, description: maintain}]"
+    )
+    child = CandidateRef("devops", "1")
+    checked = await validator.check(spec, candidates=[child])
+    assert checked.spec.to_dict() == spec.to_dict()
+    assert checked.resources()["subagents"] == ["devops"]
+    for invalid in ([], [child, child], [CandidateRef("devops", "")], [child, CandidateRef("extra", "2")]):
+        with pytest.raises(AgentSpecError):
+            await validator.check(spec, candidates=invalid)
+    assert reads == []
+    assert (await validator.check(spec)).resources() == checked.resources()
+    assert reads == ["devops"] and not model.requests
+    assert _native._live_runtimes() == before
+
+
+async def check_install(agents: AgentStore) -> None:
+    validator = await Runtime(catalog=catalog(), model_providers=[ScriptedProvider()]).validator()
+    one = await validator.check(AgentSpec.from_yaml(BASE))
+    two = await validator.check(AgentSpec.from_yaml(BASE.replace("devops", "archive")))
+    conflicting = await validator.check(AgentSpec.from_yaml(BASE.replace("original", "changed")))
+    assert await agents.install([], by="deploy") == []
+    first = await agents.install([one], by="deploy")
+    with pytest.raises(AgentAlreadyExistsError):
+        await agents.install([two, conflicting], by="deploy")
+    assert await agents.get("archive") is None
+    with pytest.raises(InvalidArgumentError):
+        await agents.install([two, two], by="deploy")
+    saved = await agents.install([one, two], by="deploy")
+    assert [row.spec.key for row in saved] == ["devops", "archive"]
+    assert saved[0].revision == first[0].revision
+    retry = await agents.install([one, two], by="deploy")
+    assert [row.to_dict() for row in retry] == [row.to_dict() for row in saved]
+    assert len(await agents.history("devops")) == 1
+    await agents.delete("devops", first[0].revision, by="editor")
+    with pytest.raises(AgentAlreadyExistsError):
+        await agents.install([one], by="deploy")
+
+
+@pytest.mark.asyncio
+async def test_memory_install() -> None:
+    await check_install(MemoryStore().agents())
+
+
+@pytest.mark.mysql
+@pytest.mark.asyncio
+async def test_mysql_install(mysql_url: str) -> None:
+    store = MysqlStore(mysql_url)
+    await store.migrate()
+    await check_install(store.agents())

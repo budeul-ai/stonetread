@@ -90,7 +90,7 @@ async fn launch(backend: Backend, after_commit: bool, revoke: bool) {
     h.a().kill();
     h.advance(PAST_LEASE);
     h.b().tick_sweep().await;
-    let task = h.b().engine.run_handle(&handle.run_ref()).await.unwrap();
+    let task = h.b().engine.run_handle(&handle.run_ref());
     let outcome = tokio::time::timeout(PATIENCE, task.wait())
         .await
         .unwrap()
@@ -158,7 +158,7 @@ async fn team_sweeps_coalesce_without_losing_a_wake_up() {
         .a()
         .engine
         .start_task(stonetread_engine::TaskRequest::new(
-            &"team".into(),
+            "team",
             "lead",
             &person("sam"),
             "request",
@@ -200,7 +200,7 @@ async fn a_stalled_team_worker_cannot_admit_after_shutdown() {
             .a()
             .engine
             .start_task(stonetread_engine::TaskRequest::new(
-                &"team".into(),
+                "team",
                 "lead",
                 &person("sam"),
                 "request",
@@ -301,12 +301,11 @@ async fn stale_admission_reloads_the_team_without_a_sweep(backend: Backend) {
         return;
     };
     let admission = h.a().store.hold_next("run");
-    let thread = "team".into();
     let root = h
         .a()
         .engine
         .start_task(stonetread_engine::TaskRequest::new(
-            &thread,
+            "team",
             "lead",
             &person("sam"),
             "request",
@@ -534,7 +533,7 @@ async fn takeover_rejects_a_different_background_lead() {
     resolver.set(vec![chat("other")]);
     h.advance(PAST_LEASE);
     h.b().tick_sweep().await;
-    let run = h.b().engine.run_handle(&handle.run_ref()).await.unwrap();
+    let run = h.b().engine.run_handle(&handle.run_ref());
     let result = tokio::time::timeout(PATIENCE, run.wait())
         .await
         .unwrap()

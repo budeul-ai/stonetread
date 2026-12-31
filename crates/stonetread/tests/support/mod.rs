@@ -7,6 +7,7 @@ pub mod sse;
 
 use std::future::Future;
 use std::time::Duration;
+use stonetread::agui;
 
 use serde_json::{Value, json};
 use stonetread::agui::RunAgentInput;
@@ -162,10 +163,13 @@ pub async fn server_turn() -> tokio::sync::MutexGuard<'static, ()> {
 
 /// Waits until the thread has no run that is running, through the Runtime only.
 pub async fn wait_idle_of(runtime: &Runtime, thread: &ThreadId) {
-    let mut frames = runtime
-        .subscribe(thread, stonetread::Subscribe::join().until_idle())
-        .await
-        .expect("a subscription");
+    let mut frames = agui::subscribe(
+        runtime,
+        thread,
+        stonetread::agui::Subscribe::join().until_idle(),
+    )
+    .await
+    .expect("a subscription");
     within("the thread to be idle", async {
         while let Some(frame) = frames.next().await {
             frame.expect("the subscription stays readable until the thread is idle");

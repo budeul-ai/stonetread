@@ -8,13 +8,10 @@ use std::time::Duration;
 
 use anyhow::{Context, ensure};
 use serde_json::{Value, json};
-use stonetread::prelude::*;
-use stonetread::testing::ScriptedProvider;
 use stonetread::{
-    Ask, RememberOffer, ToolCallStatus, Toolset, ToolsetCall, ToolsetCallError, ToolsetListing,
-    ToolsetOutput, ToolsetTool,
+    Ask, GrantQuery, Remember, RememberOffer, Toolset, ToolsetCall, ToolsetCallError,
+    ToolsetListing, ToolsetOutput, ToolsetTool, prelude::*, testing::ScriptedProvider,
 };
-use stonetread::{GrantQuery, Remember, RunStart, TaskStatus, callbacks::BoxFuture};
 use tokio::sync::Notify;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -141,13 +138,10 @@ async fn read(revoke: Revoke) -> anyhow::Result<()> {
         .delegated_approvals(true)
         .build()
         .await?;
-    let options = TaskOptions::new().reuse_resource_grants(true);
-    let first = runtime
-        .start_task(
-            TaskRequest::new(&thread, "guide", &reader, "visit-1", "Show the map")
-                .options(options.clone()),
-        )
-        .await?;
+    let visit = |id, text| {
+        TaskRequest::new(&thread, "guide", &reader, id, text).reuse_resource_grants(true)
+    };
+    let first = runtime.start_task(visit("visit-1", "Show the map")).await?;
     let questions = first
         .wait_for_questions(&reader)
         .await?
@@ -169,10 +163,7 @@ async fn read(revoke: Revoke) -> anyhow::Result<()> {
     };
 
     let second = runtime
-        .start_task(
-            TaskRequest::new(&thread, "guide", &reader, "visit-2", "Show the same map")
-                .options(options),
-        )
+        .start_task(visit("visit-2", "Show the same map"))
         .await?;
     if revoke != Revoke::Never {
         archive.waiting.notified().await;

@@ -51,7 +51,10 @@ async fn a_run_waits_while_the_run_it_starts_after_is_queued() {
         .run(ask(&t, "b").starts_after(a.run_id.clone()))
         .await
         .unwrap();
-    assert_eq!((a.status, b.status), (RunStatus::Queued, RunStatus::Queued));
+    assert_eq!(
+        (a.status, b.status),
+        (Some(RunStatus::Queued), Some(RunStatus::Queued))
+    );
     c_hold.release();
     h.wait_status(&c.run_ref(), RunStatus::Succeeded).await;
     h.wait_status(&a.run_ref(), RunStatus::Running).await;
@@ -70,7 +73,7 @@ async fn a_run_waits_while_the_run_it_starts_after_runs() {
         .run(ask(&t, "b").starts_after(a.run_id.clone()))
         .await
         .unwrap();
-    assert_eq!(b.status, RunStatus::Queued);
+    assert_eq!(b.status, Some(RunStatus::Queued));
     h.a().tick_sweep().await;
     assert_eq!(h.run(&b.run_ref()).await.status, RunStatus::Queued);
     hold.release();
@@ -127,7 +130,7 @@ async fn a_run_waits_for_a_client_tool_call_left_open() {
         .run(ask(&t, "b").starts_after(a.run_id.clone()))
         .await
         .unwrap();
-    assert_eq!(b.status, RunStatus::Queued);
+    assert_eq!(b.status, Some(RunStatus::Queued));
     h.a().tick_sweep().await;
     assert_eq!(h.run(&b.run_ref()).await.status, RunStatus::Queued);
     let carried = h
@@ -226,7 +229,7 @@ async fn the_wait_moves_to_the_run_that_merged_the_awaited_run() {
         .run(ask(&t, "a").requested_by(person("1")))
         .await
         .unwrap();
-    assert_eq!(q.status, RunStatus::Queued);
+    assert_eq!(q.status, Some(RunStatus::Queued));
     let b = h
         .a()
         .engine
@@ -360,7 +363,7 @@ async fn a_request_absorbed_by_the_run_it_starts_after_waits_for_nothing() {
         .run(ask(&t, "B").requested_by(person("u")))
         .await
         .unwrap();
-    assert_eq!(b.status, RunStatus::Queued);
+    assert_eq!(b.status, Some(RunStatus::Queued));
     let again = h
         .a()
         .engine
