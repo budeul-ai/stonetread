@@ -181,6 +181,12 @@ Rust에서 [기존 문서 저장소](../design/collaboration.md#파일과-화면
 
 파일 저장소를 연결한 [McpToolset](./mcp.mdx)은 성공한 도구 결과의 PNG·JPEG·WebP 이미지를 다음 모델 입력으로 지정한다. 사용자 답변에는 자동으로 붙이지 않는다. 오디오 등 지원하지 않는 바이너리는 도구 오류가 된다.
 
+### 직접 만든 모델 제공자
+
+1. `supports_files`로 지원 여부를 알린다. `stream_with_tools`에서 `context.parts`를 읽고 해당 요청에 선택된 파일만 `context.read_file`로 연다. 앱이 모델 전송을 허용할 때는 `FileContext.model`의 `provider:model`을 확인한다. 스트림이 끝나면 복제한 컨텍스트에서도 파일을 열 수 없다.
+2. 파일을 생성할 수 있는 요청은 **전송 전**에 `context.guard_file_output().await?`를 호출한다. 엔진은 이 시점을 실행 기록에 남긴다. 이후 워커가 멈추고 결과를 확정하지 못한 경우 후속 워커는 생성을 반복하지 않고 해당 실행을 실패로 끝낸다.
+3. `save_file`이나 `import_file`이 돌려준 판본을 `ModelEvent::File`에 넣는다. 파일과 도구 호출을 한 응답에 섞지 않는다. 도구 호출이 필요하면 호출 결과를 받은 뒤 최종 응답에 파일을 넣는다.
+
 ## 0.4.5에서 0.5.0으로 전환하기 {#upgrade}
 
 | As-is · 0.4.5 | To-be · 0.5.0 |
@@ -193,6 +199,7 @@ Rust에서 [기존 문서 저장소](../design/collaboration.md#파일과-화면
 
 - **구조체 리터럴**을 쓰면 `Message`의 `parts`와 `deliverables`, `TaskSnapshot`·`OutputMessage`·`ScriptedRequest`의 `parts`를 추가한다. 텍스트만 있으면 `Default::default()`로 초기화한다. 사용자 입력은 `Message::user`로 만들고 도구의 공개 후보인 `deliverables`는 비워 둔다.
 - **모델 이벤트**를 `match`하는 코드는 `ModelEvent::File`을 처리한다. 직접 만든 제공자에서 파일을 지원하면 `supports_files`를 구현하고 `stream_with_tools`에서 받은 `ModelToolContext`를 전달한다. `context.parts`의 위치는 제공자가 이력을 필터링하기 전 요청 기준이다.
+- **패닉 복구**에 `catch_unwind`를 쓰는 경우, 앱 저장소를 포함하는 `ModelToolContext`는 이제 `UnwindSafe`와 `RefUnwindSafe`를 보장하지 않는다. 필요한 값만 복사해 복구 경계 안으로 전달한다.
 - **직접 만든 실행 저장소**는 `StoredRunRequest.file_inputs`에 이번 요청에 속한 파일 메시지의 확정 순번만 기록하고 재개 시에도 보존한다. 새 필드가 없는 기존 기록은 빈 목록으로 읽는다.
 
 기존 텍스트 대화와 승인 대기 중인 실행을 새 SDK에서 다시 열어 본다. 파일을 처리할 모든 워커에 같은 저장소와 접근 정책을 연결한 뒤 첨부 접수를 시작한다.

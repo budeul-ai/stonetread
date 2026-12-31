@@ -1593,7 +1593,7 @@ pub mod tools {
 /// clone.
 #[derive(Clone)]
 pub struct ToolContext {
-    parts: Arc<ToolContextParts>,
+    pub(crate) parts: Arc<ToolContextParts>,
     // Every clone of one call shares its sequence of artifact writes.
     pub(crate) file_index: Arc<AtomicU32>,
 }
@@ -1674,6 +1674,8 @@ impl ToolPreparation {
 #[derive(Clone)]
 #[non_exhaustive]
 pub struct ToolContextParts {
+    /// The pinned provider and model for file policy checks.
+    pub model: Option<String>,
     /// The original call site across delegations.
     pub origin: crate::CallOrigin,
     /// The named conversation or independent operation in which the tool runs.
@@ -1723,6 +1725,7 @@ impl ToolContextParts {
     ) -> Self {
         Self {
             origin: crate::CallOrigin::direct(&scope, &agent),
+            model: None,
             scope,
             run_id,
             agent,

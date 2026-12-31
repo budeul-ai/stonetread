@@ -467,7 +467,10 @@ async fn verified_request_replays(builder: stonetread::RuntimeBuilder) -> anyhow
 
 #[tokio::test]
 async fn verified_request_replays_on_memory() -> anyhow::Result<()> {
-    verified_request_replays(Runtime::builder().store(MemoryStore::new())).await
+    Box::pin(verified_request_replays(
+        Runtime::builder().store(MemoryStore::new()),
+    ))
+    .await
 }
 
 #[cfg_attr(
@@ -480,7 +483,10 @@ async fn verified_request_replays_on_mysql() -> anyhow::Result<()> {
     else {
         return Ok(());
     };
-    verified_request_replays(Runtime::builder().store(db.store())).await
+    Box::pin(verified_request_replays(
+        Runtime::builder().store(db.store()),
+    ))
+    .await
 }
 
 /// Read a single tracked POST to its terminal frame, using a caller-chosen wire ID.

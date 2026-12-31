@@ -284,7 +284,7 @@ mod tests {
                     (write.saved_by, write.approved_by),
                     ("editor", Some("owner"))
                 );
-                assert!(!write.key.is_empty());
+                assert_ne!(write.key, "");
                 assert!(self.key.lock().unwrap().replace(write.key.into()).is_none());
                 if self.lose_reply {
                     Err(())

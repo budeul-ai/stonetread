@@ -196,6 +196,10 @@ async def test_file_only_task_survives_reopen_and_checks_revision() -> None:
         assert snapshot.attachments == (PNG,)
         assert any(ctx.team and ctx.team.task_id == task.id and ref == PDF for ctx, ref in files.reads)
     async with asyncio.timeout(30), host() as rt:
+        files.revoked = True
+        with pytest.raises(InvalidArgumentError):
+            await rt.start_task("room", "analyst", question, by=OWNER, publish_result=True)
+        files.revoked = False
         again = await rt.start_task("room", "analyst", question, by=OWNER, publish_result=True)
         assert again.id == task.id and (await again.snapshot()).attachments == (PNG,)
         newer = FileRef(PDF.id, PDF.revision + 1, PDF.name, PDF.mime_type, PDF.size)
@@ -255,7 +259,11 @@ async def test_agui_opaque_selection_and_ordered_model_output() -> None:
         public = await agui.snapshot(rt, "room")
         assert public["messages"][-1]["metadata"]["stonetread"]["hasAttachments"] is True
         assert (await agui.run_snapshot(rt, "room", "run"))["attachmentsMessageId"] == result.messages[-1].id
-        assert all(value not in repr(public) for value in (PNG.id, PDF.id, PNG.name, PDF.name))
+        replay = await agui.respond_with(rt, "room", "desk", request, by=OWNER, after=0)
+        events = [frame.event async for frame in replay]
+        notices = [event["value"] for event in events if event.get("name") == "stonetread.attachments"]
+        assert notices == [{"messageId": result.messages[-1].id}]
+        assert all(value not in repr((events, public)) for value in (PNG.id, PDF.id, PNG.name, PDF.name))
     model.assert_done()
 
 

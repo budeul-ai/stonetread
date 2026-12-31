@@ -204,8 +204,8 @@ pub(crate) struct Window {
     pub(crate) messages: Vec<StoredMessage>,
     /// A compaction cannot cover this as-yet unread message or anything after it.
     pub(crate) first_unread: Option<u64>,
-    /// The newest person message the run answers, when the compaction covers it.
-    pub(crate) kept: Option<StoredMessage>,
+    /// The usual retained question and any pinned inputs under an earlier summary.
+    pub(crate) kept: Vec<StoredMessage>,
     /// Tool messages by seq.
     pub(crate) results: HashMap<u64, StoredMessage>,
     pub(crate) calls: HashMap<ToolCallId, ToolCallRecord>,
@@ -213,6 +213,46 @@ pub(crate) struct Window {
 }
 
 impl Window {
+    /// Another queued turn can summarize these rows before this run starts.
+    /// Restore only the admitted sequences, in order, not the intervening history.
+    async fn restore_inputs(
+        live: &Live,
+        boundary: u64,
+        through: u64,
+        messages: &[StoredMessage],
+    ) -> Result<Vec<StoredMessage>, Exit> {
+        let mut kept: Vec<_> = kept_input(live, messages, boundary, through)
+            .await?
+            .into_iter()
+            .collect();
+        let record = &live.owned.record;
+        for &seq in &record.request.file_inputs {
+            if seq > through || kept.iter().any(|row| row.seq == seq) {
+                continue;
+            }
+            let query = MessageQuery::new(&record.scope)
+                .after_seq(seq.saturating_sub(1))
+                .through_seq(seq)
+                .context_for(live.key())
+                .roles([Role::User])
+                .visible_only();
+            if let Some(row) = read(|| live.store().messages(&query))
+                .await?
+                .into_iter()
+                .find(|row| {
+                    row.seq == seq
+                        && row.role == Role::User
+                        && row.visible
+                        && row.is_read_by(live.key())
+                })
+            {
+                kept.push(row);
+            }
+        }
+        kept.sort_unstable_by_key(|row| row.seq);
+        Ok(kept)
+    }
+
     /// A hidden host result is scoped to its task. Recheck on every step,
     /// including a cached transcript and a resumed continuation.
     async fn check_observations(&mut self, live: &Live) -> Result<(), Exit> {
@@ -376,9 +416,10 @@ async fn read_window(
     };
     let kept = match &compaction {
         Some(summary) => {
-            kept_input(live, &messages, boundary, summary.through_seq.min(boundary)).await?
+            Window::restore_inputs(live, boundary, summary.through_seq.min(boundary), &messages)
+                .await?
         }
-        None => None,
+        None => Vec::new(),
     };
     let mut window = Window {
         compaction,

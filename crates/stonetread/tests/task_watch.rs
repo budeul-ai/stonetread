@@ -228,7 +228,10 @@ async fn revoked_file_access(store: impl stonetread::IntoStore) -> stonetread::R
     let thread = ThreadId::generate();
     let owner = Author::user("sam");
     let mut pending_change = rt.watch_tasks(&thread, &owner).await?;
-    assert!(pending_change.next().await.unwrap()?.is_empty());
+    assert_eq!(
+        pending_change.next().await.unwrap()?,
+        Vec::<TaskSnapshot>::new()
+    );
     let task = rt
         .start_task(TaskRequest::new(
             &thread,
@@ -250,7 +253,7 @@ async fn revoked_file_access(store: impl stonetread::IntoStore) -> stonetread::R
     assert!(rt.watch_tasks(&thread, &owner).await.is_err());
     assert!(rt.wait_tasks(&thread, [&task], &owner).await.is_err());
     let mut other = rt.watch_tasks(&thread, &Author::user("pat")).await?;
-    assert!(other.next().await.unwrap()?.is_empty());
+    assert_eq!(other.next().await.unwrap()?, Vec::<TaskSnapshot>::new());
     // Restoring access reveals the original result without rerunning the task.
     allowed.store(true, Ordering::SeqCst);
     let mut reconnected = rt.watch_tasks(&thread, &owner).await?;

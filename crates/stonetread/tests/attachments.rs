@@ -60,6 +60,9 @@ impl FileStore for Files {
     ) -> BoxFuture<'a, stonetread::Result<()>> {
         Box::pin(async move {
             let mut log = self.0.lock().unwrap();
+            if cx.purpose == FilePurpose::Model {
+                assert!(cx.model.as_deref().is_some_and(|key| key.contains(':')));
+            }
             log.checks.push((cx.purpose, file.clone()));
             if !log.objects.contains_key(file)
                 || (cx.purpose == FilePurpose::Read && cx.by != owner())
@@ -341,10 +344,13 @@ async fn uncommitted_files_stay_private(
     let revoked = files.upload("revoked", 1);
     let model = ScriptedProvider::new()
         .then(Reply::file(unfinished).ends_early(1))
-        .then_file(revoked.clone());
-    let rt = host(store, &clock, &files, &model, vec![]).build().await?;
+        .then_file(revoked.clone())
+        .then(Reply::file(files.upload("mixed", 1)).and_call("export", serde_json::json!({})));
+    let rt = host(store, &clock, &files, &model, vec![export()])
+        .build()
+        .await?;
     files.0.lock().unwrap().objects.remove(&revoked);
-    for id in ["unfinished", "revoked"] {
+    for id in ["unfinished", "revoked", "mixed"] {
         let thread = ThreadId::from(id);
         let handle = rt
             .run(
@@ -591,6 +597,8 @@ async fn handoff_after_save(store: Shared, peer: Shared, clock: ClockOffset) -> 
 /// Save in the provider itself, before its first file event reaches the worker.
 #[derive(Clone, Default)]
 struct Generator {
+    retained: Arc<Mutex<Option<ModelToolContext>>>,
+    unselected: Option<FileRef>,
     calls: Arc<AtomicUsize>,
     interrupt: Option<Pause>,
 }
@@ -616,6 +624,14 @@ impl ModelProvider for Generator {
         Box::pin(async move {
             if self.calls.fetch_add(1, Ordering::SeqCst) != 0 {
                 return Err(ModelError::Other("generation repeated".into()));
+            }
+            *self.retained.lock().unwrap() = Some(cx.clone());
+            if let Some(other) = &self.unselected {
+                let mut changed = cx.clone();
+                changed
+                    .parts
+                    .insert(0, vec![ContentPart::File(other.clone())]);
+                assert!(changed.read_file(other).await.is_err());
             }
             if self.interrupt.is_none() {
                 cx.guard_file_output().await?;
@@ -667,6 +683,12 @@ async fn interrupted_generation(
     second.test_control().tick_sweep().await;
 
     let result = second.run_handle(&handle.run_ref()).wait().await?;
+    let held = generator.retained.lock().unwrap().take().unwrap();
+    assert!(
+        held.save_file(1, "late.png", "image/png", vec![1])
+            .await
+            .is_err()
+    );
     let Outcome::Failed(error) = &result.outcome else {
         anyhow::bail!(
             "expected an interrupted generation, got {:?}",
@@ -702,8 +724,12 @@ async fn interrupted_generation(
 }
 
 async fn generation_receipt(store: Shared, peer: Shared, clock: ClockOffset) -> anyhow::Result<()> {
-    let generator = Generator::default();
     let files = Files::default();
+    let input = files.upload("selected", 1);
+    let generator = Generator {
+        unselected: Some(files.upload("other", 1)),
+        ..Generator::default()
+    };
     let rt = host(store, &clock, &files, &generator, vec![])
         .build()
         .await?;
@@ -711,9 +737,17 @@ async fn generation_receipt(store: Shared, peer: Shared, clock: ClockOffset) -> 
     let request = RunRequest::new(&thread, "desk")
         .run_id("chart")
         .requested_by(owner())
-        .message("draw");
+        .message(
+            Message::user("draw")
+                .author(owner())
+                .attachment(input.clone()),
+        );
     let result = rt.run(request.clone()).await?.wait().await?;
     assert_eq!(result.outcome, Outcome::Succeeded);
+    let mut held = generator.retained.lock().unwrap().take().unwrap();
+    assert!(held.bind_file_call().is_none());
+    assert!(held.read_file(&input).await.is_err());
+    assert!(held.guard_file_output().await.is_err());
     rt.shutdown().await;
     let restored = host(peer, &clock, &files, &generator, vec![])
         .build()

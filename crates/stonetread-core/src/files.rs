@@ -9,7 +9,7 @@ use futures::{
     future::{BoxFuture, Shared},
 };
 use sha2::{Digest, Sha256};
-use std::sync::{Arc, atomic::Ordering};
+use std::sync::{Arc, Weak, atomic::Ordering};
 
 /// The operation being authorized. The host must check the exact edition and scope.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -69,6 +69,7 @@ impl FileContext {
         context.tool_call_id = Some(tool.tool_call_id().clone());
         context.run_id = Some(tool.run_id().clone());
         context.team = tool.team().cloned();
+        context.model.clone_from(&tool.parts.model);
         Ok(context)
     }
     fn output_key(&self, call: u64, index: u32) -> Result<String> {
@@ -277,6 +278,7 @@ pub async fn check_tool_files(
 
 #[derive(Clone)]
 pub(crate) struct ModelFiles {
+    selection: Option<Weak<[FileRef]>>,
     guard: Option<Shared<BoxFuture<'static, Result<()>>>>,
     store: Arc<dyn FileStore>,
     model: String,
@@ -289,6 +291,7 @@ impl ModelToolContext {
     #[must_use]
     pub fn with_files(mut self, store: Arc<dyn FileStore>, model: &str, call: u64) -> Self {
         self.files = Some(ModelFiles {
+            selection: None,
             guard: None,
             store,
             model: model.to_owned(),
@@ -299,9 +302,26 @@ impl ModelToolContext {
     /// The engine persists the intent once, before the first irreversible output.
     #[doc(hidden)]
     pub fn set_file_guard(&mut self, guard: BoxFuture<'static, Result<()>>) {
-        if let Some(files) = self.files.as_mut() {
+        if let Some(files) = self.files.as_mut().filter(|f| f.selection.is_none()) {
             files.guard = Some(guard.shared());
         }
+    }
+
+    /// The engine holds the only strong reference until the stream closes.
+    /// A provider may edit its copy of the parts but cannot extend this selection.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn bind_file_call(&mut self) -> Option<Arc<[FileRef]>> {
+        let files = self.files.as_mut().filter(|f| f.selection.is_none())?;
+        let selection: Arc<[FileRef]> = self
+            .parts
+            .values()
+            .flatten()
+            .filter_map(crate::ContentPart::as_file)
+            .cloned()
+            .collect();
+        files.selection = Some(Arc::downgrade(&selection));
+        Some(selection)
     }
 
     /// Call before requesting generation if the model can produce files.
@@ -316,13 +336,22 @@ impl ModelToolContext {
 
     #[must_use]
     pub fn has_file_store(&self) -> bool {
-        self.files.is_some()
+        self.files.as_ref().is_some_and(|files| {
+            files
+                .selection
+                .as_ref()
+                .is_none_or(|bound| bound.strong_count() > 0)
+        })
     }
     fn file_context(
         &self,
         purpose: FilePurpose,
     ) -> std::result::Result<(&ModelFiles, FileContext), ModelError> {
-        let files = self.files.as_ref().ok_or_else(model_error)?;
+        let files = self
+            .files
+            .as_ref()
+            .filter(|_| self.has_file_store())
+            .ok_or_else(model_error)?;
         let start = self
             .run_start()
             .filter(|_| !self.is_compaction())
@@ -337,7 +366,11 @@ impl ModelToolContext {
     /// Open only a part selected for this specific request.
     pub async fn read_file(&self, file: &FileRef) -> std::result::Result<Vec<u8>, ModelError> {
         let (files, cx) = self.file_context(FilePurpose::Model)?;
-        if !self
+        if files.selection.as_ref().is_some_and(|bound| {
+            bound
+                .upgrade()
+                .is_none_or(|selected| !selected.contains(file))
+        }) || !self
             .parts
             .values()
             .flatten()
@@ -345,9 +378,12 @@ impl ModelToolContext {
         {
             return Err(model_error());
         }
-        read_checked(files.store.as_ref(), &cx, file)
+        let bytes = read_checked(files.store.as_ref(), &cx, file)
             .await
-            .map_err(|_| model_error())
+            .map_err(|_| model_error())?;
+        self.has_file_store()
+            .then_some(bytes)
+            .ok_or_else(model_error)
     }
     /// Store an ordered output from this call before emitting its file event.
     pub async fn save_file(

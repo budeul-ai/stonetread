@@ -1,11 +1,17 @@
 //! Check host policy at admission, delegation and disclosure. No grant is
 //! persisted in a file reference, including when a handle is reattached.
+use crate::run_loop::{Exit, Live, Window, hooked, read};
 use crate::{Engine, engine::Inner};
 use futures::FutureExt;
+use std::collections::{BTreeMap, HashSet};
 use std::{panic::AssertUnwindSafe, sync::Arc};
 use stonetread_core::{
     AgentKey, Author, Error, ExecutionScope, FilePurpose, FileRef, Message, Result, ThreadId,
     files::{FileContext, FileStore, read_checked},
+};
+use stonetread_core::{
+    ChatMessage, ContentPart, ModelRequest, RunId, RunRef, ToolCallId, ToolCallStatus,
+    model::ModelToolContext,
 };
 
 pub(crate) fn registered(
@@ -147,18 +153,11 @@ impl Engine {
     }
 }
 
-use crate::run_loop::{Exit, Live, Window, hooked, read};
-use std::collections::{BTreeMap, HashSet};
-use stonetread_core::{
-    ChatMessage, ContentPart, ModelRequest, RunId, RunRef, ToolCallId, ToolCallStatus,
-    model::ModelToolContext,
-};
-
 pub(crate) type Parts = BTreeMap<usize, Vec<ContentPart>>;
 
 // Follow only the active approval chain. A different task can use the same
 // agent and journal, but never inherits this call's files.
-async fn chain(live: &Live) -> std::result::Result<HashSet<RunId>, Exit> {
+pub(crate) async fn chain(live: &Live) -> std::result::Result<HashSet<RunId>, Exit> {
     let record = &live.owned.record;
     let mut ids = HashSet::from([record.run_id.clone()]);
     let mut parent = record.continues.clone();

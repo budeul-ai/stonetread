@@ -6,6 +6,7 @@ import asyncio
 import dataclasses
 import inspect
 import json
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -144,6 +145,7 @@ async def test_runtime_forwards_every_native_setting() -> None:
     agent = Agent("assistant", model="scripted")
     settings: dict[str, Any] = {
         "store": MemoryStore(),
+        "file_store": SimpleNamespace(authorize=lambda ctx, file: False, read=lambda ctx, file: b""),
         "model_providers": [ScriptedProvider()],
         "agents": [agent],
         "task_leads": {"dynamic": Collaboration(max_tasks=1)},

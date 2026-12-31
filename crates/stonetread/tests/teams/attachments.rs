@@ -16,13 +16,13 @@ fn file(id: &str, revision: u32) -> FileRef {
 }
 
 #[derive(Clone, Default)]
-struct Access {
-    refuse_publish: Arc<AtomicBool>,
-    refuse_admit: Arc<AtomicBool>,
-    refuse_delegate: Arc<AtomicBool>,
+struct Revoked {
+    publish: Arc<AtomicBool>,
+    admit: Arc<AtomicBool>,
+    delegate: Arc<AtomicBool>,
 }
 
-impl FileStore for Access {
+impl FileStore for Revoked {
     fn authorize<'a>(
         &'a self,
         cx: &'a FileContext,
@@ -32,16 +32,16 @@ impl FileStore for Access {
             let denied = match cx.purpose {
                 FilePurpose::Publish if cx.scope.conversation_id().is_some() => {
                     // The first file is permitted. Deny the second file only.
-                    file.id == "key" && self.refuse_publish.load(Ordering::SeqCst)
+                    file.id == "key" && self.publish.load(Ordering::SeqCst)
                 }
-                FilePurpose::Admit => self.refuse_admit.load(Ordering::SeqCst),
+                FilePurpose::Admit => self.admit.load(Ordering::SeqCst),
                 FilePurpose::Delegate => {
                     assert_eq!(cx.agent.as_ref().unwrap().as_str(), "mail");
                     let team = cx.team.as_ref().unwrap();
                     assert_eq!(cx.scope.conversation_id(), Some(&team.thread));
                     assert_ne!(team.root, team.task);
                     assert_eq!(cx.run_id.as_ref().unwrap().as_str(), team.instance);
-                    self.refuse_delegate.load(Ordering::SeqCst)
+                    self.delegate.load(Ordering::SeqCst)
                 }
                 _ => false,
             };
@@ -65,7 +65,7 @@ async fn host(
     store: Shared,
     clock: ClockOffset,
     model: &ScriptedProvider,
-    files: Access,
+    files: Revoked,
 ) -> Runtime {
     let agent = |key: &str| Agent::builder(key).model(format!("scripted:{key}"));
     let child = |key: &str| {
@@ -109,16 +109,16 @@ async fn file_only_task_reconnects(store: Shared, clock: ClockOffset) {
     let input = file("photo", 1);
     let output = file("thumbnail", 3);
     let model = ScriptedProvider::new().script("lead", [Reply::file(output.clone())]);
-    let access = Access::default();
-    let rt = host(store.clone(), clock.clone(), &model, access.clone()).await;
+    let revoked = Revoked::default();
+    let rt = host(store.clone(), clock.clone(), &model, revoked.clone()).await;
     let thread = ThreadId::generate();
     let by = author();
     let question = Message::user("").id("origin").attachment(input.clone());
     let request =
         TaskRequest::for_message(&thread, "lead", &by, question.clone()).publish_result(true);
-    access.refuse_admit.store(true, Ordering::SeqCst);
+    revoked.admit.store(true, Ordering::SeqCst);
     assert!(rt.start_task(request.clone()).await.is_err());
-    access.refuse_admit.store(false, Ordering::SeqCst);
+    revoked.admit.store(false, Ordering::SeqCst);
     let task = rt.start_task(request.clone()).await.unwrap();
     let answer = task.wait().await.unwrap();
     assert_eq!(answer.status, TaskStatus::Completed);
@@ -127,10 +127,10 @@ async fn file_only_task_reconnects(store: Shared, clock: ClockOffset) {
     assert_eq!(sent(&model, "lead", 0), [input]);
     rt.shutdown().await;
 
-    let rt = host(store, clock, &model, access.clone()).await;
-    access.refuse_admit.store(true, Ordering::SeqCst);
+    let rt = host(store, clock, &model, revoked.clone()).await;
+    revoked.admit.store(true, Ordering::SeqCst);
     assert!(rt.start_task(request.clone()).await.is_err());
-    access.refuse_admit.store(false, Ordering::SeqCst);
+    revoked.admit.store(false, Ordering::SeqCst);
     let replay = rt.start_task(request).await.unwrap();
     assert_eq!(replay.wait().await.unwrap(), answer);
     assert_eq!(
@@ -174,9 +174,9 @@ async fn manual_publication_rechecks_all_files(store: Shared, clock: ClockOffset
             .and_text(" legend ")
             .and_file(second.clone())],
     );
-    let access = Access::default();
-    access.refuse_publish.store(true, Ordering::SeqCst);
-    let rt = host(store, clock, &model, access.clone()).await;
+    let revoked = Revoked::default();
+    revoked.publish.store(true, Ordering::SeqCst);
+    let rt = host(store, clock, &model, revoked.clone()).await;
     let thread = ThreadId::generate();
     let by = author();
     let task = rt
@@ -198,8 +198,8 @@ async fn manual_publication_rechecks_all_files(store: Shared, clock: ClockOffset
         ]
     );
     assert!(task.publish_result(&by).await.is_err());
-    assert!(rt.stored_messages(&thread).await.unwrap().is_empty());
-    access.refuse_publish.store(false, Ordering::SeqCst);
+    assert_eq!(rt.stored_messages(&thread).await.unwrap().len(), 0);
+    revoked.publish.store(false, Ordering::SeqCst);
     assert!(task.publish_result(&Author::user("other")).await.is_err());
     let (a, b) = tokio::join!(task.publish_result(&by), task.publish_result(&by));
     assert_eq!(a.unwrap(), b.unwrap());
@@ -220,7 +220,7 @@ async fn steering_keeps_only_the_final_attachment(store: Shared, clock: ClockOff
             Reply::file(file("final", 1)),
         ],
     );
-    let rt = host(store, clock, &model, Access::default()).await;
+    let rt = host(store, clock, &model, Revoked::default()).await;
     let thread = ThreadId::generate();
     let by = author();
     let task = rt
@@ -247,11 +247,11 @@ async fn steering_keeps_only_the_final_attachment(store: Shared, clock: ClockOff
         .unwrap()
         .unwrap();
     assert!(observation.has_output);
-    assert!(rt.stored_messages(&thread).await.unwrap().is_empty());
+    assert_eq!(rt.stored_messages(&thread).await.unwrap().len(), 0);
     let id = task.publish_result(&by).await.unwrap();
     let public = rt.public_message(&thread, id).await.unwrap().unwrap();
     assert_eq!(public.parts, answer.parts);
-    assert!(sent(&model, "lead", 1).is_empty());
+    assert_eq!(sent(&model, "lead", 1), Vec::<FileRef>::new());
     rt.shutdown().await;
     model.assert_done();
 }
@@ -279,7 +279,7 @@ async fn only_selected_direct_children_get_files(store: Shared, clock: ClockOffs
         )
         .script("chat", [Reply::text("No files here")])
         .script("nested", [Reply::text("Text only")]);
-    let rt = host(store.clone(), clock, &model, Access::default()).await;
+    let rt = host(store.clone(), clock, &model, Revoked::default()).await;
     let thread = ThreadId::generate();
     let by = author();
     rt.append(
@@ -342,7 +342,7 @@ async fn only_selected_direct_children_get_files(store: Shared, clock: ClockOffs
     assert!(model_input(&model, "lead", 0).contains("Earlier text"));
     assert_eq!(sent(&model, "mail", 0), [second]);
     for worker in ["chat", "nested"] {
-        assert!(sent(&model, worker, 0).is_empty());
+        assert_eq!(sent(&model, worker, 0), Vec::<FileRef>::new());
     }
     assert!(model_input(&model, "chat", 0).contains("Compare"));
     // The first child received this as a team assignment, not a new user turn.
@@ -360,9 +360,9 @@ async fn only_selected_direct_children_get_files(store: Shared, clock: ClockOffs
 async fn revoked_delegation_never_runs_child(store: Shared, clock: ClockOffset) {
     let model = ScriptedProvider::new()
         .script("lead", [spawn("mail"), wait("all"), Reply::text("Stopped")]);
-    let access = Access::default();
-    access.refuse_delegate.store(true, Ordering::SeqCst);
-    let rt = host(store, clock, &model, access).await;
+    let revoked = Revoked::default();
+    revoked.delegate.store(true, Ordering::SeqCst);
+    let rt = host(store, clock, &model, revoked).await;
     let thread = ThreadId::generate();
     let by = author();
     let question = Message::user("Inspect").attachment(file("map", 1));
@@ -382,7 +382,7 @@ async fn revoked_delegation_never_runs_child(store: Shared, clock: ClockOffset) 
         .find(|t| t.agent == "mail")
         .unwrap();
     assert_eq!(child.status, TaskStatus::Failed);
-    assert!(model.requests_for("mail").is_empty());
+    assert_eq!(model.requests_for("mail").len(), 0);
     rt.shutdown().await;
     model.assert_done();
 }
@@ -400,7 +400,7 @@ async fn followup_reuses_text_without_reusing_files(store: Shared, clock: ClockO
                 Reply::text("Second report"),
             ],
         );
-    let rt = host(store, clock, &model, Access::default()).await;
+    let rt = host(store, clock, &model, Revoked::default()).await;
     let thread = ThreadId::generate();
     let by = author();
     let input = file("map", 1);
@@ -434,7 +434,7 @@ async fn followup_reuses_text_without_reusing_files(store: Shared, clock: ClockO
     pause.release();
     assert_eq!(task.wait().await.unwrap().status, TaskStatus::Completed);
     assert_eq!(sent(&model, "mail", 0), [input]);
-    assert!(sent(&model, "mail", 1).is_empty());
+    assert_eq!(sent(&model, "mail", 1), Vec::<FileRef>::new());
     assert!(model_input(&model, "mail", 1).contains("First report"));
     assert!(!model_input(&model, "lead", 2).contains("private.png"));
     rt.shutdown().await;
@@ -454,7 +454,7 @@ async fn synchronous_background_is_text_only(store: Shared, clock: ClockOffset) 
             "chat",
             [Reply::text("Checked.").and_file(file("private", 1))],
         );
-    let rt = host(store, clock, &model, Access::default()).await;
+    let rt = host(store, clock, &model, Revoked::default()).await;
     let thread = ThreadId::generate();
     let by = author();
     let input = file("map", 1);
@@ -477,7 +477,7 @@ async fn synchronous_background_is_text_only(store: Shared, clock: ClockOffset) 
     })
     .await;
     assert_eq!(sent(&model, "lead", 0), [input]);
-    assert!(sent(&model, "chat", 0).is_empty());
+    assert_eq!(sent(&model, "chat", 0), Vec::<FileRef>::new());
     assert!(model_input(&model, "chat", 0).contains("Question."));
     assert!(model_input(&model, "lead", 1).contains("Checked."));
     assert!(

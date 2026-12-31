@@ -51,8 +51,8 @@ jobs:
             echo 'TRANSITION_03=true' >> "$GITHUB_ENV"
           elif [[ $base_version == 0.3.* && $version == 0.4.0 ]]; then
             echo 'TRANSITION_04=true' >> "$GITHUB_ENV"
-          elif [[ $base_version == 0.4.4 && $version == 0.4.5 ]]; then
-            echo 'TRANSITION_045=true' >> "$GITHUB_ENV"
+          elif [[ $base_version:$version == 0.4.4:0.4.5 || $base_version:$version == 0.4.5:0.5.0 ]]; then
+            echo "REVIEW_RUST_DELTA=$version" >> "$GITHUB_ENV"
           fi
           mkdir "$RUNNER_TEMP/baseline"
           git archive "$ref" | tar -x -C "$RUNNER_TEMP/baseline"
@@ -70,10 +70,10 @@ jobs:
         run: |
           args=(--all-features --baseline-root "$RUNNER_TEMP/baseline")
           exclude=(--exclude stonetread-py)
-          if [[ ${TRANSITION_045:-} == true ]]; then
+          if [[ -n ${REVIEW_RUST_DELTA:-} ]]; then
             # Keep patch-level diagnostics on all eight crates. Every changed
             # path must match the reviewed migration inventory exactly.
-            python3 scripts/review_api.py "$RUNNER_TEMP/baseline"
+            python3 scripts/review_api.py "$RUNNER_TEMP/baseline" "$REVIEW_RUST_DELTA"
             exit
           fi
           # The 0.3 transition changes the public approval records and response API.

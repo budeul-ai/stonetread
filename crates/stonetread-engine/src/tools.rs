@@ -306,6 +306,14 @@ fn tool_context(
     parts.target.clone_from(&exec.target);
     parts.input.clone_from(&exec.input);
     parts.team.clone_from(&record.request.team);
+    if live
+        .parts
+        .data
+        .get::<Arc<dyn stonetread_core::files::FileStore>>()
+        .is_some()
+    {
+        parts.model = Some(live.snapshot.model.clone());
+    }
     parts.task_source.clone_from(&live.table.task_source);
     parts.data = live.parts.data.clone();
     parts.cancel = live.owned.signals.cancel_token();

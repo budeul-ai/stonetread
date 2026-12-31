@@ -294,11 +294,12 @@ async fn receive(
     live: &Live,
     request: &ModelRequest,
     open: &mut Open,
-    context: ModelToolContext,
+    mut context: ModelToolContext,
     pending: &mut Pending,
 ) -> Result<FinishReason, Cut> {
     let signals = live.owned.signals.clone();
     let provider = live.model().provider.clone();
+    let _selection = context.bind_file_call();
     let started = tokio::select! {
         biased;
         () = signals.lost() => return Err(Cut::Lost),
@@ -469,6 +470,9 @@ async fn receive(
             "content_filter"
         };
         return Err(Cut::Incomplete { reason });
+    }
+    if !open.files.is_empty() && (!open.calls.is_empty() || finish != FinishReason::Stop) {
+        return Err(Cut::Failed("a file output requires a final answer".into()));
     }
     if !open.early.is_empty() {
         tracing::warn!(

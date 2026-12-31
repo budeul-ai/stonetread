@@ -174,7 +174,10 @@ async fn only_the_model_receives_the_pinned_screenshot() {
             .await
             .unwrap();
         let tool = &messages[0].message;
-        assert!(tool.deliverables.is_empty());
+        assert!(
+            tool.deliverables.is_empty(),
+            "screenshots are for the model only"
+        );
         assert_eq!(request.parts[&index], tool.parts);
         assert_eq!(tool.parts.len(), 1 + usize::from(!text.is_empty()));
         assert!(matches!(tool.parts.last(), Some(ContentPart::File(file))
