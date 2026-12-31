@@ -6,8 +6,9 @@ pub use stonetread_core::definition::AgentResources as AgentUses;
 pub use stonetread_core::definition::{
     AgentCatalog, AgentCatalogBuilder, AgentIssue, AgentLayer, AgentRead, AgentResources,
     AgentRevision, AgentSource, AgentSpec, AgentSpecError, AgentStore, CandidateRef, CheckedAgent,
-    ModelRef, Reference, RunDefinition, RunDefinitionRead, SkillRef, SpecParams, SpecResult,
-    StoredAgent, SubagentRef, ToolRef, ToolRequirements, ToolSelection, ToolsetRef, ToolsetRequest,
+    MAX_DEFINITION_BYTES, ModelRef, Reference, RunDefinition, RunDefinitionRead, SkillRef,
+    SpecParams, SpecResult, StoredAgent, SubagentRef, ToolRef, ToolRequirements, ToolSelection,
+    ToolsetRef, ToolsetRequest,
 };
 pub use stonetread_store::MemoryAgents;
 #[cfg(feature = "mysql")]
