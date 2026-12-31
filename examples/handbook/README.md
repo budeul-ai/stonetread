@@ -12,6 +12,9 @@ uv run --locked --project examples/handbook python examples/handbook/python/quic
 | 실행하려는 예제 | 준비 |
 | --- | --- |
 | [`keyed-input`](src/bin/keyed-input.rs) | 좌석 예약 승인 응답을 잃은 뒤 같은 결정을 재전송하고, 같은 요청 ID를 다른 좌석에 재사용하면 거절되는지 확인한다. |
+| [`print-catalog`](src/bin/print-catalog.rs) | 워커를 시작하지 않고 후보를 묶어서 검사한 뒤 판본을 발행한다. |
+| [`library-counter`](src/bin/library-counter.rs) | 기본 도구와 대출 Skill의 추가 도구를 구분하고 정책에서 `AgentResources`를 읽는다. |
+| [`assembly-labels`](src/bin/assembly-labels.rs) | 같은 Agent를 조립하는 동안에만 원 요청 자료를 공유한다. |
 | [`candidate-roster`](src/bin/candidate-roster.rs) | 해안 산책로 안내소가 두 후보의 요약을 전달한다. 선택된 물때 담당자만 실행하고 버스 담당자의 정의는 읽지 않는다. |
 | [`observatory-limits`](src/bin/observatory-limits.rs) | 천문대의 연구 업무만 두 Task와 네 모델 단계로 제한한다. 같은 루트가 맡긴 날씨 확인은 계속 진행한다. 계정이나 DB 없이 `cargo run --locked --manifest-path examples/handbook/Cargo.toml --bin observatory-limits`로 실행한다. |
 | `reservation-receipt` | [방문자와 캘린더 소유자](src/bin/reservation-receipt.rs)가 다른 회의실 예약에서 응답이 끊긴다. 서비스의 예약은 한 건이고 SDK의 원 호출은 미확인 상태다. 기본은 메모리이며 `STONETREAD_HANDBOOK_MYSQL_URL`을 지정하면 전용 MySQL에 스키마를 적용하고 같은 검사를 실행한다. |

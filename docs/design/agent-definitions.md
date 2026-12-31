@@ -181,7 +181,7 @@ skills: [booking]
 
 기본 목록과 Skill에서 함께 참조한 `calendar__free`는 처음부터 한 번만 표시된다. `calendar__book`은 Skill이 활성화된 후에만 표시되고 호출 승인은 별도로 확인한다. 이 공급자의 다른 멤버는 공개하지 않는다. `tools` 없이 공급자 전체를 동시에 선언하면 실수로 범위가 넓어지므로 검증을 거절한다. 같은 공급자의 모든 멤버에는 하나의 연결과 실행 대상, 같은 공급자 정책을 적용한다.
 
-정의를 검사할 때는 등록과 참조 범위만 확인한다. `AgentUses.members`에 공급자별 멤버가 모이며 자격을 조회하지 않는다. 실행 준비 때는 해당 공급자를 한 번 호출해 요청자에게 허용된 연결을 받는다. 같은 멤버를 참조하는 Skill이 둘 이상 활성화돼도 모델에는 한 번 제공한다. 선택하지 않은 전용 도구를 직접 호출하면 거절한다.
+정의를 검사할 때는 등록과 참조 범위만 확인한다. `AgentResources.members`에 공급자별 멤버가 모이며 자격을 조회하지 않는다. 실행 준비 때는 해당 공급자를 한 번 호출해 요청자에게 허용된 연결을 받는다. 같은 멤버를 참조하는 Skill이 둘 이상 활성화돼도 모델에는 한 번 제공한다. 선택하지 않은 전용 도구를 직접 호출하면 거절한다.
 
 Skill을 활성화하기 전에도 준비 과정에서 공급자와 원격 목록을 조회할 수 있다. 모델 노출과 원격 목록 조회 시점을 구분한다. [Task 실행 예제](https://github.com/budeul-ai/stonetread/blob/main/examples/handbook/src/bin/room-skills.rs)에서 동적 등록, Skill 선택, 실제 호출의 별도 승인을 확인한다.
 
@@ -295,7 +295,7 @@ pub trait AgentStore: AgentSource {
 }
 ```
 
-- `create`와 `update`는 [`runtime.check_agent`](#check)가 돌려준 `CheckedAgent`만 받는다. `AgentSpec`을 바로 저장하려는 코드는 컴파일되지 않는다. core와 SDK의 크레이트가 다르므로 생성자는 `#[doc(hidden)]`으로 공개한다.
+- `create`와 `update`는 [`runtime.check_agent`](#check) 또는 [`AgentValidator`](#validator)가 돌려준 `CheckedAgent`를 받는다. 반환된 `StoredAgent`에 저장한 정의와 판본이 있다.
 - `expected`가 현재 버전과 다르면 `AGENT_REVISION_CONFLICT`를 돌려준다. 두 사람이 같은 정의를 고쳤을 때 나중 저장이 먼저 저장한 내용을 지우지 않는다.
 - 이미 사용한 키는 삭제 후에도 `AGENT_ALREADY_EXISTS`를 돌려준다. 기억한 승인이 다른 Agent에 이전되는 일을 막는다. 파일과 앱 저장소에서도 같은 실행 키를 다른 주체에게 재할당하지 않는다. `list`와 `history`는 1~100건을 받는다. 목록은 키 오름차순, 이력은 버전 내림차순이다.
 - `Store`와 별도의 트레이트로 둔다. `Store`를 직접 구현한 앱이 이 기능 때문에 코드를 고칠 필요가 없다.
@@ -352,6 +352,12 @@ async def add_project(start: RunStart, agent: StoredAgent) -> AgentLayer:
 
 [#11](https://github.com/budeul-ai/stonetread/issues/11)의 AgentInstance도 이 자리를 쓴다. 정의는 "검토자가 하는 일"이고 인스턴스는 "검토자 01"이다. 인스턴스 ID를 정의에 넣지 않는다. #11이 `RunStart`에 인스턴스를 추가하면 `agent_layer`가 그 값을 읽어 담당자별 지침을 더한다. 인스턴스의 이력과 동시 실행은 #11에서 설계한다.
 
+### 한 번의 조립 안에서 자료 공유하기 {#assembly-data}
+
+Rust에서 `AgentSource::get_for_run`은 `start.set_assembly_data(value)?`로 원 요청의 불변 자료 한 개를 전달할 수 있다. 정책과 레이어는 `start.assembly_data::<T>()`로, 동적 Toolset 공급자는 `request.start.assembly_data::<T>()`로 읽는다. 소스가 반환한 뒤에는 새 값을 쓸 수 없다.
+
+SDK는 이 자료를 저장하지 않는다. 조립이 끝나면 보관한 `RunStart` 복사본에서도 조회 결과는 `None`이다. 동시 실행, 재시도, 승인 재개, 자식 Task는 각각 새 조립을 거친다. 자격과 허용 판정은 넣지 않는다. 연결·도구가 바뀌면 정책을 다시 검사하고 전송 직전에는 현재 권한을 확인한다.
+
 ### 직접 조립하기 {#custom-resolver}
 
 정의의 형식은 쓰되 조립을 직접 제어하려는 앱은 `AgentResolver`에서 `AgentCatalog`를 부른다. Rust의 `catalog.assemble(&spec, &start).await?`는 `AgentBuilder`를, Python의 `await catalog.assemble(spec, start, layer=None)`은 `Agent`를 돌려준다.
@@ -365,7 +371,7 @@ async def add_project(start: RunStart, agent: StoredAgent) -> AgentLayer:
 | `AgentSpec::from_yaml`, `from_json` | 형식, 크기, 필드별 범위 |
 | `catalog.check(&spec)` | 도구, Toolset, Skill, 별칭의 이름. 고른 항목의 이름 충돌 |
 | `runtime.lookup_agent(key)` | 앱이 조회 권한을 확인한 뒤 저장된 정의와 버전을 읽는다. 실행 시와 같은 `hook_timeout`과 키 검사를 적용한다. 키가 없으면 `None`을 돌려준다. |
-| `runtime.check_agent(spec)` | 위 검사를 모두 하고 모델 제공자, 도구에 필요한 `data`, 엄격 모드의 권한 선언, 코드로 등록한 Agent와의 키 충돌, 하위 Agent의 존재를 확인한다. `CheckedAgent`를 돌려준다. |
+| `runtime.check_agent(spec)`, Rust의 `validator.check(spec)` | 정의와 등록을 검사한 뒤 모델 제공자, 도구에 필요한 `data`, 엄격 모드의 권한 선언, 코드로 등록한 Agent와의 키 충돌, 하위 Agent의 존재를 확인한다. `CheckedAgent`를 돌려준다. |
 | `RuntimeBuilder::build()` | `preloaded()`의 모든 정의를 `check_agent`와 같은 규칙으로 검사한다. 코드로 등록한 키를 `AgentSource`에서도 찾으면 실패한다. |
 | 실행 시작, 재개, 인계 | 저장된 정의를 읽어 이름 검사부터 다시 한다. |
 
@@ -380,6 +386,35 @@ async def add_project(start: RunStart, agent: StoredAgent) -> AgentLayer:
 5. 이후 과정은 지금과 같다. 실행 기록의 `AgentSnapshot`에 `definition_revision`을 남긴다.
 
 2~4단계는 현재 `AgentResolver`를 부르는 자리에서 실행한다. 그래서 `hook_timeout`, 취소, 패닉 처리가 그대로 적용된다. 구성 실패는 `AGENT_SETUP_FAILED`로 끝낸다. 저장 전 오류의 경로와 코드는 `check_agent`의 `issues`를 사용한다.
+
+### 워커 없이 발행하기 {#validator}
+
+Rust 편집기는 실행 워커와 같은 모델 제공자, Catalog, 정적 Agent, 도구 데이터와 권한 선언 규칙을 등록한다. `build_validator()`는 실행 저장소 없이 검증기를 만든다. 이미 실행 중인 앱에서는 `runtime.validator()?`로 등록을 재사용한다.
+
+```rust
+let validator = Runtime::builder()
+    .catalog(catalog)
+    .model_provider(provider)
+    .build_validator()
+    .await?;
+let checked = validator.check_with_candidates(spec, direct).await?;
+app.may_use(&editor, checked.uses())?;
+let saved = agents.create(checked, &editor.author()).await?;
+```
+
+`direct`는 앱이 권한과 판본을 확인한 [동적 직접 후보](#candidate-batch)의 전체 목록이다. 해당 발행에서 후보별 소스 조회를 생략한다. 빈 목록도 그대로 검사하며, 누락·중복·여분 항목이 있으면 실패한다. 후보를 소스에서 개별 조회할 때는 `validator.check(spec).await?`를 쓴다. [인쇄소 예제](https://github.com/budeul-ai/stonetread/blob/main/examples/handbook/src/bin/print-catalog.rs)에서 워커 기동이나 모델 호출 없이 두 정의를 발행한다.
+
+### 선언, 등록, 실행에서 본 자원 {#resources}
+
+Rust의 `AgentResources`가 나타내는 범위는 얻은 시점에 따라 달라진다. 0.4.x에서는 기존 이름 `AgentUses`도 같은 타입을 가리킨다. 다음 호환성 변경 전에 새 이름으로 바꾼다. 직렬화 필드는 유지한다.
+
+| 시점 | 얻는 방법 | 의미 |
+|---|---|---|
+| 선언 | `spec.uses()` | 사용자가 적은 도구, Skill, 모델 별칭과 하위 Agent 참조 |
+| 등록 확인 | `catalog.check(&spec)?`, `checked.uses()` | 모델 별칭과 도구 그룹을 풀고 Skill의 도구도 합친 요구사항 |
+| 이번 실행 | `agent_policy(start, resources)` | 인계한 모델, 레이어와 실제 연결 선택을 반영하며 변경 단계마다 다시 검사할 자원 |
+
+이 정보만으로 접근을 허용하거나 실제 도구 호출 여부를 판단할 수 없다. 도구의 출처는 `catalog.tool_requirements(&spec)?`로 확인한다. 이미 게시 전 검사를 마쳤다면 `checked.tool_requirements()`로 같은 결과를 읽는다. `defaults`와 `by_skill`에는 겹치는 멤버도 각각 들어간다. `members`의 `None`은 등록 상한 전체, 빈 집합은 선택한 멤버가 없다는 뜻이다. [자료실 예제](https://github.com/budeul-ai/stonetread/blob/main/examples/handbook/src/bin/library-counter.rs)에서 기본 도구와 Skill별 도구를 구분한다.
 
 ### 실행 중에 정의가 바뀌면 {#changes}
 
@@ -439,7 +474,7 @@ async def start_run(thread_id: str, body: NewRun, user: CurrentUser) -> dict[str
     return {"run_id": run.run_id}
 ```
 
-`spec.uses()`는 정의가 부르는 도구, Toolset, 연결 ID, Skill, 모델, 하위 Agent의 이름을 돌려준다. `checked.uses()`는 모델 별칭과 그룹을 풀고 Skill의 도구와 미리 읽는 Skill도 포함한다. `members`의 값이 null이면 등록된 정책이 허용하는 전체 목록이고 빈 배열은 선택한 멤버가 없다는 뜻이다. 앱은 게시 전에 이 목록을 검사한다. 중복 키 검사가 필요하면 이미 변환된 dict 대신 크기를 제한한 원문을 파싱한다.
+앱은 게시 전에 [등록을 확인한 자원](#resources)을 검사한다. 중복 키 검사가 필요하면 이미 변환된 dict 대신 크기를 제한한 원문을 파싱한다.
 
 인계 시 `RunStart::restored_model()`과 Python의 `start.restored_model`로 기존 모델을 확인할 수 있다. 최신 정의와 모델이 다르면 원래 실행의 모델도 권한 검사를 거친다.
 

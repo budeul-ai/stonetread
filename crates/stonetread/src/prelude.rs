@@ -4,6 +4,8 @@
 //! `stonetread::Result`); `json!` (import `serde_json::json`); `stonetread::tools`,
 //! `stonetread::agui`, `stonetread::testing` and `stonetread::mcp`, which are named as modules.
 
+/// Transitional 0.4.x import. Use [`AgentResources`] before the next breaking release.
+pub use crate::AgentResources as AgentUses;
 #[cfg(feature = "openai-responses")]
 pub use crate::openai_responses;
 pub use crate::{
@@ -23,9 +25,10 @@ pub use crate::{
     tool, toolset,
 };
 pub use crate::{
-    AgentCatalog, AgentCatalogBuilder, AgentDir, AgentLayer, AgentRead, AgentRevision, AgentSource,
-    AgentSpec, AgentSpecError, AgentStore, AgentUses, CandidateRef, CheckedAgent, MemoryAgents,
-    RunDefinition, RunDefinitionRead, StoredAgent, ToolsetRequest,
+    AgentCatalog, AgentCatalogBuilder, AgentDir, AgentLayer, AgentRead, AgentResources,
+    AgentRevision, AgentSource, AgentSpec, AgentSpecError, AgentStore, AgentValidator,
+    CandidateRef, CheckedAgent, MemoryAgents, RunDefinition, RunDefinitionRead, StoredAgent,
+    ToolRequirements, ToolSelection, ToolsetRequest,
 };
 pub use crate::{
     Collaboration, TaskAction, TaskDecision, TaskEvent, TaskGraph, TaskHandle, TaskInputKey,

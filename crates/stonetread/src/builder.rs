@@ -209,7 +209,7 @@ impl RuntimeBuilder {
     /// Check access before opening connections. Re-check any additions made by a layer.
     pub fn agent_policy<F, Fut>(mut self, f: F) -> Self
     where
-        F: Fn(crate::RunStart, crate::AgentUses) -> Fut + Send + Sync + 'static,
+        F: Fn(crate::RunStart, crate::AgentResources) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = std::result::Result<(), crate::ResolveError>> + Send + 'static,
     {
         self.definitions.duplicate |= self
@@ -538,6 +538,20 @@ impl RuntimeBuilder {
     pub fn manual_ticks(mut self) -> Self {
         self.manual = true;
         self
+    }
+
+    /// Prepare a reusable draft validator without a store or background workers.
+    ///
+    /// Register the same catalog, providers, static agents, data and permission
+    /// requirements used in production. An optional agent source is checked at
+    /// setup just as in [`Self::build`]. Validation never calls the execution
+    /// policy, layer, toolset providers or model stream.
+    pub async fn build_validator(mut self) -> Result<crate::AgentValidator> {
+        self.check_limits()?;
+        self.prepare_definitions()
+            .await?
+            .map(crate::AgentValidator)
+            .ok_or_else(|| Error::invalid_argument("configure catalog or agent_source first"))
     }
 
     async fn prepare_definitions(&mut self) -> Result<Option<Arc<crate::definition::Definitions>>> {

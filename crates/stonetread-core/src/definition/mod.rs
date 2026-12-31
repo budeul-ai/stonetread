@@ -8,6 +8,8 @@ use crate::{AgentKey, Author, ResolveError, Result, RunStart};
 pub use catalog::*;
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
+/// Transitional 0.4.x import. Use [`AgentResources`] before the next breaking release.
+pub use spec::AgentResources as AgentUses;
 pub use spec::*;
 use std::sync::Arc;
 use time::UtcDateTime;
@@ -114,21 +116,51 @@ impl<S: AgentSource + ?Sized> AgentSource for Arc<S> {
 #[derive(Clone, Debug)]
 pub struct CheckedAgent {
     spec: AgentSpec,
-    uses: AgentUses,
+    uses: CheckedUses,
 }
+
+#[derive(Clone, Debug)]
+enum CheckedUses {
+    Basic(AgentResources),
+    Detailed(ToolRequirements),
+}
+
 impl CheckedAgent {
     #[doc(hidden)]
     #[must_use]
-    pub fn from_validated(spec: AgentSpec, uses: AgentUses) -> Self {
-        Self { spec, uses }
+    pub fn from_validated(spec: AgentSpec, uses: AgentResources) -> Self {
+        Self {
+            spec,
+            uses: CheckedUses::Basic(uses),
+        }
+    }
+    #[doc(hidden)]
+    #[must_use]
+    pub fn from_validated_with_tools(spec: AgentSpec, requirements: ToolRequirements) -> Self {
+        Self {
+            spec,
+            uses: CheckedUses::Detailed(requirements),
+        }
     }
     #[must_use]
     pub fn spec(&self) -> &AgentSpec {
         &self.spec
     }
     #[must_use]
-    pub fn uses(&self) -> &AgentUses {
-        &self.uses
+    pub fn uses(&self) -> &AgentResources {
+        match &self.uses {
+            CheckedUses::Basic(uses) => uses,
+            CheckedUses::Detailed(tools) => &tools.uses,
+        }
+    }
+    /// Origins captured by the publication validator. Ordinary runtime assembly
+    /// only collects the union available from [`Self::uses`].
+    #[must_use]
+    pub fn tool_requirements(&self) -> Option<&ToolRequirements> {
+        match &self.uses {
+            CheckedUses::Detailed(tools) => Some(tools),
+            CheckedUses::Basic(_) => None,
+        }
     }
     #[must_use]
     pub fn into_spec(self) -> AgentSpec {

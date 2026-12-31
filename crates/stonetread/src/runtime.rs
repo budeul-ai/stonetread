@@ -172,8 +172,8 @@ impl Runtime {
         RuntimeBuilder::new()
     }
 
-    pub(crate) fn definitions(&self) -> Option<&crate::definition::Definitions> {
-        self.inner.definitions.as_deref()
+    pub(crate) fn definitions(&self) -> Option<&Arc<crate::definition::Definitions>> {
+        self.inner.definitions.as_ref()
     }
     pub(crate) fn from_inner(inner: Arc<Inner>) -> Self {
         Self { inner }

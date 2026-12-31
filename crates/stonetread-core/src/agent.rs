@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use futures::future::{BoxFuture, FutureExt};
@@ -1100,9 +1100,31 @@ pub struct ToolsetSnapshot {
     pub unavailable: bool,
 }
 
+// A provider can retain a RunStart to recheck access on a later tool call.
+// Only the in-flight assembly owns the slot, so such a clone cannot retain its data.
+type AssemblyValue = Arc<dyn std::any::Any + Send + Sync>;
+
+#[derive(Default)]
+struct AssemblySlot {
+    frozen: bool,
+    value: Option<AssemblyValue>,
+}
+
+#[doc(hidden)]
+pub struct AssemblyScope(Arc<Mutex<AssemblySlot>>);
+
+impl AssemblyScope {
+    pub fn freeze(&self) {
+        if let Ok(mut slot) = self.0.lock() {
+            slot.frozen = true;
+        }
+    }
+}
+
 /// What a resolver and a context source are told about the run that is starting.
 #[derive(Debug, Clone)]
 pub struct RunStart {
+    assembly: Weak<Mutex<AssemblySlot>>,
     invocation: Option<Arc<crate::ToolInvocation>>,
     restored_model: Option<Arc<str>>,
     scope: ExecutionScope,
@@ -1115,6 +1137,52 @@ pub struct RunStart {
 }
 
 impl RunStart {
+    #[doc(hidden)]
+    #[must_use]
+    pub fn begin_assembly(&self) -> (Self, AssemblyScope) {
+        let scope = AssemblyScope(Arc::default());
+        let mut start = self.clone();
+        start.assembly = Arc::downgrade(&scope.0);
+        (start, scope)
+    }
+
+    /// Share one immutable host value from `AgentSource::get_for_run` with the
+    /// policy, layer and toolset providers building this agent. Returns an
+    /// error outside source resolution or if the slot has already been filled.
+    /// Use this for original request details, never for a permission decision or a credential.
+    pub fn set_assembly_data<T: Send + Sync + 'static>(
+        &self,
+        value: T,
+    ) -> Result<(), ResolveError> {
+        let slot = self
+            .assembly
+            .upgrade()
+            .ok_or_else(|| ResolveError::new("outside agent assembly"))?;
+        let mut slot = slot
+            .lock()
+            .map_err(|_| ResolveError::new("assembly data unavailable"))?;
+        if slot.frozen || slot.value.is_some() {
+            return Err(ResolveError::new("assembly data is sealed"));
+        }
+        slot.value = Some(Arc::new(value));
+        Ok(())
+    }
+
+    /// Read the host value for this assembly attempt. The SDK never persists it.
+    /// Returns `None` for another type, an empty slot or a finished assembly,
+    /// including when a callback kept a clone of this start.
+    #[must_use]
+    pub fn assembly_data<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
+        self.assembly
+            .upgrade()?
+            .lock()
+            .ok()?
+            .value
+            .clone()?
+            .downcast()
+            .ok()
+    }
+
     /// The conversation ID, or `None` for an independent execution.
     #[must_use]
     pub fn conversation_id(&self) -> Option<&crate::ThreadId> {
@@ -1142,6 +1210,7 @@ impl RunStart {
             agent,
             requested_by,
             attempt,
+            assembly: Weak::new(),
             invocation: None,
             restored_model: None,
             subagent_parent: None,

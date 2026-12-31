@@ -218,8 +218,12 @@ pub struct AgentSpec {
     pub metadata: JsonObject,
 }
 
+/// Resources declared by a spec, resolved by a catalog, or observed by an
+/// assembly policy. This summary neither grants access nor records actual calls.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct AgentUses {
+// Keep the container name for formats that record Serde type names.
+#[serde(rename = "AgentUses")]
+pub struct AgentResources {
     pub model: ModelRef,
     pub tools: BTreeSet<String>,
     pub toolsets: BTreeSet<String>,
@@ -250,8 +254,8 @@ impl AgentSpec {
         Ok(spec)
     }
     #[must_use]
-    pub fn uses(&self) -> AgentUses {
-        AgentUses {
+    pub fn uses(&self) -> AgentResources {
+        AgentResources {
             model: self.model.clone(),
             connections: self
                 .toolsets

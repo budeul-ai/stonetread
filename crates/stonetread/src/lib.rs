@@ -46,12 +46,15 @@ extern crate self as stonetread;
 
 mod builder;
 pub mod definition;
+/// Transitional 0.4.x import. Use [`AgentResources`] before the next breaking release.
+pub use definition::AgentResources as AgentUses;
 #[cfg(feature = "mysql")]
 pub use definition::MysqlAgents;
 pub use definition::{
-    AgentCatalog, AgentCatalogBuilder, AgentDir, AgentLayer, AgentRead, AgentRevision, AgentSource,
-    AgentSpec, AgentSpecError, AgentStore, AgentUses, CandidateRef, CheckedAgent, MemoryAgents,
-    RunDefinition, RunDefinitionRead, StoredAgent, ToolsetRequest,
+    AgentCatalog, AgentCatalogBuilder, AgentDir, AgentLayer, AgentRead, AgentResources,
+    AgentRevision, AgentSource, AgentSpec, AgentSpecError, AgentStore, AgentValidator,
+    CandidateRef, CheckedAgent, MemoryAgents, RunDefinition, RunDefinitionRead, StoredAgent,
+    ToolRequirements, ToolSelection, ToolsetRequest,
 };
 mod hooks;
 mod observer;

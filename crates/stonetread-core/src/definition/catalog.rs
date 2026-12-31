@@ -1,5 +1,5 @@
 use super::{
-    AgentIssue, AgentSpec, AgentSpecError, AgentUses, ModelRef, SpecResult, narrow::Narrowed,
+    AgentIssue, AgentResources, AgentSpec, AgentSpecError, ModelRef, SpecResult, narrow::Narrowed,
 };
 use crate::{
     Agent, AgentBuilder, Author, ContextSource, DataMap, Instruction, IntoTool, ModelParams,
@@ -19,6 +19,34 @@ type Set = Arc<dyn Toolset>;
 type ToolsetProvider = Arc<
     dyn Fn(ToolsetRequest) -> BoxFuture<'static, Result<Option<Set>, ResolveError>> + Send + Sync,
 >;
+
+/// A set of tools declared by one source in the definition.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ToolSelection {
+    /// Exact names, including expanded tool groups and explicit `set__member` names.
+    pub tools: BTreeSet<String>,
+    /// `None` selects the full registered set. `Some(empty)` selects no members.
+    pub members: BTreeMap<String, Option<BTreeSet<String>>>,
+}
+
+/// The union and origins of the tools selected by an agent definition.
+/// This describes requirements before runtime layers and authorization.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ToolRequirements {
+    /// The same resolved resources as [`AgentCatalog::check`].
+    pub uses: AgentResources,
+    /// Tools declared directly by the agent.
+    pub defaults: ToolSelection,
+    /// Contributions by registered skill name, including preloaded skills.
+    /// Overlapping tools appear in every source that selects them.
+    pub by_skill: BTreeMap<String, ToolSelection>,
+}
+
+#[derive(Default)]
+struct Origins {
+    defaults: ToolSelection,
+    by_skill: BTreeMap<String, ToolSelection>,
+}
 
 /// Inputs to an [`AgentCatalogBuilder::toolset_provider`] callback.
 /// The host authorizes the requester before binding a connection.
@@ -401,8 +429,33 @@ impl AgentCatalog {
     }
 
     /// Resolve and validate without invoking connection or skill loaders.
-    pub fn check(&self, s: &AgentSpec) -> SpecResult<AgentUses> {
+    pub fn check(&self, s: &AgentSpec) -> SpecResult<AgentResources> {
         self.prepare(s, None).map(|(_, uses)| uses)
+    }
+
+    /// Inspect the default and per-skill tools without calling providers or loaders.
+    /// An unrestricted toolset remains a wildcard. This does not grant access to
+    /// any account or describe the tools currently exposed to a model.
+    pub fn tool_requirements(&self, spec: &AgentSpec) -> SpecResult<ToolRequirements> {
+        self.prepare_with_tools(spec, None).map(|(_, tools)| tools)
+    }
+
+    #[doc(hidden)]
+    pub fn prepare_with_tools(
+        &self,
+        s: &AgentSpec,
+        runtime: Option<(&DataMap, bool)>,
+    ) -> SpecResult<(AgentBuilder, ToolRequirements)> {
+        let mut origins = Origins::default();
+        let (builder, uses) = self.resolve(s, runtime, Some(&mut origins))?;
+        Ok((
+            builder,
+            ToolRequirements {
+                uses,
+                defaults: origins.defaults,
+                by_skill: origins.by_skill,
+            },
+        ))
     }
 
     #[doc(hidden)]
@@ -410,7 +463,16 @@ impl AgentCatalog {
         &self,
         s: &AgentSpec,
         runtime: Option<(&DataMap, bool)>,
-    ) -> SpecResult<(AgentBuilder, AgentUses)> {
+    ) -> SpecResult<(AgentBuilder, AgentResources)> {
+        self.resolve(s, runtime, None)
+    }
+
+    fn resolve(
+        &self,
+        s: &AgentSpec,
+        runtime: Option<(&DataMap, bool)>,
+        mut origins: Option<&mut Origins>,
+    ) -> SpecResult<(AgentBuilder, AgentResources)> {
         s.validate()?;
         let model = self.references(s)?;
         let ModelRef::Named { provider, name } = &model else {
@@ -436,7 +498,11 @@ impl AgentCatalog {
             b = b.tool_call_limit(name, *n);
         }
         b = self.bind_tools(s, b, &mut uses, runtime)?;
-        b = self.bind_skills(s, b, &mut uses);
+        if let Some(sources) = &mut origins {
+            sources.defaults.tools.clone_from(&uses.tools);
+            sources.defaults.members.clone_from(&uses.members);
+        }
+        b = self.bind_skills(s, b, &mut uses, origins.as_deref_mut());
         for (i, r) in s.toolsets.iter().enumerate() {
             let mixed = b.skill_sources().contains_key(r.name());
             let members = r.options().and_then(|v| v.tools.as_ref());
@@ -457,6 +523,9 @@ impl AgentCatalog {
             if let Some(members) = members {
                 for member in members {
                     let name = format!("{}__{member}", r.name());
+                    if let Some(sources) = &mut origins {
+                        sources.defaults.tools.insert(name.clone());
+                    }
                     if mixed {
                         b.default_member(name.clone());
                     }
@@ -509,7 +578,7 @@ impl AgentCatalog {
         &self,
         s: &AgentSpec,
         mut b: AgentBuilder,
-        uses: &mut AgentUses,
+        uses: &mut AgentResources,
         runtime: Option<(&DataMap, bool)>,
     ) -> SpecResult<AgentBuilder> {
         for (i, r) in s.tools.iter().enumerate() {
@@ -541,7 +610,8 @@ impl AgentCatalog {
         &self,
         s: &AgentSpec,
         mut b: AgentBuilder,
-        uses: &mut AgentUses,
+        uses: &mut AgentResources,
+        mut origins: Option<&mut Origins>,
     ) -> AgentBuilder {
         let mut candidates = BTreeSet::new();
         for r in &s.skills {
@@ -552,6 +622,16 @@ impl AgentCatalog {
             if binding.skill.is_preloaded() {
                 uses.preloaded_skills.insert(r.name().into());
             }
+            let mut source = origins.as_mut().map(|sources| {
+                let selected = sources.by_skill.entry(r.name().into()).or_default();
+                selected
+                    .tools
+                    .extend(binding.tool_names().map(str::to_owned));
+                selected
+                    .members
+                    .extend(binding.toolset_names().map(|n| (n.into(), None)));
+                selected
+            });
             for name in binding.toolset_names() {
                 uses.members.insert(name.into(), None);
             }
@@ -568,12 +648,17 @@ impl AgentCatalog {
                         || matches!(self.0.sets.get(prefix), Some(Connection::Dynamic(_))))
                 {
                     uses.toolsets.insert(prefix.into());
-                    if let Some(members) = uses
-                        .members
-                        .entry(prefix.into())
-                        .or_insert_with(|| Some(BTreeSet::new()))
+                    // Record a member only after resolving it to a source. A local
+                    // candidate may itself have a double underscore in its name.
+                    for members in std::iter::once(&mut uses.members)
+                        .chain(source.as_mut().map(|s| &mut s.members))
                     {
-                        members.insert(member.into());
+                        if let Some(names) = members
+                            .entry(prefix.into())
+                            .or_insert_with(|| Some(BTreeSet::new()))
+                        {
+                            names.insert(member.into());
+                        }
                     }
                     if let Some(src) = self.0.sources.get(prefix) {
                         if !b.skill_sources().contains_key(prefix) {
@@ -696,7 +781,7 @@ fn check_local(t: &Tool, runtime: Option<(&DataMap, bool)>) -> SpecResult<()> {
     Ok(())
 }
 
-fn validate_limits(s: &AgentSpec, uses: &AgentUses) -> SpecResult<()> {
+fn validate_limits(s: &AgentSpec, uses: &AgentResources) -> SpecResult<()> {
     for name in s.tool_call_limits.keys() {
         let remote = crate::split_toolset_tool(name)
             .is_some_and(|(prefix, _)| matches!(uses.members.get(prefix), Some(None)));

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.5
+
+- `AgentResources` is the canonical Rust name of the resource summary. `AgentUses` is a transitional re-export until the next breaking release. Fields and serialization are unchanged.
+- Validate agent definitions without starting a worker. Supply a batch of trusted candidate references to check the declared delegates without an extra lookup per candidate.
+- Inspect default and per-Skill tool requirements, including overlapping members. Listing requirements does not activate a Skill or grant access.
+- Share immutable application data during a single assembly attempt. The host still checks live authority before model and tool calls and disclosure.
+- No database migration is required.
+
 ## 0.4.4
 
 - Removed the standalone `stonetread-admin` console for Rust and Python. Hosts can build their editors with the existing catalog, validation and `AgentStore` APIs.
