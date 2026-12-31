@@ -133,7 +133,7 @@ async fn restart(store: Arc<dyn Store>, peer: Arc<dyn Store>) -> anyhow::Result<
     let (handle, offered) = original(&rt, &thread).await?;
     let (first, second) = cards(&offered);
     let run = handle.run_ref();
-    stale_cards(&rt, &run, first).await?;
+    Box::pin(stale_cards(&rt, &run, first)).await?;
     let pending = rt.questions_for(&owner()).thread(&thread).await?;
     assert_eq!(pending.items.len(), 2);
     assert!(handle.withdraw_approval(first).await?);

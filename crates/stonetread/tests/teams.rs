@@ -559,10 +559,8 @@ async fn followup_reuses_only_the_child_instance(store: Shared, clock: ClockOffs
         .find(|t| t.agent == "mail" && t.id != original.id())
         .unwrap();
     assert_eq!(next.agent_instance.as_ref().unwrap(), "analyst");
-    assert_eq!(
-        root.snapshot().await.unwrap().agent_instance.unwrap(),
-        "chief"
-    );
+    let recipient = root.snapshot().await.unwrap().agent_instance.unwrap();
+    assert_eq!(recipient, "chief");
     let followup = rt.task_handle(&thread, &next.id).await.unwrap();
     check_child_context(&followup).await;
     let key = TaskInputKey::event("checks", "event");

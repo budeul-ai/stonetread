@@ -571,7 +571,7 @@ async fn handoff_runtime(
                     },
                 )
                 .inherit_attachments(id != "plain");
-                Ok(Some(BackgroundDecision::start(task)))
+                Ok(Some(stonetread::task::BackgroundDecision::start(task)))
             }
         })
         .build()
@@ -580,7 +580,6 @@ async fn handoff_runtime(
 }
 
 async fn host_handoff_uses_only_the_launching_input(store: Shared, clock: ClockOffset) {
-    use stonetread::task::BackgroundDecision;
     let by = author();
     let desk = ThreadId::generate();
     let destination = ThreadId::generate();
