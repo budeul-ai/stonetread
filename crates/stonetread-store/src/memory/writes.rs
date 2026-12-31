@@ -162,6 +162,9 @@ pub(super) fn begin_step(
             }
             if let Some(stored) = tx.rows.run_mut(&record.run_id) {
                 stored.input_through_seq = input_through_seq;
+                if merge.is_some() {
+                    stored.request.source = None;
+                }
             }
         }
         // B1: always, with the boundary as it is after this call.

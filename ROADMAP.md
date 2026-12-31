@@ -9,7 +9,7 @@ and [API proposals](https://github.com/budeul-ai/stonetread/issues?q=is%3Aissue+
 | Question | Evidence for the next decision |
 | --- | --- |
 | Can most tools declare permissions without a custom gate? | Count declarations and gate callbacks in adopting apps. Record which checks require live identity or validated arguments. |
-| Should one request cover zero, one or several agents? | Compare retries, duplicate messages and streamed results from apps using `append`, `respond_run` and `dispatch_agui`. |
+| Should one request cover zero, one or several agents? | Compare retries, duplicate messages and streamed results from apps using `append`, `respond_run` and `agui::dispatch`. |
 | Can users recover after interruption? | Turn reports of missed events, duplicate effects or lost approvals into replay tests. |
 
 ## Propose a change

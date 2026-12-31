@@ -1,8 +1,8 @@
 use anyhow::{Context, ensure};
 use std::{env, process, time::Duration};
-use stonetread::agui::Event;
-use stonetread::prelude::*;
+use stonetread::agui::{Event, Subscribe};
 use stonetread::testing::{Pause, Reply, ScriptedProvider};
+use stonetread::{agui, prelude::*, store::MysqlStore};
 
 async fn worker(name: &str, model: ScriptedProvider) -> anyhow::Result<Runtime> {
     let url =
@@ -11,9 +11,12 @@ async fn worker(name: &str, model: ScriptedProvider) -> anyhow::Result<Runtime> 
     store.migrate().await?;
     Ok(Runtime::builder()
         .store(store)
-        .worker_name(name)
-        .lease_duration(Duration::from_secs(3))
-        .flush_interval(Duration::from_millis(50))
+        .worker(WorkerSettings {
+            name: name.to_owned(),
+            lease_duration: Duration::from_secs(3),
+            flush_interval: Duration::from_millis(50),
+            ..WorkerSettings::default()
+        })
         .agent(Agent::builder("writer").model("scripted").build()?)
         .model_provider(model)
         .build()
@@ -27,12 +30,12 @@ async fn first_pod(thread: &ThreadId) -> anyhow::Result<()> {
             .pause_after(1, Pause::new()),
     );
     let runtime = worker("handbook-first", model).await?;
-    let mut events = runtime.subscribe(thread, Subscribe::beginning()).await?;
+    let mut events = agui::subscribe(&runtime, thread, Subscribe::beginning()).await?;
     runtime
         .run(
             RunRequest::new(thread, "writer")
                 .run_id("minutes")
-                .message(Message::user("배포 회의를 정리해 줘.")),
+                .message("배포 회의를 정리해 줘."),
         )
         .await?;
     while let Some(frame) = events.next().await {
@@ -64,7 +67,7 @@ async fn main() -> anyhow::Result<()> {
     );
     let model = ScriptedProvider::new().then_text("두 번째 워커가 회의록을 마쳤습니다.");
     let runtime = worker("handbook-second", model.clone()).await?;
-    let run = runtime.run_handle(&RunRef::new(&thread, "minutes")).await?;
+    let run = runtime.run_handle(&RunRef::new(&thread, "minutes"));
     let result = tokio::time::timeout(Duration::from_secs(40), run.wait()).await??;
     ensure!(
         result.outcome == Outcome::Succeeded,

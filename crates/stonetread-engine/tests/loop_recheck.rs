@@ -223,13 +223,13 @@ async fn toolset_after(
     let resolver = TestResolver::with(vec![agent("a").toolset(toolset.clone()).build().unwrap()]);
     let h = Harness::agents(1, Parts::new(&model).resolver(resolver.clone())).await;
     let t = thread("t");
-    let asks = interrupted(&h, &t, "a").await;
+    let asks = Box::pin(interrupted(&h, &t, "a")).await;
     change(toolset);
     if let Some(agent) = resolver_then {
         resolver.set(vec![agent]);
     }
     let by = asks[0].account_owner.clone().unwrap_or_else(minsu);
-    carried(&h, &t, vec![Answer::approve(&asks[0].id)], &by).await;
+    Box::pin(carried(&h, &t, vec![Answer::approve(&asks[0].id)], &by)).await;
     (h, t, model)
 }
 

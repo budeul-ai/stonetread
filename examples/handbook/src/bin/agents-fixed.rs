@@ -1,5 +1,4 @@
-use stonetread::prelude::*;
-use stonetread::testing::ScriptedProvider;
+use stonetread::{PermissionMode, prelude::*, testing::ScriptedProvider};
 
 /// 팀별로 회의록을 공개한다.
 #[tool(approval(remember = "publish:{team}"))]
@@ -35,7 +34,7 @@ async fn main() -> stonetread::Result<()> {
         .require_declared_permissions()
         .build()
         .await?;
-    let request = RunRequest::new("meeting-42", "writer").message(Message::user("회의 결론은?"));
+    let request = RunRequest::new("meeting-42", "writer").message("회의 결론은?");
     let result = runtime.run(request).await?.wait().await?;
     assert_eq!(result.outcome, Outcome::Succeeded);
     assert!(

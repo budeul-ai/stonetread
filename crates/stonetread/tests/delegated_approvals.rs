@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use stonetread::prelude::*;
 use stonetread::testing::{Reply, ScriptedProvider};
 use stonetread::{AgentBuilder, ClockOffset, RuntimeBuilder, Store, ToolCallStatus};
+use stonetread::{CallOrigin, PendingQuestion, Remember, TaskSnapshot, TaskStatus, ToolCallId};
 use stonetread_store::testing::TestDatabase;
 
 mod support;
@@ -52,7 +53,7 @@ impl App {
             .store(store.clone())
             .clock(self.clock.clone())
             .model_provider(self.model.clone())
-            .flush_interval(Duration::from_millis(2))
+            .worker(crate::support::test_worker())
             .delegated_approvals(true)
             .agent(
                 agent("mail")
@@ -108,10 +109,8 @@ impl App {
         self.deliveries.lock().unwrap().clone()
     }
 
-    async fn task(&self, rt: &Runtime, id: &str, options: TaskOptions) -> TaskHandle {
-        rt.start_task_with(&self.thread, "mail", &self.user, id, "Send mail", options)
-            .await
-            .unwrap()
+    fn mail(&self, id: &str) -> TaskRequest {
+        TaskRequest::new(&self.thread, "mail", &self.user, id, "Send mail")
     }
 
     async fn questions(&self, rt: &Runtime) -> Vec<PendingQuestion> {

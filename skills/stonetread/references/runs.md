@@ -9,13 +9,15 @@ Keep the thread ID (shared conversation), message ID (one input), run ID (execut
 | Record conversation without an agent reply | `append(&thread, messages)` | `append(thread, messages)` |
 | Ask one agent | `run(RunRequest::new(&thread, key).message(message))` | `run(thread, key, messages=[message])` |
 | Run once without a conversation | `run(RunRequest::threadless(key).run_id(id).messages(input))` | `run(agent=key, threadless=True, run_id=id, messages=input)` |
-| Reopen a stored conversation run | `run_handle(&RunRef::new(&thread, id))` | `run_handle(thread, id)` |
-| Reopen a standalone run | `run_handle(&RunRef::threadless(id))` | `run_handle(run_id=id)` |
+| Reattach to a conversation run without reading storage | `run_handle(&RunRef::new(&thread, id))` | `run_handle(RunRef(thread, id))` |
+| Reattach to a standalone run without reading storage | `run_handle(&RunRef::threadless(id))` | `run_handle(RunRef(None, id))` |
 | Execute a defined sequence of agents | `dispatch(&thread, message, plan)` | `dispatch(thread, message, plan=plan)` |
 
 For independent agent tasks and queued background work, see [Collaboration](collaboration.md).
 
-These are async methods on the runtime. Use `.await?` in Rust and `await` in Python. For redelivered external events, use `accept_message` with an `ExternalMessage` and the same stable source and event key. For a lost response, look up the original execution before starting another one.
+`run_handle` returns immediately with `status` set to `None`. It accepts an address without checking access or existence. Verify access in the host, then call `current_status()` for that exact run or `run.progress(&by).await?` in Rust and `await run.progress(by=user)` in Python for the requester's current continuation and usage. Await the other calls in the table.
+
+For redelivered external events, use `accept_message` with an `ExternalMessage` and the same stable source and event key. For a lost response, look up the original execution before starting another one.
 
 In shared rooms the application decides who can read the room, who authored each message and which agents were addressed. Keep private long-term memory scoped to the correct tenant, room and agent instance. Do not feed private notes into the public transcript by default.
 
@@ -28,11 +30,11 @@ In shared rooms the application decides who can read the room, who authored each
 
 ## AG-UI and SSE
 
-Authorize the thread on the server and supply the authenticated actor.
+Authorize the thread on the server and supply the authenticated actor. Import `stonetread::agui` in Rust or `from stonetread import agui` in Python. Pass the running runtime first, as in `agui::respond_run(&runtime, &thread, key, &input, &actor).await?` or `await agui.respond_run(runtime, thread, key, body, by=actor)`.
 
 - Use `respond_run` to follow one POST, even without a protocol version. Match the route to `threadId` and retry with the same `runId` and body. `respond` selects this path for AG-UI 1.0 without a cursor.
 - For multiple screens following the same conversation use `respond_thread`. For a separate long-lived subscription, open it before submitting work. Resume from the last processed SSE event ID.
-- For explicit plans use `dispatch_agui` with a Rust routing function or a Python `plans` dictionary keyed by message ID. Use `receive` to accept input when the app selects responders.
+- For explicit plans use `agui::dispatch` with a Rust routing function or a Python `plans` dictionary keyed by message ID. Use `receive` to accept input when the app selects responders.
 
 An SSE response may end while the thread is waiting for input. Disconnecting a client does not cancel a run.
 

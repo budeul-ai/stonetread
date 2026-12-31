@@ -1,7 +1,6 @@
 use serde_json::json;
 use std::time::Duration;
-use stonetread::prelude::*;
-use stonetread::testing::ScriptedProvider;
+use stonetread::{prelude::*, testing::ScriptedProvider};
 
 #[derive(Default, Clone)]
 struct Mailer(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
@@ -39,7 +38,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .build()?,
         )
         .data(mailer.clone())
-        .flush_interval(Duration::from_millis(1)) // 테스트가 쓰기 주기를 오래 기다리지 않게
+        .worker(WorkerSettings {
+            flush_interval: Duration::from_millis(1), // 테스트가 쓰기 주기를 오래 기다리지 않게
+            ..WorkerSettings::default()
+        })
         .build()
         .await?;
     let thread = ThreadId::generate();
@@ -66,7 +68,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .message(Message::user("제목에 [공지]를 붙여 줘").author("user:1")),
         )
         .await?;
-    assert_eq!(waiting.status, RunStatus::Queued);
+    assert_eq!(waiting.status, Some(RunStatus::Queued));
 
     // 3. 승인하면 따로 된 run이 생기지 않는다. 돌아오는 handle은 같은 사람(user:1)이 시켜 줄에서 기다리던 그 run의 것이다.
     let resumed = runtime

@@ -907,8 +907,6 @@ async fn a_parent_that_dies_before_admitting_has_its_child_admitted_by_the_taker
         .b()
         .engine
         .run_handle(&handle.run_ref())
-        .await
-        .unwrap()
         .wait()
         .await
         .unwrap();
@@ -1018,8 +1016,6 @@ async fn a_child_whose_worker_dies_is_taken_over(backend: Backend) {
         .b()
         .engine
         .run_handle(&handle.run_ref())
-        .await
-        .unwrap()
         .wait()
         .await
         .unwrap();
@@ -1371,8 +1367,6 @@ async fn a_sub_agents_granted_call_is_checked_again_in_its_parents_conversation(
         .b()
         .engine
         .run_handle(&handle.run_ref())
-        .await
-        .unwrap()
         .wait()
         .await
         .unwrap();
@@ -1486,7 +1480,7 @@ async fn calls_past_the_limit_unknown_agents_and_empty_tasks_fail(backend: Backe
             lead(researcher_subagent()).build().unwrap(),
             researcher().build().unwrap(),
         ],
-        |setup| setup.settings(|settings| settings.max_subagents_per_step = 2),
+        |setup| setup.settings(|settings| settings.limits.max_subagents_per_step = 2),
     )
     .await
     else {
@@ -2358,7 +2352,7 @@ async fn a_child_stopped_in_the_queue_is_delivered_as_stopped(backend: Backend) 
             lead(researcher_subagent()).build().unwrap(),
             researcher().build().unwrap(),
         ],
-        |setup| setup.settings(|settings| settings.max_concurrent_runs = 1),
+        |setup| setup.settings(|settings| settings.worker.max_concurrent_runs = 1),
     )
     .await
     else {
@@ -2419,8 +2413,6 @@ async fn a_parent_that_dies_before_parking_has_its_call_parked_by_the_taker(back
         .b()
         .engine
         .run_handle(&handle.run_ref())
-        .await
-        .unwrap()
         .wait()
         .await
         .unwrap();
@@ -3042,7 +3034,7 @@ mod delegation_lifecycle {
                 lead(researcher_subagent()).build().unwrap(),
                 researcher().build().unwrap(),
             ],
-            |setup| setup.settings(|settings| settings.max_concurrent_runs = 1),
+            |setup| setup.settings(|settings| settings.worker.max_concurrent_runs = 1),
         )
         .await
         else {
@@ -3071,7 +3063,7 @@ mod delegation_lifecycle {
         h.b().tick_sweep().await;
         let call = calls_named(&h, &t, "delegate_task").await.remove(0);
         assert_eq!(call.status, ToolCallStatus::Cancelled);
-        let handle = h.b().engine.run_handle(&handle.run_ref()).await.unwrap();
+        let handle = h.b().engine.run_handle(&handle.run_ref());
         assert_eq!(handle.wait().await.unwrap().text(), "It never ran.");
         assert_eq!(h.runs(&t).await.len(), 2);
         assert_empty(&child.inner.requests());
@@ -3276,8 +3268,12 @@ async fn approval_engine(h: &Harness, parts: &Parts) -> stonetread_engine::Engin
                 .clock(h.clock.clone())
                 .delegated_approvals(true)
                 .settings(stonetread_engine::EngineSettings {
-                    lease_duration: Duration::from_hours(1),
-                    flush_interval: Duration::from_millis(2),
+                    worker: stonetread_engine::WorkerSettings {
+                        lease_duration: Duration::from_hours(1),
+                        flush_interval: Duration::from_millis(2),
+                        ..stonetread_engine::WorkerSettings::default()
+                    },
+
                     ..stonetread_engine::EngineSettings::default()
                 }),
         )

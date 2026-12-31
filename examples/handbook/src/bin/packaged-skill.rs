@@ -1,8 +1,6 @@
 use anyhow::Context;
 use serde_json::json;
-use stonetread::ToolCallStatus;
-use stonetread::prelude::*;
-use stonetread::testing::ScriptedProvider;
+use stonetread::{Remember, prelude::*, testing::ScriptedProvider};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -58,9 +56,7 @@ async fn main() -> anyhow::Result<()> {
     assert_eq!(pending.status, ToolCallStatus::AwaitingApproval);
     assert!(pending.result_seq.is_none());
     let answer = Answer::approve(&question.id).remember(Remember::Thread);
-    let resumed = runtime
-        .answer_run(&run.run_ref(), [answer], &Author::user("lee"))
-        .await?;
+    let resumed = run.answer([answer], &Author::user("lee")).await?;
     let result = resumed.wait().await?;
     let recorded = run.tool_call(id).await?.context("승인한 원 호출 누락")?;
     assert_eq!(recorded.effect, ToolEffect::ReadOnly);

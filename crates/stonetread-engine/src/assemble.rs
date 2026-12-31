@@ -541,6 +541,38 @@ async fn resolve(
     start: &RunStart,
     snapshot: Option<&AgentSnapshot>,
 ) -> Result<Agent, Exit> {
+    // Fixed, sourced and custom agents must all pass through this boundary,
+    // including tool-only, approval and takeover attempts.
+    let (scoped, _scope) = start.begin_assembly(parts.agent_policy.clone());
+    let agent = resolve_agent(parts, &scoped, snapshot).await?;
+    if parts.agent_policy.is_none() {
+        return Ok(agent);
+    }
+    // Only an opted-in policy needs to hold the agent and summaries across an await.
+    Box::pin(async move {
+        AssertUnwindSafe(scoped.authorize_agent(&agent, &parts.models))
+            .catch_unwind()
+            .await
+            .map_err(|_| setup_failed("agent policy panicked".into()))?
+            .map_err(|error| resolution_failure(start, &error))?;
+        Ok(agent)
+    })
+    .await
+}
+
+fn resolution_failure(start: &RunStart, error: &stonetread_core::ResolveError) -> Exit {
+    if error.is_not_found() {
+        Exit::Failed(Error::new(ErrorCode::AgentNotFound, error.message()))
+    } else {
+        Exit::Failed(Error::agent_setup_failed(start.agent(), error.message()))
+    }
+}
+
+async fn resolve_agent(
+    parts: &LoopParts,
+    start: &RunStart,
+    snapshot: Option<&AgentSnapshot>,
+) -> Result<Agent, Exit> {
     let key = start.agent();
     if let Some(agent) = parts.agents.get(key) {
         return Ok(agent.clone());
@@ -575,14 +607,7 @@ async fn resolve(
             .map_err(setup_failed)?;
             Ok(agent)
         }
-        Ok(Err(error)) if error.is_not_found() => Err(Exit::Failed(Error::new(
-            ErrorCode::AgentNotFound,
-            error.message(),
-        ))),
-        Ok(Err(error)) => Err(Exit::Failed(Error::agent_setup_failed(
-            key,
-            error.message(),
-        ))),
+        Ok(Err(error)) => Err(resolution_failure(start, &error)),
         Err(_) => Err(Exit::Failed(Error::agent_setup_failed(
             key,
             "the resolver panicked",

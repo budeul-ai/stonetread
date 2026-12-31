@@ -9,6 +9,7 @@ use stonetread::model::{ModelError, ModelRequest, ModelStream, ModelToolContext}
 use stonetread::prelude::*;
 use stonetread::testing::{Pause, Reply, ScriptedProvider};
 use stonetread::{ClockOffset, ModelProvider, ModelSpec};
+use stonetread::{Compaction, ContextPolicy, Outcome, RunStart, TaskStatus, callbacks::BoxFuture};
 use stonetread::{Store, Toolset, ToolsetCall, ToolsetCallError, ToolsetListing, ToolsetOutput};
 use stonetread_store::testing::TestDatabase;
 
@@ -104,7 +105,7 @@ async fn team_links(store: impl Store + 'static) {
     let model = inventory_script(pause.clone());
     let rt = Runtime::builder()
         .store(store)
-        .flush_interval(Duration::from_millis(2))
+        .worker(crate::support::test_worker())
         .model_provider(Recorder {
             script: model.clone(),
             starts: Arc::clone(&observations),
@@ -140,10 +141,8 @@ async fn team_links(store: impl Store + 'static) {
             .unwrap();
         assert_eq!(task.wait().await.unwrap().outcome, Outcome::Succeeded);
     }
-    let root = rt
-        .start_task(&thread, "desk", &by, "visit", "Find a book.")
-        .await
-        .unwrap();
+    let request = TaskRequest::new(&thread, "desk", &by, "visit", "Find a book.");
+    let root = rt.start_task(request).await.unwrap();
     pause.entered().await;
     while root.snapshot().await.unwrap().status != TaskStatus::Waiting {
         tokio::time::sleep(Duration::from_millis(5)).await;
@@ -242,7 +241,13 @@ async fn taking_over_the_same_task_preserves_the_provider_link() {
     let old = host().await;
     let room = ThreadId::generate();
     let original = old
-        .start_task(&room, "desk", &Author::user("sam"), "key", "Check stock")
+        .start_task(TaskRequest::new(
+            &room,
+            "desk",
+            &Author::user("sam"),
+            "key",
+            "Check stock",
+        ))
         .await
         .unwrap();
     let id = original.id().to_owned();
@@ -324,8 +329,8 @@ async fn parallel_runs_and_approval_continuations_keep_their_own_start() {
         .await
         .unwrap();
     let q = standalone.wait().await.unwrap().pending_questions.remove(0);
-    let next = rt
-        .answer_run(&standalone.run_ref(), [Answer::approve(&q.id)], &editor)
+    let next = standalone
+        .answer([Answer::approve(&q.id)], &editor)
         .await
         .unwrap();
     assert_eq!(next.wait().await.unwrap().text(), "private");

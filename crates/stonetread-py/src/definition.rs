@@ -1,6 +1,6 @@
 //! Python objects wrap the same validated Rust values used for execution.
 use crate::{
-    agent::{PyAgent, PyRecentRuns, PySkill, PySkillToolset, remote_toolset},
+    agent::{PyAgent, PyRecentRuns, PySkill, remote_toolset, skill_binding},
     bridge::{self, Hook},
     convert, errors,
     hooks::ContextAdapter,
@@ -15,9 +15,11 @@ use pyo3::{
 };
 use std::sync::Arc;
 use stonetread::{
-    AgentCatalog, AgentDir, AgentKey, AgentLayer, AgentRead, AgentSource, AgentSpec,
-    AgentSpecError, CandidateRef, CheckedAgent, ResolveError, RunDefinition, RunDefinitionRead,
-    RunStart, Runtime, RuntimeBuilder, StoredAgent,
+    AgentCatalog, AgentKey, AgentSpec, ResolveError, RunStart, Runtime, RuntimeBuilder,
+    definition::{
+        AgentDir, AgentLayer, AgentRead, AgentSource, AgentSpecError, AgentValidator, CandidateRef,
+        CheckedAgent, RunDefinition, RunDefinitionRead, StoredAgent,
+    },
 };
 
 mod stores;
@@ -71,6 +73,10 @@ impl PySpec {
         self.0.key.as_str()
     }
     #[getter]
+    fn background_agent(&self) -> Option<&str> {
+        self.0.background_agent.as_ref().map(AgentKey::as_str)
+    }
+    #[getter]
     fn instructions(&self) -> &str {
         &self.0.instructions
     }
@@ -81,12 +87,13 @@ impl PySpec {
     fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         convert::serialized(py, &self.0)
     }
-    fn uses<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        convert::serialized(py, &self.0.uses())
+    /// Inspect the declared names and untrusted account selectors.
+    fn declared_resources<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        convert::serialized(py, &self.0.declared_resources())
     }
 }
 
-#[pyclass(frozen, module = "stonetread", name = "StoredAgent")]
+#[pyclass(frozen, module = "stonetread.definition", name = "StoredAgent")]
 struct PyStored(StoredAgent);
 #[pymethods]
 impl PyStored {
@@ -115,7 +122,7 @@ fn stored(py: Python<'_>, value: StoredAgent) -> PyResult<Bound<'_, PyAny>> {
 fn optional(py: Python<'_>, value: Option<StoredAgent>) -> PyResult<Bound<'_, PyAny>> {
     value.map_or_else(|| Ok(py.None().into_bound(py)), |row| stored(py, row))
 }
-#[pyclass(frozen, module = "stonetread", name = "CheckedAgent")]
+#[pyclass(frozen, module = "stonetread.definition", name = "CheckedAgent")]
 struct PyChecked(CheckedAgent);
 #[pymethods]
 impl PyChecked {
@@ -123,8 +130,13 @@ impl PyChecked {
     fn spec(&self) -> PySpec {
         PySpec(self.0.spec().clone())
     }
-    fn uses<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        convert::serialized(py, self.0.uses())
+    /// Resources resolved during publication.
+    fn resources<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        convert::serialized(py, self.0.resources())
+    }
+    /// Default and skill-specific tools recorded by the publication validator.
+    fn tool_requirements<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        convert::serialized(py, self.0.tool_requirements())
     }
 }
 
@@ -136,23 +148,100 @@ pub(crate) fn lookup_agent(py: Python<'_>, rt: Runtime, key: String) -> PyResult
     )
 }
 
-pub(crate) fn check_agent<'py>(
-    py: Python<'py>,
-    rt: Runtime,
-    spec: &PySpec,
-) -> PyResult<Bound<'py, PyAny>> {
-    let spec = spec.0.clone();
+fn checked(
+    py: Python<'_>,
+    result: Result<CheckedAgent, AgentSpecError>,
+) -> PyResult<Bound<'_, PyAny>> {
+    let checked = result.map_err(|e| issues(py, &e))?;
+    Ok(Bound::new(py, PyChecked(checked))?.into_any())
+}
+
+/// Validate drafts using the same definition settings as the execution worker.
+#[pyclass(frozen, module = "stonetread.definition", name = "AgentValidator")]
+pub(crate) struct PyValidator {
+    validator: AgentValidator,
+    // Preflight hooks belong to the validator. Live workers own their own hooks.
+    hooks: Option<Handed>,
+}
+
+impl PyValidator {
+    pub(crate) fn running(py: Python<'_>, rt: &Runtime) -> PyResult<Self> {
+        let validator = rt.validator().map_err(|e| issues(py, &e))?;
+        Ok(Self {
+            validator,
+            hooks: None,
+        })
+    }
+}
+
+#[pymethods]
+impl PyValidator {
+    /// Validate one draft. An explicit sequence supplies all direct dynamic delegates.
+    #[pyo3(signature = (spec, *, candidates=None))]
+    fn check<'py>(
+        slf: Py<Self>,
+        py: Python<'py>,
+        spec: &PySpec,
+        candidates: Option<Vec<Candidate>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let spec = spec.0.clone();
+        // A preflight source runs on the caller's loop even after the
+        // Runtime used to configure this validator has gone out of scope.
+        let home = slf
+            .get()
+            .hooks
+            .as_ref()
+            .map(|_| bridge::HomeLoop::current(py).map(Arc::new))
+            .transpose()?;
+        errors::coroutine(
+            py,
+            async move {
+                let validator = &slf.get().validator;
+                let future = async {
+                    match candidates {
+                        Some(rows) => {
+                            validator
+                                .check_with_candidates(spec, candidate_refs(rows))
+                                .await
+                        }
+                        None => validator.check(spec).await,
+                    }
+                };
+                Ok(match home {
+                    Some(home) => bridge::CALLER_LOOP.scope(home, future).await,
+                    None => future.await,
+                })
+            },
+            checked,
+        )
+    }
+
+    fn __traverse__(&self, visit: pyo3::gc::PyVisit<'_>) -> Result<(), pyo3::PyTraverseError> {
+        if let Some(hooks) = &self.hooks {
+            hooks.traverse(visit)?;
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn preflight(
+    py: Python<'_>,
+    builder: RuntimeBuilder,
+    handed: Handed,
+) -> PyResult<Bound<'_, PyAny>> {
     errors::awaitable(
         py,
-        async move { Ok(rt.check_agent(spec).await) },
-        |py, result| {
-            let checked = result.map_err(|e| issues(py, &e))?;
-            Ok(Bound::new(py, PyChecked(checked))?.into_any())
+        async move {
+            Ok(PyValidator {
+                validator: builder.build_validator().await?,
+                hooks: Some(handed),
+            })
         },
+        |py, validator| Ok(Bound::new(py, validator)?.into_any()),
     )
 }
 
-#[pyclass(frozen, module = "stonetread", name = "AgentDir")]
+#[pyclass(frozen, module = "stonetread.definition", name = "AgentDir")]
 struct PyDir(AgentDir);
 #[pymethods]
 impl PyDir {
@@ -216,6 +305,16 @@ struct Candidate {
     description: Option<String>,
 }
 
+fn candidate_refs(rows: Vec<Candidate>) -> Vec<CandidateRef> {
+    rows.into_iter()
+        .map(|row| CandidateRef {
+            key: row.key.into(),
+            revision: row.revision,
+            description: row.description,
+        })
+        .collect()
+}
+
 fn run_definition(value: &Bound<'_, PyAny>) -> PyResult<Option<RunDefinition>> {
     if value.is_none() {
         return Ok(None);
@@ -224,16 +323,7 @@ fn run_definition(value: &Bound<'_, PyAny>) -> PyResult<Option<RunDefinition>> {
     let candidates = value
         .getattr("candidates")?
         .extract::<Option<Vec<Candidate>>>()?
-        .map(|items| {
-            items
-                .into_iter()
-                .map(|r| CandidateRef {
-                    key: r.key.into(),
-                    revision: r.revision,
-                    description: r.description,
-                })
-                .collect()
-        });
+        .map(candidate_refs);
     Ok(Some(RunDefinition { agent, candidates }))
 }
 impl AgentSource for Source {
@@ -292,50 +382,42 @@ struct PyAgentCatalog(AgentCatalog);
 #[pymethods]
 impl PyAgentCatalog {
     #[new]
-    #[pyo3(signature=(*,tools=None,toolsets=None,skills=None,skill_tools=None,models=None,toolset_providers=None))]
+    #[allow(clippy::too_many_arguments)] // Keyword-only registrations mirror the public catalog builder.
+    #[pyo3(signature=(*,tools=None,toolsets=None,skills=None,skill_only=None,models=None,toolset_providers=None,background_agents=None))]
     fn new(
         py: Python<'_>,
         tools: Option<&Bound<'_, PyAny>>,
         toolsets: Option<&Bound<'_, PyAny>>,
         skills: Option<&Bound<'_, PyAny>>,
-        skill_tools: Option<&Bound<'_, PyAny>>,
+        skill_only: Option<&Bound<'_, PyAny>>,
         models: Option<&Bound<'_, PyDict>>,
         toolset_providers: Option<&Bound<'_, PyDict>>,
+        background_agents: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         let mut catalog = AgentCatalog::builder();
+        if let Some(agents) = background_agents {
+            for key in convert::strings(agents, "background_agents")? {
+                catalog = catalog.background_agent(key);
+            }
+        }
         if let Some(tools) = tools {
             for item in tools.try_iter()? {
                 catalog = catalog.tool(tool_from_py(&item?)?);
             }
         }
-        if let Some(items) = skill_tools {
-            for item in items.try_iter()? {
-                let item = item?;
-                catalog = if item.is_instance_of::<PyTool>() {
-                    catalog.skill_tool(tool_from_py(&item)?)
-                } else {
-                    catalog.skill_toolset_source(remote_toolset(&item)?)
-                };
+        if let Some(names) = skill_only {
+            for name in convert::strings(names, "skill_only")? {
+                catalog = catalog.skill_only(name);
             }
         }
         if let Some(items) = skills {
             for item in items.try_iter()? {
-                let item = item?;
-                catalog = if let Ok(binding) = item.cast::<PySkillToolset>() {
-                    catalog.skill_toolset(binding.get().binding.clone())
-                } else {
-                    catalog.skill(item.cast::<PySkill>()?.get().skill.clone())
-                };
+                catalog = catalog.skill(skill_binding(&item?)?);
             }
         }
         if let Some(items) = toolsets {
             for item in items.try_iter()? {
-                let item = item?;
-                catalog = if let Ok(binding) = item.cast::<PySkillToolset>() {
-                    catalog.skill_toolset(binding.get().binding.clone())
-                } else {
-                    catalog.toolset(remote_toolset(&item)?)
-                };
+                catalog = catalog.toolset(remote_toolset(&item?)?);
             }
         }
         if let Some(models) = models {
@@ -388,14 +470,27 @@ impl PyAgentCatalog {
         }
         catalog.build().map(Self).map_err(|e| issues(py, &e))
     }
+    /// Inspect typed registration metadata without calling a provider. Filter by caller before publishing.
     fn inventory<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        convert::to_py(py, &self.0.inventory())
+        convert::serialized(py, &self.0.inventory())
     }
     fn check<'py>(&self, py: Python<'py>, spec: &PySpec) -> PyResult<Bound<'py, PyAny>> {
         convert::serialized(py, &self.0.check(&spec.0).map_err(|e| issues(py, &e))?)
     }
+    /// Resolve tool origins without activating skills or opening connections.
+    fn tool_requirements<'py>(
+        &self,
+        py: Python<'py>,
+        spec: &PySpec,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let plan = self
+            .0
+            .tool_requirements(&spec.0)
+            .map_err(|e| issues(py, &e))?;
+        convert::serialized(py, &plan)
+    }
     #[pyo3(signature=(spec,start,layer=None))]
-    fn assemble<'py>(
+    fn assemble_for_resolver<'py>(
         &self,
         py: Python<'py>,
         spec: &PySpec,
@@ -424,7 +519,7 @@ impl PyAgentCatalog {
         let team = if team.is_none() {
             None
         } else {
-            Some(stonetread::TeamLink {
+            Some(stonetread::task::TeamLink {
                 thread: team.getattr("thread_id")?.extract::<String>()?.into(),
                 root: team.getattr("root_id")?.extract()?,
                 task: team.getattr("task_id")?.extract()?,
@@ -459,7 +554,7 @@ impl PyAgentCatalog {
             py,
             bridge::CALLER_LOOP.scope(home, async move {
                 let builder = catalog
-                    .assemble(&spec, &start)
+                    .assemble_for_resolver(&spec, &start)
                     .await
                     .map_err(stonetread::Error::from)?;
                 Ok(layer.apply(builder).build()?)
@@ -492,6 +587,12 @@ fn layer_from_py(obj: &Bound<'_, PyAny>) -> PyResult<AgentLayer> {
                 hook: Hook::method_or_callable(&item, "before_run", "context_source")?,
             })
         };
+    }
+    if let Some(key) = obj
+        .getattr("background_agent")?
+        .extract::<Option<String>>()?
+    {
+        layer = layer.background_agent(key);
     }
     if let Some(model) = obj.getattr("model")?.extract::<Option<String>>()? {
         layer = layer.model(model);
@@ -526,9 +627,9 @@ pub(crate) fn bind(
                 })
             }
         }
-        "agent_layer" => {
+        "source_layer" => {
             let hook = handed.hook(Hook::new(value)?);
-            b.agent_layer(move |start, row| {
+            b.source_layer(move |start, row| {
                 let hook = hook.clone();
                 async move {
                     bridge::call_python(
@@ -542,7 +643,7 @@ pub(crate) fn bind(
                         |_, result| {
                             result.and_then(|v| layer_from_py(&v)).map_err(|_| {
                                 ResolveError::new(
-                                    "agent_layer failed or returned an invalid AgentLayer",
+                                    "source_layer failed or returned an invalid AgentLayer",
                                 )
                             })
                         },
@@ -554,7 +655,7 @@ pub(crate) fn bind(
         }
         "agent_policy" => {
             let hook = handed.hook(Hook::new(value)?);
-            b.agent_policy(move |start, uses| {
+            b.agent_policy(move |start, resources| {
                 let hook = hook.clone();
                 async move {
                     bridge::call_python(
@@ -564,7 +665,7 @@ pub(crate) fn bind(
                                 py,
                                 [
                                     convert::run_start_to_py(py, &start)?,
-                                    convert::serialized(py, &uses)?,
+                                    convert::serialized(py, &resources)?,
                                 ],
                             )
                         },
@@ -632,6 +733,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PySpec>()?;
     m.add_class::<PyStored>()?;
     m.add_class::<PyChecked>()?;
+    m.add_class::<PyValidator>()?;
     m.add_class::<PyDir>()?;
     m.add_class::<PyAgents>()?;
     m.add_class::<PyAgentCatalog>()?;

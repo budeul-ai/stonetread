@@ -6,8 +6,23 @@ from dataclasses import replace
 
 import pytest
 from stonetread import (
-    Agent, Answer, ClientToolResult, Collaboration, DispatchPlan, InvalidArgumentError,
-    MemoryStore, Message, RunNotFoundError, Runtime, ThreadDeletedError, ToolOutcomeUnknown, tool,
+    WorkerSettings,
+    Agent,
+    Answer,
+    ClientToolResult,
+    Collaboration,
+    MemoryStore,
+    Message,
+    RunRef,
+    Runtime,
+    tool,
+)
+from stonetread.dispatch import DispatchPlan
+from stonetread.errors import (
+    InvalidArgumentError,
+    RunNotFoundError,
+    ThreadDeletedError,
+    ToolOutcomeUnknown,
 )
 from stonetread.testing import Call, Reply, ScriptedProvider, Text
 
@@ -32,7 +47,7 @@ async def test_task_results_follow_approval_and_survive_restart() -> None:
     def host() -> Runtime:
         return Runtime(
             store=store, agents=[Agent("shelf", model="scripted", tools=[stage], collaboration=Collaboration())],
-            model_providers=[model], delegated_approvals=True, flush_interval=0.002,
+            model_providers=[model], delegated_approvals=True, worker=WorkerSettings(flush_interval=0.002),
         )
 
     async with asyncio.timeout(30), host() as rt:
@@ -71,7 +86,7 @@ async def test_task_results_follow_approval_and_survive_restart() -> None:
 
     async with asyncio.timeout(30), host() as rt:
         ref = pointer.run
-        original = await rt.run_handle(ref.thread_id, ref.run_id, root_run_id=ref.root_run_id)
+        original = rt.run_handle(ref)
         await rt.archive_thread("library")
         saved = await pointer.resolve(original, by=owner)
         assert saved and saved.content == "private-bin"
@@ -143,7 +158,7 @@ async def test_dispatch_peers_are_not_continuation_ancestors() -> None:
                                 plan=DispatchPlan.start("shelf").then_on_success("desk"))
         a, b = (await job.wait()).steps
         assert a.run_id and b.run_id
-        links = await (await rt.run_handle("library", a.run_id)).relations()
+        links = await rt.run_handle(RunRef("library", a.run_id)).relations()
         assert links.dispatch_id(a.run_id) == "hold"
         assert set(links.downstream([b.run_id])) == {a.run_id, b.run_id}
         assert links.ancestors(b.run_id) == [b.run_id]

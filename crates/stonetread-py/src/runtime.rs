@@ -13,8 +13,8 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyDict, PyInt, PyList, PyString};
 use stonetread::agui;
 use stonetread::{
-    Author, GrantQuery, NewGrant, Received, RunHandle, RunRef, RunRequest, RunSummaryQuery,
-    Runtime, RuntimeBuilder, Subscribe, ThreadId,
+    Author, GrantQuery, NewGrant, RunHandle, RunRequest, RunSummaryQuery, Runtime, RuntimeBuilder,
+    TaskRequest, ThreadId, agui::Received, agui::Subscribe,
 };
 
 use crate::agent::PyAgent;
@@ -29,25 +29,26 @@ use crate::store::{PyMemoryStore, PyMysqlStore};
 use crate::stream::{
     Opening, ResponseSubscription, RunTextSubscription, TaskSubscription, WatchSubscription,
 };
+use crate::tasks::background;
 use crate::tool::PyData;
 
 // ---- durable plans ----
 
-#[pyclass(frozen, module = "stonetread", name = "DispatchHandle")]
+#[pyclass(frozen, module = "stonetread.dispatch", name = "DispatchHandle")]
 struct PyDispatchHandle {
-    inner: stonetread::DispatchHandle,
+    inner: stonetread::dispatch::DispatchHandle,
 }
 
 fn dispatch_handle_to_py(
     py: Python<'_>,
-    inner: stonetread::DispatchHandle,
+    inner: stonetread::dispatch::DispatchHandle,
 ) -> PyResult<Bound<'_, PyAny>> {
     Ok(Bound::new(py, PyDispatchHandle { inner })?.into_any())
 }
 
 fn snapshot_to_py(
     py: Python<'_>,
-    snapshot: stonetread::DispatchSnapshot,
+    snapshot: stonetread::dispatch::DispatchSnapshot,
 ) -> PyResult<Bound<'_, PyAny>> {
     let steps = PyList::empty(py);
     for step in snapshot.steps {
@@ -86,14 +87,17 @@ fn snapshot_to_py(
         .build("DispatchSnapshot")
 }
 
-fn dispatch_plan(py: Python<'_>, plan: &Bound<'_, PyAny>) -> PyResult<stonetread::DispatchPlan> {
+fn dispatch_plan(
+    py: Python<'_>,
+    plan: &Bound<'_, PyAny>,
+) -> PyResult<stonetread::dispatch::DispatchPlan> {
     let agents: Vec<String> = plan.getattr("agents")?.extract()?;
     let offers = plan.getattr("offers")?;
     let mut result = None;
     for (index, agent) in agents.into_iter().enumerate() {
         let mut step = match result {
-            None => stonetread::DispatchPlan::start(agent),
-            Some(previous) => stonetread::DispatchPlan::then_on_success(previous, agent),
+            None => stonetread::dispatch::DispatchPlan::start(agent),
+            Some(previous) => stonetread::dispatch::DispatchPlan::then_on_success(previous, agent),
         };
         if index < offers.len()? {
             let offer = offers.get_item(index)?;
@@ -136,7 +140,7 @@ impl PyDispatchHandle {
 
 // ---- RunHandle ----
 
-/// A run that exists. The run goes on whether this is kept or not.
+/// A run address. A reattached handle defers its first read until use.
 #[pyclass(frozen, module = "stonetread", name = "RunHandle")]
 pub(crate) struct PyRunHandle {
     pub(crate) handle: RunHandle,
@@ -168,16 +172,132 @@ impl PyRunHandle {
         self.handle.run_id.as_str()
     }
 
-    /// The run's status when the handle was made.
+    /// Status at admission or progress lookup. A handle built from a reference has no snapshot.
     #[getter]
-    fn status(&self) -> &'static str {
-        convert::run_status(self.handle.status)
+    fn status(&self) -> Option<&'static str> {
+        self.handle.status.map(convert::run_status)
     }
 
     /// The run, by its thread and id.
     #[getter]
     fn run_ref<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         convert::run_ref_to_py(py, &self.handle.run_ref())
+    }
+
+    /// Read the caller's private roots launched from this run into this thread.
+    #[pyo3(signature = (thread, *, by))]
+    fn launched_tasks<'py>(
+        &self,
+        py: Python<'py>,
+        thread: &str,
+        by: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let handle = self.handle.clone();
+        let thread = thread_id(thread);
+        let by = author(by, "by")?;
+        errors::coroutine(
+            py,
+            async move { Ok(handle.launched_tasks(&thread, &by).await?) },
+            |py, tasks| {
+                let list = PyList::empty(py);
+                for task in tasks {
+                    list.append(crate::tasks::handle_to_py(py, task)?)?;
+                }
+                Ok(list.into_any())
+            },
+        )
+    }
+
+    /// Read the caller's effective run, current continuation and committed usage.
+    #[pyo3(signature = (*, by))]
+    fn progress<'py>(
+        &self,
+        py: Python<'py>,
+        by: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let handle = self.handle.clone();
+        let by = author(by, "by")?;
+        errors::coroutine(
+            py,
+            async move { Ok(handle.progress(&by).await?) },
+            |py, progress| {
+                Record::new(py)
+                    .set("origin", convert::run_ref_to_py(py, &progress.origin)?)?
+                    .set("agent", progress.agent.as_str())?
+                    .set("current", handle_to_py(py, progress.current)?)?
+                    .set("usage", convert::usage_to_py(py, &progress.usage)?)?
+                    .build("RunProgress")
+            },
+        )
+    }
+
+    /// Answer only questions belonging to this exact run and scope.
+    #[pyo3(signature = (answers, *, by))]
+    fn answer<'py>(
+        &self,
+        py: Python<'py>,
+        answers: &Bound<'py, PyAny>,
+        by: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let handle = self.handle.clone();
+        let answers = answer_batch(answers)?;
+        let by = author(by, "by")?;
+        errors::coroutine(
+            py,
+            async move { Ok(handle.answer(answers, &by).await?) },
+            handle_to_py,
+        )
+    }
+
+    /// Submit a decision once, preserving the original caller, run and question.
+    #[pyo3(signature = (answers, *, by, request_id))]
+    fn answer_once<'py>(
+        &self,
+        py: Python<'py>,
+        answers: &Bound<'py, PyAny>,
+        by: &Bound<'py, PyAny>,
+        request_id: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let handle = self.handle.clone();
+        let answers = answer_batch(answers)?;
+        let by = author(by, "by")?;
+        errors::coroutine(
+            py,
+            async move {
+                handle.answer_once(&request_id, answers, &by).await?;
+                Ok(())
+            },
+            errors::none,
+        )
+    }
+
+    /// Stop this run and close pending questions and tool calls.
+    fn cancel<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let handle = self.handle.clone();
+        errors::coroutine(py, async move { Ok(handle.cancel().await?) }, errors::none)
+    }
+
+    /// Read this standalone journal, including private input and tool outputs.
+    fn messages<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let handle = self.handle.clone();
+        errors::coroutine(
+            py,
+            async move { Ok(handle.messages().await?) },
+            stored_messages_to_py,
+        )
+    }
+
+    /// Return the plan owning this run or its continuation, if any.
+    fn dispatch<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let handle = self.handle.clone();
+        errors::coroutine(
+            py,
+            async move { Ok(handle.dispatch().await?) },
+            |py, job| match job {
+                Some(inner) => dispatch_handle_to_py(py, inner),
+                None => Ok(py.None().into_bound(py)),
+            },
+        )
     }
 
     /// Load the continuation and dispatch graph for this authorized scope.
@@ -228,7 +348,7 @@ impl PyRunHandle {
         )
     }
 
-    /// The run's status now, read from the store (`status` is the one when the handle was made).
+    /// Read the exact stored run's status, without following continuations.
     fn current_status<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let handle = self.handle.clone();
         errors::coroutine(
@@ -254,7 +374,7 @@ impl PyRunHandle {
             "RunHandle(thread_id={}, run_id={}, status={})",
             self.thread_id().into_pyobject(py)?.repr()?,
             PyString::new(py, self.handle.run_id.as_str()).repr()?,
-            PyString::new(py, self.status()).repr()?
+            self.status().into_pyobject(py)?.repr()?
         ))
     }
 }
@@ -263,7 +383,10 @@ impl PyRunHandle {
 
 enum StoreChoice {
     Memory(stonetread::MemoryStore),
-    Mysql(String, Arc<tokio::sync::OnceCell<stonetread::MysqlStore>>),
+    Mysql(
+        String,
+        Arc<tokio::sync::OnceCell<stonetread::store::MysqlStore>>,
+    ),
 }
 
 fn count(value: &Bound<'_, PyAny>, what: &str) -> PyResult<u32> {
@@ -311,6 +434,89 @@ fn store_choice(value: &Bound<'_, PyAny>) -> PyResult<StoreChoice> {
     )))
 }
 
+/// Omitted fields keep the Rust defaults. Conversion preserves explicit zero.
+fn worker_settings(value: &Bound<'_, PyAny>) -> PyResult<stonetread::WorkerSettings> {
+    let mut settings = stonetread::WorkerSettings::default();
+    let name = value.getattr("name")?;
+    if !name.is_none() {
+        settings.name = convert::name(&name, "worker.name")?;
+    }
+    for (key, field) in [
+        ("lease_duration", &mut settings.lease_duration),
+        ("flush_interval", &mut settings.flush_interval),
+        ("store_write_timeout", &mut settings.store_write_timeout),
+        ("shutdown_timeout", &mut settings.shutdown_timeout),
+        ("observer_retry_for", &mut settings.observer_retry_for),
+    ] {
+        let v = value.getattr(key)?;
+        if !v.is_none() {
+            *field = convert::duration(&v, &format!("worker.{key}"))?;
+        }
+    }
+    let retry = value.getattr("store_retry_for")?;
+    if !retry.is_none() {
+        settings.store_retry_for = Some(convert::duration(&retry, "worker.store_retry_for")?);
+    }
+    for (key, field) in [
+        ("max_concurrent_runs", &mut settings.max_concurrent_runs),
+        ("max_attempts", &mut settings.max_attempts),
+    ] {
+        let v = value.getattr(key)?;
+        if !v.is_none() {
+            *field = count(&v, &format!("worker.{key}"))?;
+        }
+    }
+    Ok(settings)
+}
+
+fn execution_limits(value: &Bound<'_, PyAny>) -> PyResult<stonetread::ExecutionLimits> {
+    let mut limits = stonetread::ExecutionLimits::default();
+    for (key, field) in [
+        ("hook_timeout", &mut limits.hook_timeout),
+        ("tool_timeout", &mut limits.tool_timeout),
+        ("operation_timeout", &mut limits.operation_timeout),
+        ("question_timeout", &mut limits.question_timeout),
+    ] {
+        let v = value.getattr(key)?;
+        if !v.is_none() {
+            *field = Some(convert::duration(&v, &format!("limits.{key}"))?);
+        }
+    }
+    for (key, field) in [
+        ("client_tool_timeout", &mut limits.client_tool_timeout),
+        ("subagent_timeout", &mut limits.subagent_timeout),
+    ] {
+        let v = value.getattr(key)?;
+        if !v.is_none() {
+            *field = convert::duration(&v, &format!("limits.{key}"))?;
+        }
+    }
+    let tools = value.getattr("max_parallel_tools")?;
+    if !tools.is_none() {
+        limits.max_parallel_tools = Some(count(&tools, "limits.max_parallel_tools")? as usize);
+    }
+    let tasks = value.getattr("max_subagents_per_step")?;
+    if !tasks.is_none() {
+        limits.max_subagents_per_step = count(&tasks, "limits.max_subagents_per_step")? as usize;
+    }
+    let calls = value.getattr("operation_max_model_calls")?;
+    if !calls.is_none() {
+        limits.operation_max_model_calls = Some(count(&calls, "limits.operation_max_model_calls")?);
+    }
+    let tokens = value.getattr("operation_max_tokens")?;
+    if !tokens.is_none() {
+        if tokens.is_instance_of::<PyBool>() || !tokens.is_instance_of::<PyInt>() {
+            return Err(PyTypeError::new_err(
+                "limits.operation_max_tokens expects an integer",
+            ));
+        }
+        limits.operation_max_tokens = Some(tokens.extract::<u64>().map_err(|_| {
+            errors::invalid_argument(tokens.py(), "limits.operation_max_tokens must fit u64")
+        })?);
+    }
+    Ok(limits)
+}
+
 /// Apply a setting that needs no Python references after startup.
 fn apply_setting(
     mut builder: RuntimeBuilder,
@@ -336,15 +542,8 @@ fn apply_setting(
             })?;
             builder.output_speed(speed.get().value)
         }
-        "lease_duration" => builder.lease_duration(convert::duration(value, key)?),
-        "flush_interval" => builder.flush_interval(convert::duration(value, key)?),
-        "subagent_timeout" => builder.subagent_timeout(convert::duration(value, key)?),
-        "max_subagents_per_step" => builder.max_subagents_per_step(count(value, key)? as usize),
-        "client_tool_timeout" => builder.client_tool_timeout(convert::duration(value, key)?),
-        "question_timeout" => builder.question_timeout(convert::duration(value, key)?),
-        "observer_retry_for" => builder.observer_retry_for(convert::duration(value, key)?),
-        "store_retry_for" => builder.store_retry_for(convert::duration(value, key)?),
-        "store_write_timeout" => builder.store_write_timeout(convert::duration(value, key)?),
+        "worker" => builder.worker(worker_settings(value)?),
+        "limits" => builder.limits(execution_limits(value)?),
         "delegated_approvals" => builder.delegated_approvals(value.extract()?),
         "require_declared_permissions" => {
             if value.extract::<bool>()? {
@@ -353,29 +552,12 @@ fn apply_setting(
                 builder
             }
         }
-        "hook_timeout" => builder.hook_timeout(convert::duration(value, key)?),
-        "tool_timeout" => builder.tool_timeout(convert::duration(value, key)?),
-        "max_parallel_tools" => builder.max_parallel_tools(count(value, key)? as usize),
-        "operation_timeout" => builder.operation_timeout(convert::duration(value, key)?),
-        "operation_max_model_calls" => builder.operation_max_model_calls(count(value, key)?),
-        "operation_max_tokens" => {
-            if value.is_instance_of::<PyBool>() {
-                return Err(PyTypeError::new_err(
-                    "operation_max_tokens expects an integer",
-                ));
-            }
-            builder.operation_max_tokens(value.extract::<u64>()?)
-        }
         "retired_observers" => {
             for name in convert::strings(value, key)? {
                 builder = builder.retire_observer(name);
             }
             builder
         }
-        "shutdown_timeout" => builder.shutdown_timeout(convert::duration(value, key)?),
-        "worker_name" => builder.worker_name(convert::name(value, "worker_name")?),
-        "max_concurrent_runs" => builder.max_concurrent_runs(count(value, key)?),
-        "max_attempts" => builder.max_attempts(count(value, key)?),
         other => {
             return Err(PyTypeError::new_err(format!(
                 "Runtime() got an unexpected setting {other:?}"
@@ -390,6 +572,15 @@ fn task_leads(
     value: &Bound<'_, PyAny>,
     handed: &mut Handed,
 ) -> PyResult<RuntimeBuilder> {
+    if key == "background_task_policy" {
+        let hook = handed.policy_hook(
+            value,
+            key,
+            "(request) -> BackgroundStart, BackgroundAccess or None",
+        )?;
+        return Ok(builder
+            .background_task_policy(move |request| background::authorize(hook.clone(), request)));
+    }
     if key == "task_lead_policy" {
         let hook =
             handed.policy_hook(value, key, "(thread, agent, by) -> Collaboration or None")?;
@@ -408,27 +599,6 @@ fn task_leads(
         builder = builder.task_lead(key, policy.get().value.clone());
     }
     Ok(builder)
-}
-
-fn task_options(
-    skills: &Bound<'_, PyAny>,
-    task_timeout: Option<&Bound<'_, PyAny>>,
-    subtree_limits: Option<&Bound<'_, PyDict>>,
-) -> PyResult<stonetread::TaskOptions> {
-    let mut options = stonetread::TaskOptions::new().skills(convert::strings(skills, "skills")?);
-    if let Some(timeout) = convert::opt_duration(task_timeout, "task_timeout")? {
-        options = options.task_timeout(timeout);
-    }
-    if let Some(limits) = subtree_limits {
-        for (agent, policy) in limits.copy()?.iter() {
-            let policy = policy.cast::<crate::tasks::PyCollaboration>()?;
-            options = options.subtree_limits(
-                convert::name(&agent, "subtree agent")?,
-                policy.get().value.clone(),
-            );
-        }
-    }
-    Ok(options)
 }
 
 fn observers(
@@ -519,7 +689,9 @@ fn builder_from(
                 }
                 builder
             }
-            "task_leads" | "task_lead_policy" => task_leads(builder, &key, &value, &mut handed)?,
+            "task_leads" | "task_lead_policy" | "background_task_policy" => {
+                task_leads(builder, &key, &value, &mut handed)?
+            }
             "agents" => {
                 let mut builder = builder;
                 for agent in value.try_iter()? {
@@ -534,7 +706,7 @@ fn builder_from(
                 }
                 builder
             }
-            "catalog" | "agent_source" | "agent_layer" | "agent_policy" => {
+            "catalog" | "agent_source" | "source_layer" | "agent_policy" => {
                 crate::definition::bind(builder, &key, &value, &mut handed)?
             }
             "agent_resolver" => builder.agent_resolver(ResolverAdapter {
@@ -573,6 +745,17 @@ fn builder_from(
         };
     }
     Ok((builder, store, handed))
+}
+
+#[pyfunction]
+fn build_validator<'py>(
+    py: Python<'py>,
+    config: &Bound<'py, PyDict>,
+    runtime: &Bound<'py, PyAny>,
+    claim: u64,
+) -> PyResult<Bound<'py, PyAny>> {
+    let (builder, _, handed) = builder_from(config, runtime, LoopClaim(claim))?;
+    crate::definition::preflight(py, builder, handed)
 }
 
 /// Builds the facade `Runtime` from the settings (`MysqlStore` connects here) and returns the
@@ -623,6 +806,13 @@ impl Handed {
             objects: Vec::new(),
             claim,
         }
+    }
+
+    pub(crate) fn traverse(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        for object in &self.objects {
+            visit.call(&**object)?;
+        }
+        Ok(())
     }
 
     fn policy_hook(
@@ -792,8 +982,9 @@ fn agui_options(
     skills: &Bound<'_, PyAny>,
     output_speed: Option<&PyOutputSpeed>,
     starts_after: Option<String>,
-) -> PyResult<stonetread::AguiRunOptions> {
-    let mut options = stonetread::AguiRunOptions::new().skills(convert::strings(skills, "skills")?);
+) -> PyResult<stonetread::agui::AguiRunOptions> {
+    let mut options =
+        stonetread::agui::AguiRunOptions::new().skills(convert::strings(skills, "skills")?);
     if let Some(speed) = output_speed {
         options = options.output_speed(speed.value);
     }
@@ -818,33 +1009,39 @@ fn cursor_sequence(cursor: &Bound<'_, PyAny>, field: &str) -> PyResult<u64> {
     })
 }
 
-fn output_cursor(py: Python<'_>, cursor: &Bound<'_, PyAny>) -> PyResult<stonetread::OutputCursor> {
+fn output_cursor(
+    py: Python<'_>,
+    cursor: &Bound<'_, PyAny>,
+) -> PyResult<stonetread::output::OutputCursor> {
     if !cursor.is_instance(&convert::record_class(py, "OutputCursor")?)? {
         return Err(PyTypeError::new_err(
             "cursor must be an OutputCursor or None",
         ));
     }
-    Ok(stonetread::OutputCursor {
+    Ok(stonetread::output::OutputCursor {
         thread_id: ThreadId::from(cursor.getattr("thread_id")?.extract::<String>()?),
         after_seq: cursor_sequence(cursor, "after_seq")?,
         through_seq: cursor_sequence(cursor, "through_seq")?,
     })
 }
 
-fn run_text_cursor(cursor: &Bound<'_, PyAny>) -> PyResult<stonetread::RunTextCursor> {
+fn run_text_cursor(cursor: &Bound<'_, PyAny>) -> PyResult<stonetread::agui::RunTextCursor> {
     if !cursor.is_instance(&convert::record_class(cursor.py(), "RunTextCursor")?)? {
         return Err(PyTypeError::new_err(
             "after must be a RunTextCursor or None",
         ));
     }
-    Ok(stonetread::RunTextCursor {
+    Ok(stonetread::agui::RunTextCursor {
         thread_id: ThreadId::from(cursor.getattr("thread_id")?.extract::<String>()?),
         run_id: stonetread::RunId::from(cursor.getattr("run_id")?.extract::<String>()?),
         seq: cursor_sequence(cursor, "seq")?,
     })
 }
 
-fn output_page_to_py(py: Python<'_>, page: stonetread::OutputPage) -> PyResult<Bound<'_, PyAny>> {
+fn output_page_to_py(
+    py: Python<'_>,
+    page: stonetread::output::OutputPage,
+) -> PyResult<Bound<'_, PyAny>> {
     let messages = PyList::empty(py);
     for message in page.messages {
         messages.append(
@@ -904,20 +1101,15 @@ fn client_tools_from(py: Python<'_>, tools: &Bound<'_, PyAny>) -> PyResult<Vec<a
     Ok(specs)
 }
 
-enum AnswerTarget {
-    Thread(ThreadId),
-    Run(RunRef),
-}
-
-fn answer_batch(
-    thread: &Bound<'_, PyAny>,
-    answers: &Bound<'_, PyAny>,
-) -> PyResult<(AnswerTarget, Vec<stonetread::Answer>)> {
-    let target = if let Ok(id) = thread.cast::<PyString>() {
-        AnswerTarget::Thread(thread_id(id.to_str()?))
-    } else {
-        AnswerTarget::Run(run_ref_of(thread)?)
-    };
+fn answer_batch(answers: &Bound<'_, PyAny>) -> PyResult<Vec<stonetread::Answer>> {
+    if answers.is_instance_of::<PyAnswer>()
+        || answers.is_instance_of::<PyString>()
+        || answers.is_instance_of::<PyBytes>()
+    {
+        return Err(PyTypeError::new_err(
+            "answers is a list: write [Answer.approve(..)]",
+        ));
+    }
     let mut list = Vec::new();
     for answer in answers.try_iter()? {
         let answer = answer?;
@@ -929,20 +1121,7 @@ fn answer_batch(
         })?;
         list.push(answer.get().value.clone());
     }
-    Ok((target, list))
-}
-
-fn run_ref_of(run: &Bound<'_, PyAny>) -> PyResult<RunRef> {
-    if let Ok(handle) = run.cast::<PyRunHandle>() {
-        return Ok(handle.get().handle.run_ref());
-    }
-    if run.is_instance(&convert::record_class(run.py(), "RunRef")?)? {
-        return convert::run_ref_from_py(run);
-    }
-    Err(PyTypeError::new_err(format!(
-        "run is a RunHandle or a RunRef(thread_id, run_id), not {}",
-        type_name(run)
-    )))
+    Ok(list)
 }
 
 /// Where a subscription starts (`after` and `beginning` are checked by the Python class).
@@ -961,13 +1140,10 @@ impl NativeRuntime {
         crate::definition::lookup_agent(py, self.rt(py)?, key)
     }
 
-    fn check_agent<'py>(
-        &self,
-        py: Python<'py>,
-        spec: &crate::definition::PySpec,
-    ) -> PyResult<Bound<'py, PyAny>> {
-        crate::definition::check_agent(py, self.rt(py)?, spec)
+    fn validator(&self, py: Python<'_>) -> PyResult<crate::definition::PyValidator> {
+        crate::definition::PyValidator::running(py, &self.rt(py)?)
     }
+
     /// Stops the engine at once, without waiting for its runs (a Runtime collected without
     /// `shutdown()`). Nothing awaits.
     #[pyo3(name = "_close_now")]
@@ -1081,12 +1257,12 @@ impl NativeRuntime {
             py,
             async move {
                 match stream {
-                    Stream::Auto => runtime.respond(&thread, agent, &input, &by, after).await,
-                    Stream::Run => runtime.respond_run(&thread, agent, &input, &by).await,
+                    Stream::Auto => {
+                        agui::respond(&runtime, &thread, agent, &input, &by, after).await
+                    }
+                    Stream::Run => agui::respond_run(&runtime, &thread, agent, &input, &by).await,
                     Stream::Thread => {
-                        runtime
-                            .respond_thread(&thread, agent, &input, &by, after)
-                            .await
+                        agui::respond_thread(&runtime, &thread, agent, &input, &by, after).await
                     }
                 }
                 .map_err(Into::into)
@@ -1117,9 +1293,10 @@ impl NativeRuntime {
         errors::awaitable(
             py,
             async move {
-                Ok(runtime
-                    .respond_with(&thread, agent, &input, &by, after, options)
-                    .await?)
+                Ok(
+                    agui::respond_with(&runtime, &thread, agent, &input, &by, after, options)
+                        .await?,
+                )
             },
             |py, stream| Ok(Bound::new(py, ResponseSubscription::new(stream))?.into_any()),
         )
@@ -1138,7 +1315,7 @@ impl NativeRuntime {
         let runtime = self.rt(py)?;
         errors::awaitable(
             py,
-            async move { Ok(runtime.receive(&thread, &input, &by).await?) },
+            async move { Ok(agui::receive(&runtime, &thread, &input, &by).await?) },
             received_to_py,
         )
     }
@@ -1157,7 +1334,7 @@ impl NativeRuntime {
         let runtime = self.rt(py)?;
         errors::awaitable(
             py,
-            async move { Ok(runtime.accept_agui(&thread, agent, &input, &by).await?) },
+            async move { Ok(agui::accept(&runtime, &thread, agent, &input, &by).await?) },
             errors::none,
         )
     }
@@ -1182,11 +1359,7 @@ impl NativeRuntime {
         let runtime = self.rt(py)?;
         errors::awaitable(
             py,
-            async move {
-                Ok(runtime
-                    .accept_agui_with(&thread, agent, &input, &by, options)
-                    .await?)
-            },
+            async move { Ok(agui::accept_with(&runtime, &thread, agent, &input, &by, options).await?) },
             |py, ids| Ok(PyList::new(py, ids.iter().map(stonetread::RunId::as_str))?.into_any()),
         )
     }
@@ -1247,62 +1420,16 @@ impl NativeRuntime {
     }
 
     #[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)] // Named Python options.
-    #[pyo3(signature = (thread, agent, instruction, by, request_id, *, inherit_context, publish_result, reply_to, refuse_questions, reuse_thread_grants, skills, task_timeout=None, subtree_limits=None))]
+    #[pyo3(signature = (thread, agent, instruction, by, request_id, reply_to, *, inherit_context, publish_result, refuse_questions, reuse_thread_grants, skills, task_timeout=None, subtree_limits=None))]
     fn start_task<'py>(
         &self,
         py: Python<'py>,
         thread: &str,
         agent: String,
-        #[pyo3(from_py_with = convert::text_arg)] instruction: String,
+        instruction: &Bound<'py, PyAny>,
         by: &Bound<'py, PyAny>,
-        request_id: String,
-        inherit_context: bool,
-        publish_result: bool,
+        request_id: Option<&str>,
         #[pyo3(from_py_with = convert::numeric)] reply_to: Option<u64>,
-        refuse_questions: bool,
-        reuse_thread_grants: bool,
-        skills: &Bound<'py, PyAny>,
-        task_timeout: Option<&Bound<'py, PyAny>>,
-        subtree_limits: Option<&Bound<'py, PyDict>>,
-    ) -> PyResult<Bound<'py, PyAny>> {
-        let mut options = task_options(skills, task_timeout, subtree_limits)?
-            .inherit_context(inherit_context)
-            .publish_result(publish_result)
-            .refuse_questions(refuse_questions)
-            .reuse_thread_grants(reuse_thread_grants);
-        if let Some(seq) = reply_to {
-            options = options.reply_to(seq);
-        }
-        let thread = thread_id(thread);
-        let by = author(by, "by")?;
-        let runtime = self.rt(py)?;
-        errors::awaitable(
-            py,
-            async move {
-                Ok(runtime
-                    .start_task_with(
-                        &thread,
-                        agent.as_str(),
-                        &by,
-                        &request_id,
-                        &instruction,
-                        options,
-                    )
-                    .await?)
-            },
-            crate::tasks::handle_to_py,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)] // Named Python options.
-    #[pyo3(signature = (thread, agent, message, by, *, inherit_context, publish_result, refuse_questions, reuse_thread_grants, skills, task_timeout=None, subtree_limits=None))]
-    fn start_task_for_message<'py>(
-        &self,
-        py: Python<'py>,
-        thread: &str,
-        agent: String,
-        message: &Bound<'py, PyAny>,
-        by: &Bound<'py, PyAny>,
         inherit_context: bool,
         publish_result: bool,
         refuse_questions: bool,
@@ -1311,22 +1438,33 @@ impl NativeRuntime {
         task_timeout: Option<&Bound<'py, PyAny>>,
         subtree_limits: Option<&Bound<'py, PyDict>>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let options = task_options(skills, task_timeout, subtree_limits)?
+        let thread = thread_id(thread);
+        let by = author(by, "by")?;
+        let mut task = if instruction.is_instance_of::<PyString>() {
+            let key = request_id.ok_or_else(|| {
+                PyTypeError::new_err("start_task() requires request_id for a private instruction")
+            })?;
+            TaskRequest::new(&thread, agent, &by, key, &convert::text_arg(instruction)?)
+        } else {
+            if request_id.is_some() || reply_to.is_some() {
+                return Err(PyTypeError::new_err(
+                    "a Message supplies its own ID; omit request_id and reply_to",
+                ));
+            }
+            TaskRequest::for_message(&thread, agent, &by, convert::message_from_py(instruction)?)
+        };
+        if let Some(seq) = reply_to {
+            task = task.reply_to(seq);
+        }
+        let task = background::with_limits(task, skills, task_timeout, subtree_limits)?
             .inherit_context(inherit_context)
             .publish_result(publish_result)
             .refuse_questions(refuse_questions)
             .reuse_thread_grants(reuse_thread_grants);
-        let thread = thread_id(thread);
-        let by = author(by, "by")?;
-        let input = convert::message_from_py(message)?;
         let runtime = self.rt(py)?;
         errors::awaitable(
             py,
-            async move {
-                Ok(runtime
-                    .start_task_for_message(&thread, agent, &by, input, options)
-                    .await?)
-            },
+            async move { Ok(runtime.start_task(task).await?) },
             crate::tasks::handle_to_py,
         )
     }
@@ -1473,23 +1611,6 @@ impl NativeRuntime {
         )
     }
 
-    fn dispatch_for_run<'py>(
-        &self,
-        py: Python<'py>,
-        run: &Bound<'py, PyAny>,
-    ) -> PyResult<Bound<'py, PyAny>> {
-        let run = run_ref_of(run)?;
-        let runtime = self.rt(py)?;
-        errors::awaitable(
-            py,
-            async move { Ok(runtime.dispatch_for_run(&run).await?) },
-            |py, job| match job {
-                Some(inner) => dispatch_handle_to_py(py, inner),
-                None => Ok(py.None().into_bound(py)),
-            },
-        )
-    }
-
     fn dispatch_agui<'py>(
         &self,
         py: Python<'py>,
@@ -1509,9 +1630,10 @@ impl NativeRuntime {
         errors::awaitable(
             py,
             async move {
-                Ok(runtime
-                    .dispatch_agui(&thread, &body, &by, |m, _| routes.remove(m.id.as_str()))
-                    .await?)
+                Ok(agui::dispatch(&runtime, &thread, &body, &by, |m, _| {
+                    routes.remove(m.id.as_str())
+                })
+                .await?)
             },
             |py, handles| {
                 let result = PyList::empty(py);
@@ -1625,21 +1747,17 @@ impl NativeRuntime {
     fn answer<'py>(
         &self,
         py: Python<'py>,
-        thread: &Bound<'py, PyAny>,
+        thread: &str,
         answers: &Bound<'py, PyAny>,
         by: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let (target, list) = answer_batch(thread, answers)?;
+        let thread = thread_id(thread);
+        let list = answer_batch(answers)?;
         let by = author(by, "by")?;
         let runtime = self.rt(py)?;
         errors::awaitable(
             py,
-            async move {
-                Ok(match target {
-                    AnswerTarget::Thread(thread) => runtime.answer(&thread, list, &by).await?,
-                    AnswerTarget::Run(run) => runtime.answer_run(&run, list, &by).await?,
-                })
-            },
+            async move { Ok(runtime.answer(&thread, list, &by).await?) },
             handle_to_py,
         )
     }
@@ -1647,27 +1765,19 @@ impl NativeRuntime {
     fn answer_once<'py>(
         &self,
         py: Python<'py>,
-        thread: &Bound<'py, PyAny>,
+        thread: &str,
         answers: &Bound<'py, PyAny>,
         by: &Bound<'py, PyAny>,
         request_id: String,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let (target, list) = answer_batch(thread, answers)?;
+        let thread = thread_id(thread);
+        let list = answer_batch(answers)?;
         let by = author(by, "by")?;
         let runtime = self.rt(py)?;
         errors::awaitable(
             py,
             async move {
-                match target {
-                    AnswerTarget::Thread(thread) => {
-                        runtime.answer_once(&thread, &request_id, list, &by).await?;
-                    }
-                    AnswerTarget::Run(run) => {
-                        runtime
-                            .answer_run_once(&run, &request_id, list, &by)
-                            .await?;
-                    }
-                }
+                runtime.answer_once(&thread, &request_id, list, &by).await?;
                 Ok(())
             },
             errors::none,
@@ -1693,31 +1803,13 @@ impl NativeRuntime {
         )
     }
 
-    fn cancel<'py>(&self, py: Python<'py>, run: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
-        let run = run_ref_of(run)?;
-        let runtime = self.rt(py)?;
-        errors::awaitable(
-            py,
-            async move { Ok(runtime.cancel(&run).await?) },
-            errors::none,
-        )
-    }
-
-    #[pyo3(signature = (thread, run_id, root_run_id))]
     fn run_handle<'py>(
         &self,
         py: Python<'py>,
-        thread: Option<&str>,
-        run_id: &str,
-        root_run_id: Option<&str>,
+        run: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let run = convert::run_ref(thread, run_id, root_run_id)?;
-        let runtime = self.rt(py)?;
-        errors::awaitable(
-            py,
-            async move { Ok(runtime.run_handle(&run).await?) },
-            handle_to_py,
-        )
+        let run = convert::run_ref_from_py(run)?;
+        handle_to_py(py, self.rt(py)?.run_handle(&run))
     }
 
     fn cancel_foreground<'py>(&self, py: Python<'py>, thread: &str) -> PyResult<Bound<'py, PyAny>> {
@@ -1789,7 +1881,7 @@ impl NativeRuntime {
         let runtime = self.rt(py)?;
         errors::awaitable(
             py,
-            async move { Ok(runtime.run_snapshot(&thread, &id).await?) },
+            async move { Ok(agui::run_snapshot(&runtime, &thread, &id).await?) },
             |py, view| convert::serialized(py, &view),
         )
     }
@@ -1799,7 +1891,7 @@ impl NativeRuntime {
         let runtime = self.rt(py)?;
         errors::awaitable(
             py,
-            async move { Ok(runtime.snapshot(&thread).await?) },
+            async move { Ok(agui::snapshot(&runtime, &thread).await?) },
             |py, snapshot| convert::serialized(py, &snapshot),
         )
     }
@@ -1844,23 +1936,6 @@ impl NativeRuntime {
         )
     }
 
-    fn task_usage<'py>(
-        &self,
-        py: Python<'py>,
-        thread: &str,
-        task_id: String,
-        by: &Bound<'py, PyAny>,
-    ) -> PyResult<Bound<'py, PyAny>> {
-        let thread = thread_id(thread);
-        let by = author(by, "by")?;
-        let runtime = self.rt(py)?;
-        errors::awaitable(
-            py,
-            async move { Ok(runtime.task_usage(&thread, &task_id, &by).await?) },
-            convert::task_usage_to_py,
-        )
-    }
-
     fn thread_activity<'py>(&self, py: Python<'py>, thread: &str) -> PyResult<Bound<'py, PyAny>> {
         let thread = thread_id(thread);
         let runtime = self.rt(py)?;
@@ -1875,20 +1950,6 @@ impl NativeRuntime {
                     .set("subagents_pending", state.subagents_pending)?
                     .build("ThreadActivity")
             },
-        )
-    }
-
-    fn run_messages<'py>(
-        &self,
-        py: Python<'py>,
-        run: &Bound<'py, PyAny>,
-    ) -> PyResult<Bound<'py, PyAny>> {
-        let run = run_ref_of(run)?;
-        let runtime = self.rt(py)?;
-        errors::awaitable(
-            py,
-            async move { Ok(runtime.run_messages(&run).await?) },
-            stored_messages_to_py,
         )
     }
 
@@ -2124,10 +2185,14 @@ impl NativeRuntime {
 }
 
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add("MAX_OUTPUT_PAGE_SCAN", stonetread::MAX_OUTPUT_PAGE_SCAN)?;
+    m.add(
+        "MAX_OUTPUT_PAGE_SCAN",
+        stonetread::output::MAX_OUTPUT_PAGE_SCAN,
+    )?;
     m.add_class::<PyDispatchHandle>()?;
     m.add_class::<PyRunHandle>()?;
     m.add_class::<NativeRuntime>()?;
+    m.add_function(wrap_pyfunction!(build_validator, m)?)?;
     m.add_function(wrap_pyfunction!(start, m)?)?;
     Ok(())
 }

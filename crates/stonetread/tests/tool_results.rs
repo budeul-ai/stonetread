@@ -8,8 +8,13 @@ use std::{
     },
     time::Duration,
 };
+use stonetread::agui;
 use stonetread::prelude::*;
 use stonetread::testing::{Pause, Reply, ScriptedProvider, ScriptedToolset};
+use stonetread::{
+    ClientToolResult, RunRelations, StoredMessage, TaskStatus, ToolEffect, ToolOutcomeReason,
+    ToolResultRef, dispatch::DispatchPlan, task::TaskToolOutcome,
+};
 use stonetread::{IntoStore, Role, RunsOn, ToolCallStatus};
 use stonetread_store::testing::TestDatabase;
 
@@ -37,7 +42,10 @@ fn host(
     Runtime::builder()
         .store(store.clone())
         .model_provider(model.clone())
-        .flush_interval(Duration::from_millis(2))
+        .worker(stonetread::WorkerSettings {
+            flush_interval: Duration::from_millis(2),
+            ..stonetread::WorkerSettings::default()
+        })
         .delegated_approvals(true)
         .agent(
             Agent::builder("desk")
@@ -86,7 +94,9 @@ async fn restart(
     let thread = ThreadId::generate();
     let owner = Author::user("desk-user");
     let task = rt
-        .start_task(&thread, "desk", &owner, "batch", "Reserve")
+        .start_task(TaskRequest::new(
+            &thread, "desk", &owner, "batch", "Reserve",
+        ))
         .await?;
     let pending = tokio::time::timeout(Duration::from_secs(15), task.wait_for_questions(&owner))
         .await??
@@ -173,13 +183,11 @@ async fn check_recovered(
     encoded: &str,
 ) -> anyhow::Result<()> {
     let old: ToolResultRef = serde_json::from_str(encoded)?;
-    let original = restored.run_handle(&old.run).await?;
-    let carrier = restored
-        .run_handle(&RunRef::new(
-            &old.run.scope,
-            old.result_run_id.clone().unwrap(),
-        ))
-        .await?;
+    let original = restored.run_handle(&old.run);
+    let carrier = restored.run_handle(&RunRef::new(
+        &old.run.scope,
+        old.result_run_id.clone().unwrap(),
+    ));
     assert!(carrier.tool_call(&yes.tool_call_id).await?.is_none());
     assert!(old.resolve(&carrier, Some(owner)).await?.is_none());
     let exact = old.resolve(&original, Some(owner)).await?.unwrap();
@@ -257,7 +265,13 @@ async fn unknown_is_not_a_successful_response() -> anyhow::Result<()> {
         .await?;
     let owner = Author::user("desk-user");
     let task = rt
-        .start_task(&ThreadId::generate(), "desk", &owner, "lost", "Notify")
+        .start_task(TaskRequest::new(
+            ThreadId::generate(),
+            "desk",
+            &owner,
+            "lost",
+            "Notify",
+        ))
         .await?;
     task.wait().await?;
     let entry = task.tool_outcomes(&owner).await?.remove(0);
@@ -271,7 +285,7 @@ async fn unknown_is_not_a_successful_response() -> anyhow::Result<()> {
         Some(stonetread::ToolTarget::new("library", "north")?)
     );
     let address = RunRef::standalone_child(task.snapshot().await?.instance_id, entry.run_id);
-    let run = rt.run_handle(&address).await?;
+    let run = rt.run_handle(&address);
     let metadata = run.tool_call(&entry.tool_call_id).await?.unwrap();
     assert_eq!(metadata.reason, entry.reason);
     assert!(
@@ -405,7 +419,7 @@ async fn toolset_membership_is_pinned_and_a_second_task_cannot_claim_the_call() 
     let owner = Author::user("staff");
     let thread = ThreadId::generate();
     let first = rt
-        .start_task(&thread, "desk", &owner, "one", "Find")
+        .start_task(TaskRequest::new(&thread, "desk", &owner, "one", "Find"))
         .await?;
     first.wait().await?;
     let entry = first.tool_outcomes(&owner).await?.remove(0);
@@ -419,7 +433,7 @@ async fn toolset_membership_is_pinned_and_a_second_task_cannot_claim_the_call() 
     assert!(!format!("{sent:?}").contains("private-account"));
     assert_eq!(sent.connection.unwrap().id(), "private-account");
     let second = rt
-        .start_task(&thread, "desk", &owner, "two", "Other")
+        .start_task(TaskRequest::new(&thread, "desk", &owner, "two", "Other"))
         .await?;
     second.wait().await?;
     assert!(second.tool_dispatch(&owner, &entry).await.is_err());
@@ -491,9 +505,8 @@ async fn a_reused_journal_does_not_give_the_followup_access_to_the_earlier_call(
         .await?;
     let thread = ThreadId::generate();
     let owner = Author::user("staff");
-    let root = rt
-        .start_task(&thread, "lead", &owner, "batch", "Find the copy twice")
-        .await?;
+    let request = TaskRequest::new(&thread, "lead", &owner, "batch", "Find the copy twice");
+    let root = rt.start_task(request).await?;
     tokio::time::timeout(Duration::from_secs(15), hold.entered()).await?;
     let first = rt
         .tasks(&thread)
@@ -652,7 +665,7 @@ async fn changed_source_or_unrelated_turn_never_resolves_a_saved_pointer() -> an
         .await?
         .wait()
         .await?;
-    let public = rt.run_snapshot(&thread, &first.run_id).await?;
+    let public = agui::run_snapshot(&rt, &thread, &first.run_id).await?;
     assert_redacted(&serde_json::to_string(&public)?);
     let call = public.tool_calls[0].tool_call_id.clone();
     let result = first.tool_result(&call, Some(&owner)).await?.unwrap();
@@ -681,7 +694,10 @@ async fn changed_source_or_unrelated_turn_never_resolves_a_saved_pointer() -> an
         saved.resolve(&first, Some(&owner)).await?.unwrap().content,
         OUTPUT
     );
-    assert_eq!(rt.run_snapshot(&thread, &first.run_id).await?, public);
+    assert_eq!(
+        agui::run_snapshot(&rt, &thread, &first.run_id).await?,
+        public
+    );
     rt.delete_thread(&thread).await?;
     assert!(!matches!(
         saved.resolve(&first, Some(&owner)).await,

@@ -1,6 +1,7 @@
 import asyncio
 
 from stonetread import (
+    agui,
     Agent,
     Compaction,
     ContextPolicy,
@@ -40,7 +41,7 @@ async def main() -> None:
 
         assert len(model.requests) == 2
         assert any("첫 네 안건의 검토가 끝났습니다." in m.text for m in model.requests[1].messages)
-        assert len((await runtime.snapshot("meeting-42"))["messages"]) == 17
+        assert len((await agui.snapshot(runtime, "meeting-42"))["messages"]) == 17
         (summary,) = await runtime.run_summaries(threads=["meeting-42"])
         assert summary.request.startswith("…") and summary.request.endswith("배포 담당자는?")
         assert summary.response.endswith("…")

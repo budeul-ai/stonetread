@@ -27,7 +27,10 @@ fn builder() -> EngineBuilder {
 
 fn named(name: &str) -> EngineSettings {
     EngineSettings {
-        worker_name: name.to_owned(),
+        worker: stonetread_engine::WorkerSettings {
+            name: name.to_owned(),
+            ..stonetread_engine::WorkerSettings::default()
+        },
         ..EngineSettings::default()
     }
 }
@@ -79,10 +82,10 @@ async fn two_observers_with_one_name_are_refused() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn settings_refuse_a_zero_duration_and_a_lease_shorter_than_three_cycles() {
     let changes: [fn(&mut EngineSettings); 4] = [
-        |settings| settings.flush_interval = Duration::ZERO,
-        |settings| settings.lease_duration = settings.flush_interval * 2,
-        |settings| settings.max_attempts = 0,
-        |settings| settings.max_concurrent_runs = 0,
+        |settings| settings.worker.flush_interval = Duration::ZERO,
+        |settings| settings.worker.lease_duration = settings.worker.flush_interval * 2,
+        |settings| settings.worker.max_attempts = 0,
+        |settings| settings.worker.max_concurrent_runs = 0,
     ];
     for change in changes {
         let mut settings = EngineSettings::default();

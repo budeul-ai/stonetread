@@ -3,16 +3,7 @@
 import asyncio
 import sys
 
-from stonetread import (
-    Agent,
-    Answer,
-    Approval,
-    MemoryStore,
-    Message,
-    Runtime,
-    ToolContext,
-    tool,
-)
+from stonetread import Agent, Answer, Approval, MemoryStore, Message, Runtime, ToolContext, tool
 from stonetread.testing import Call, ScriptedProvider, Text
 
 
@@ -54,7 +45,7 @@ async def main(approve: bool) -> None:
             if approve
             else Answer.reject(question.id)
         )
-        resumed = await runtime.answer(run, [answer], by=actor)
+        resumed = await run.answer([answer], by=actor)
         assert (await resumed.wait()).outcome == "succeeded"
         grants = await runtime.grants()
         assert notes == ([("garden", "Water basil")] if approve else [])

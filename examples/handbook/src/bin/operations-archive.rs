@@ -1,5 +1,5 @@
-use stonetread::prelude::*;
 use stonetread::testing::{Pause, Reply, ScriptedProvider};
+use stonetread::{agui, prelude::*};
 
 #[tokio::main]
 async fn main() -> stonetread::Result<()> {
@@ -14,7 +14,7 @@ async fn main() -> stonetread::Result<()> {
         .await?;
     let thread = ThreadId::parse("ops-archive")?;
     let run = runtime
-        .run(RunRequest::new(&thread, "writer").message(Message::user("회의를 마무리해 줘.")))
+        .run(RunRequest::new(&thread, "writer").message("회의를 마무리해 줘."))
         .await?;
     pause.entered().await;
     runtime.archive_thread(&thread).await?;
@@ -26,11 +26,11 @@ async fn main() -> stonetread::Result<()> {
         .unwrap_err();
     assert_eq!(error.code(), ErrorCode::ThreadArchived);
     println!("{}", error.code());
-    let mut watch = runtime.watch([&thread]).await?;
+    let mut watch = agui::watch(&runtime, [&thread]).await?;
     runtime.delete_thread(&thread).await?;
     let update = watch.next().await.expect("삭제 알림")?;
     assert!(update.deleted && update.thread_id == thread);
-    let error = runtime.snapshot(&thread).await.unwrap_err();
+    let error = agui::snapshot(&runtime, &thread).await.unwrap_err();
     assert_eq!(error.code(), ErrorCode::ThreadDeleted);
     println!("{}", error.code());
     runtime.shutdown().await;

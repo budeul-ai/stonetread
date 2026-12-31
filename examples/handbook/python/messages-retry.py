@@ -1,6 +1,6 @@
 import asyncio
 
-from stonetread import Agent, MemoryStore, Message, Runtime
+from stonetread import Agent, MemoryStore, Message, Runtime, agui
 from stonetread.testing import ScriptedProvider
 
 
@@ -15,7 +15,7 @@ async def main() -> None:
         await runtime.append("meeting-42", [note])
         await runtime.append("meeting-42", [note])
         saved = await runtime.stored_messages("meeting-42")
-        screen = await runtime.snapshot("meeting-42")
+        screen = await agui.snapshot(runtime, "meeting-42")
         assert len(saved) == 1 and saved[0].id == "note-7"
         assert len(screen["messages"]) == 1
         print(f"{saved[0].id} → {saved[0].text}")

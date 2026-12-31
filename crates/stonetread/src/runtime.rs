@@ -1,19 +1,19 @@
-//! Public facade for agent execution, conversation input, and event subscriptions.
+//! Agent execution, task control, and conversation persistence.
+
+pub mod agui;
 
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use futures::FutureExt;
-use stonetread_agui::{
-    EventTailer, RunAgentInput, Subscription, Subscriptions, ThreadSnapshot, ThreadWatch,
-};
+use stonetread_agui::{EventTailer, Subscriptions};
 use stonetread_core::{
     AgentKey, Answer, Author, ClientToolResult, Error, ErrorCode, Grant, GrantId, GrantQuery,
     Message, MessageQuery, NewGrant, Result, RunRef, RunRequest, RunSummary, RunSummaryQuery,
-    Store, StoredMessage, Subscribe, ThreadId,
+    Store, StoredMessage, ThreadId,
 };
-use stonetread_engine::{AcceptedMessage, Engine, ExternalMessage, Incoming, Received, RunHandle};
+use stonetread_engine::{AcceptedMessage, Engine, ExternalMessage, RunHandle};
 use tokio::sync::OnceCell;
 
 use crate::builder::RuntimeBuilder;
@@ -112,54 +112,6 @@ impl fmt::Debug for Runtime {
     }
 }
 
-fn input_scope(thread: &ThreadId, by: &Author) -> Result<crate::ExecutionScope> {
-    thread.validate()?;
-    by.validate()?;
-    Ok(crate::ExecutionScope::from(thread))
-}
-
-// Only delegated answers require a receipt on the otherwise untracked paths.
-enum Admission {
-    Ordinary(Incoming),
-    Resumed(Received),
-}
-
-struct ResponseAccess {
-    engine: Engine,
-    by: Author,
-}
-
-impl stonetread_agui::ResponsePolicy for ResponseAccess {
-    fn requester(&self) -> &Author {
-        &self.by
-    }
-
-    fn can_view<'a>(
-        &'a self,
-        question: &'a stonetread_core::PendingQuestion,
-    ) -> futures::future::BoxFuture<'a, bool> {
-        self.engine.may_view_question(question, &self.by).boxed()
-    }
-
-    fn finish<'a>(
-        &'a self,
-        scope: &'a crate::ExecutionScope,
-        request: &'a crate::RunId,
-        end: stonetread_core::ResponseEnd,
-    ) -> futures::future::BoxFuture<'a, Result<stonetread_core::ResponseEnd>> {
-        self.engine.finish_response(scope, request, end).boxed()
-    }
-}
-
-fn incoming(read: stonetread_agui::ReadRequest) -> Incoming {
-    Incoming {
-        answers: read.answers,
-        tool_results: read.tool_results,
-        messages: read.messages,
-        client_tools: read.client_tools,
-    }
-}
-
 impl Runtime {
     /// End work immediately when the application's execution environment disappears.
     #[doc(hidden)]
@@ -172,8 +124,8 @@ impl Runtime {
         RuntimeBuilder::new()
     }
 
-    pub(crate) fn definitions(&self) -> Option<&crate::definition::Definitions> {
-        self.inner.definitions.as_deref()
+    pub(crate) fn definitions(&self) -> Option<&Arc<crate::definition::Definitions>> {
+        self.inner.definitions.as_ref()
     }
     pub(crate) fn from_inner(inner: Arc<Inner>) -> Self {
         Self { inner }
@@ -193,81 +145,6 @@ impl Runtime {
         Ok(status)
     }
 
-    /// Takes one AG-UI request whole (api.md "AG-UI 요청 받기"): stores the answers of
-    /// `resume`, the results of client tool calls the thread waits for and the person's new
-    /// messages, with `by` as their author, all or nothing; queues the runs the answers and
-    /// results carry on. Which agent answers the new messages is the application's choice
-    /// (`received.messages`). Read the body with `agui::Input` or `agui::decode`.
-    ///
-    /// The request's `tools` are what the screen offers now (`received.client_tools`). A run it
-    /// carries on only narrows the client tools of the run it continues: it offers those of that
-    /// run's tools the screen still offers, with that run's definitions, and none when the
-    /// request's `tools` is empty. A run started for the new
-    /// messages takes `received.client_tools` as given with `RunRequest::client_tools(..)`, an
-    /// empty list included; left out, a run inherits the client tools of the run it continues.
-    pub async fn receive(
-        &self,
-        thread_id: &ThreadId,
-        request: &RunAgentInput,
-        by: &Author,
-    ) -> Result<Received> {
-        match self.read_input(thread_id, request, by, None).await? {
-            Admission::Ordinary(input) => {
-                self.inner
-                    .engine
-                    .receive(&crate::ExecutionScope::from(thread_id), input, by)
-                    .await
-            }
-            Admission::Resumed(received) => Ok(received),
-        }
-    }
-
-    async fn read_input(
-        &self,
-        thread_id: &ThreadId,
-        request: &RunAgentInput,
-        by: &Author,
-        agent: Option<&AgentKey>,
-    ) -> Result<Admission> {
-        let scope = input_scope(thread_id, by)?;
-        let (read, receipt) =
-            stonetread_agui::read_for_admission(self.inner.store.as_ref(), &scope, request).await?;
-        let Some((parent, submission)) = receipt else {
-            return Ok(Admission::Ordinary(incoming(read)));
-        };
-        if request.thread_id.as_str() != thread_id.as_str()
-            || agent.is_some_and(|key| key != &parent)
-        {
-            return Err(Error::invalid_argument(
-                "delegated answer does not belong to this route",
-            ));
-        }
-        let request_id = crate::RunId::parse(request.run_id.as_str())?;
-        let client_tools = read.client_tools.clone();
-        let runs = self
-            .inner
-            .engine
-            .record_agent_response(
-                &scope,
-                parent,
-                incoming(read),
-                by,
-                Some((request_id, submission)),
-            )
-            .await?;
-        let mut continued = Vec::new();
-        for run in runs {
-            continued.push(self.run_handle(&RunRef::new(&scope, run)).await?);
-        }
-        Ok(Admission::Resumed(Received {
-            messages: Vec::new(),
-            answers: Vec::new(),
-            client_tools,
-            continued,
-            skipped_answers: Vec::new(),
-        }))
-    }
-
     /// Starts a run, or queues it behind the thread's running run, or merges it into the same
     /// person's running run of the same agent. Returns at once; the run goes on whether the
     /// handle is kept or not.
@@ -280,7 +157,7 @@ impl Runtime {
     /// the operation before submitting it. Identical submissions reattach.
     /// The handle reports status only. Read the question and verified reply
     /// through [`Self::tool_invocation`] for the authenticated viewer.
-    /// Answer an interruption with [`Self::answer_run`], using the asking run.
+    /// Answer an interruption with [`RunHandle::answer`], using the asking run.
     pub async fn invoke_tool(&self, request: crate::ToolInvocation) -> Result<RunHandle> {
         self.inner.engine.invoke_tool(request).await
     }
@@ -296,55 +173,12 @@ impl Runtime {
         self.inner.engine.tool_invocation(root, by).await
     }
 
-    /// Start an independent task in a conversation. The application authorizes
-    /// the requester and chooses a lead configured with [`crate::Collaboration`].
-    /// Retry the same request ID with the original agent, requester and instruction.
-    /// A second task in this conversation has its own journal and cancellation scope.
-    pub async fn start_task(
-        &self,
-        thread: &ThreadId,
-        agent: impl Into<AgentKey>,
-        by: &Author,
-        request_id: &str,
-        instruction: &str,
-    ) -> Result<crate::TaskHandle> {
-        self.inner
-            .engine
-            .start_task(thread, agent.into(), by, request_id, instruction)
-            .await
-    }
-
-    /// Start a task with explicit context inheritance and result sharing.
-    /// Retry with the original instruction and the same options.
-    pub async fn start_task_with(
-        &self,
-        thread: &ThreadId,
-        agent: impl Into<AgentKey>,
-        by: &Author,
-        request_id: &str,
-        instruction: &str,
-        options: crate::TaskOptions,
-    ) -> Result<crate::TaskHandle> {
-        self.inner
-            .engine
-            .start_task_with(thread, agent.into(), by, request_id, instruction, options)
-            .await
-    }
-
-    /// Submit one public user message and its independent task atomically.
-    /// Retry with the same message ID, body, requester and options.
-    pub async fn start_task_for_message(
-        &self,
-        thread: &ThreadId,
-        agent: impl Into<AgentKey>,
-        by: &Author,
-        message: Message,
-        options: crate::TaskOptions,
-    ) -> Result<crate::TaskHandle> {
-        self.inner
-            .engine
-            .start_task_for_message(thread, agent.into(), by, message, options)
-            .await
+    /// Start or reattach to an independent task. Use [`crate::TaskRequest::new`]
+    /// for a private instruction or [`crate::TaskRequest::for_message`] to also
+    /// publish a user message atomically. Retry with the same caller, ID, input
+    /// and options. Separate IDs create independent cancellation scopes.
+    pub async fn start_task(&self, request: crate::TaskRequest) -> Result<crate::TaskHandle> {
+        self.inner.engine.start_task(request).await
     }
 
     /// Wait for the selected tasks of one requester, in request order.
@@ -360,7 +194,7 @@ impl Runtime {
     }
 
     /// Find the root task submitted with this request ID, including a finished
-    /// task. For [`Self::start_task_for_message`], pass the message ID.
+    /// task. For [`crate::TaskRequest::for_message`], pass the message ID.
     ///
     /// Authorize the conversation and pass the authenticated requester. This
     /// read returns `None` for an unknown request or a different requester ID.
@@ -404,147 +238,14 @@ impl Runtime {
         self.inner.store.thread_usage(thread, by).await
     }
 
-    /// Read an asynchronous task's direct and subtree token usage for its requester.
-    /// Check conversation access before calling. A task outside this requester's
-    /// conversation is indistinguishable from an unknown task.
-    pub async fn task_usage(
-        &self,
-        thread: &ThreadId,
-        task_id: &str,
-        by: &Author,
-    ) -> Result<crate::TaskUsage> {
-        self.inner.store.task_usage(thread, task_id, by).await
-    }
-
-    /// Atomically admit a single agent's AG-UI input without opening a subscription.
-    pub async fn accept_agui(
-        &self,
-        thread: &ThreadId,
-        agent: impl Into<AgentKey>,
-        request: &RunAgentInput,
-        by: &Author,
-    ) -> Result<()> {
-        let agent = agent.into();
-        let Admission::Ordinary(incoming) =
-            self.read_input(thread, request, by, Some(&agent)).await?
-        else {
-            return Ok(());
-        };
-        self.inner
-            .engine
-            .respond(&crate::ExecutionScope::from(thread), agent, incoming, by)
-            .await
-    }
-
-    /// Atomically admit an AG-UI request with application-selected execution options.
-    /// Returns the actual runs reserved for new messages, answers or tool results. A new
-    /// request with no work may return an empty list. No subscription is opened.
-    ///
-    /// `threadId` must match the route. Send a distinct `runId` per submission and reuse
-    /// that ID, the input IDs and options on a retry. The stored receipt recovers the
-    /// original run IDs, including when a concurrent worker accepted the request first.
-    /// The same `runId` with different options or new input fails without committing changes.
-    /// New ordinary messages use the selected skills and the request's client tools. An
-    /// answer alone continues the original run with its own settings.
-    pub async fn accept_agui_with(
-        &self,
-        thread_id: &ThreadId,
-        agent: impl Into<AgentKey>,
-        request: &RunAgentInput,
-        by: &Author,
-        options: crate::AguiRunOptions,
-    ) -> Result<Vec<crate::RunId>> {
-        self.record_submission(thread_id, agent.into(), request, by, options)
-            .await
-            .map(|(runs, _)| runs)
-    }
-
-    async fn record_submission(
-        &self,
-        thread_id: &ThreadId,
-        agent: AgentKey,
-        request: &RunAgentInput,
-        by: &Author,
-        options: crate::AguiRunOptions,
-    ) -> Result<(Vec<crate::RunId>, bool)> {
-        if request.thread_id.as_str() != thread_id.as_str() {
-            return Err(crate::Error::invalid_argument(
-                "request threadId differs from the route",
-            ));
-        }
-        let id = crate::RunId::parse(request.run_id.as_str())?;
-        agent.validate()?;
-        options.validate()?;
-        let scope = input_scope(thread_id, by)?;
-        let (read, submission, delegated) =
-            stonetread_agui::read_tracked(self.inner.store.as_ref(), &scope, request).await?;
-        let runs = self
-            .inner
-            .engine
-            .record_agent_response_with(
-                &scope,
-                agent,
-                incoming(read),
-                by,
-                Some((id, submission)),
-                options,
-            )
-            .await?;
-        let approval_only = delegated && runs.is_empty();
-        Ok((runs, approval_only))
-    }
-
-    /// Route all candidate messages outside the transaction. The store atomically schedules
-    /// only newly accepted ordinary messages. Replies continue their existing runs.
-    pub async fn dispatch_agui<P: Into<Option<crate::DispatchPlan>>>(
-        &self,
-        thread: &ThreadId,
-        request: &RunAgentInput,
-        by: &Author,
-        mut route: impl FnMut(&Message, &[crate::agui::Tool]) -> P,
-    ) -> Result<Vec<crate::DispatchHandle>> {
-        let Admission::Ordinary(incoming) = self.read_input(thread, request, by, None).await?
-        else {
-            return Ok(Vec::new());
-        };
-        let mut routes = std::collections::BTreeMap::new();
-        let mut seen = std::collections::BTreeSet::new();
-        for message in &incoming.messages {
-            if seen.insert(&message.id)
-                && let Some(plan) = route(message, &incoming.client_tools).into()
-            {
-                routes.insert(message.id.clone(), plan);
-            }
-        }
-        self.inner
-            .engine
-            .dispatch_input(thread, incoming, by, routes)
-            .await
-    }
-
     /// Reserve an ordered plan with one public user message. Reuse its ID on retry.
     pub async fn dispatch(
         &self,
         thread: &ThreadId,
         message: Message,
-        plan: crate::DispatchPlan,
-    ) -> Result<crate::DispatchHandle> {
+        plan: crate::dispatch::DispatchPlan,
+    ) -> Result<crate::dispatch::DispatchHandle> {
         self.inner.engine.dispatch(thread, message, plan).await
-    }
-
-    /// Find the plan that owns this run, including a blocking continuation.
-    /// An observer can check this before scheduling another agent.
-    pub async fn dispatch_for_run(&self, run: &RunRef) -> Result<Option<crate::DispatchHandle>> {
-        let Some(thread) = run.scope.conversation_id() else {
-            return Ok(None);
-        };
-        let Some(record) = self.inner.store.run(run).await? else {
-            return Err(crate::Error::run_not_found(&run.scope, &run.run_id));
-        };
-        let Some(id) = record.request.dispatch_id else {
-            return Ok(None);
-        };
-        self.dispatch_handle(thread, id).await.map(Some)
     }
 
     /// Reopen an existing plan by its original user message ID.
@@ -552,7 +253,7 @@ impl Runtime {
         &self,
         thread: &ThreadId,
         id: impl Into<crate::MessageId>,
-    ) -> Result<crate::DispatchHandle> {
+    ) -> Result<crate::dispatch::DispatchHandle> {
         self.inner.engine.dispatch_handle(thread, id.into()).await
     }
 
@@ -566,7 +267,8 @@ impl Runtime {
     ///
     /// ```no_run
     /// use stonetread::prelude::*;
-    ///
+    /// use stonetread::ExternalMessage;
+    ///     ///
     /// # async fn handle(runtime: &Runtime, thread: &ThreadId, owner: &Author) -> stonetread::Result<RunRef> {
     /// let received = runtime.accept_message(
     ///     thread, "assistant", owner,
@@ -661,56 +363,6 @@ impl Runtime {
             .await
     }
 
-    /// Close one unstarted tool approval because host policy has changed.
-    /// This is a trusted host action. Authorize the policy change first and
-    /// use the original run and server-held question, never client input.
-    /// A host may withdraw a question it can no longer display to a user.
-    ///
-    /// Returns true if this exact approval was withdrawn, including replay.
-    /// An answered, expired, stopped, changed or unrelated question returns
-    /// false. No user decision is recorded. Other questions and grants are
-    /// untouched. The normal continuation waits for the remaining questions.
-    /// An answer that won the race is still subject to the tool's current
-    /// gate. Recheck live access before sending any external request.
-    pub async fn withdraw_approval(
-        &self,
-        run: &RunRef,
-        expected: &crate::PendingQuestion,
-    ) -> Result<bool> {
-        self.inner.engine.withdraw_approval(run, expected).await
-    }
-
-    /// Answers questions from this exact run, including an independent operation.
-    /// A sub-agent answer returns its waiting parent's handle. Other
-    /// continuations remain in the original execution scope.
-    pub async fn answer_run(
-        &self,
-        run: &RunRef,
-        answers: impl IntoIterator<Item = Answer>,
-        by: &Author,
-    ) -> Result<RunHandle> {
-        self.inner
-            .engine
-            .answer_run(run, answers.into_iter().collect(), by)
-            .await
-    }
-
-    /// [`Self::answer_once`] restricted to questions from this exact run.
-    /// A linked private run shares its conversation's keys. An independent
-    /// run shares keys only with continuations of its standalone root.
-    pub async fn answer_run_once(
-        &self,
-        run: &RunRef,
-        request_id: &str,
-        answers: impl IntoIterator<Item = Answer>,
-        by: &Author,
-    ) -> Result<()> {
-        self.inner
-            .engine
-            .answer_run_once(run, request_id, answers.into_iter().collect(), by)
-            .await
-    }
-
     /// Hands in client tool results. Returns one handle per run that carries on. A second
     /// result for the same call is ignored.
     pub async fn submit_tool_results(
@@ -725,43 +377,19 @@ impl Runtime {
             .await
     }
 
-    /// Stops a run (`handle.run_ref()`), closes its open questions and its calls that wait.
-    /// For a merged run, the run it was merged into is stopped.
-    pub async fn cancel(&self, run: &RunRef) -> Result<()> {
-        self.inner.engine.cancel(run).await
-    }
-
-    /// A handle on any run of the store, one this process started or not (another process's, or
-    /// this one's before a restart): one read of the run's row. Its `status` is the status at
-    /// that read; `wait()` follows a merged run to the run it was merged into, and
-    /// `current_status()` reads the store again. A read: it works after `shutdown()` too, and
-    /// `wait()` then gives a finished run's result, else `SHUT_DOWN`.
-    ///
-    /// # Errors
-    ///
-    /// `INVALID_ID` for a malformed id; `RUN_NOT_FOUND` when the thread or the run is not there
-    /// (a purged thread included).
-    pub async fn run_handle(&self, run: &RunRef) -> Result<RunHandle> {
-        self.inner.engine.run_handle(run).await
-    }
-
-    /// Read progress for a conversation or standalone request owned by `by`.
-    /// Accepts the original run, an alias merged into it, or a blocking continuation.
-    /// The result follows the first carrier of each settled step and counts each
-    /// finished run's usage once. Separate child runs, other dispatch steps and
-    /// later readers of non-blocking replies do not contribute.
-    ///
-    /// This is a host read. Authorize access to the scope and recheck disclosure
-    /// before returning any result. No model or observer is started. Each read may
-    /// see newer state. Pending questions and the run should be checked again when
-    /// answering. Use the dedicated task or invocation APIs for private operations.
-    pub async fn run_progress(&self, run: &RunRef, by: &Author) -> Result<crate::RunProgress> {
-        self.inner.engine.run_progress(run, by).await
+    /// Reattach by identity, including after a restart. This performs no I/O
+    /// and does not establish existence or access. Its status snapshot is None.
+    /// Call [`RunHandle::current_status`] to check this exact identity or
+    /// [`RunHandle::progress`] to follow an authenticated caller's continuations.
+    /// Reads validate the reference and report missing or deleted runs.
+    #[must_use]
+    pub fn run_handle(&self, run: &RunRef) -> RunHandle {
+        self.inner.engine.run_handle(run)
     }
 
     /// Every task the thread handed to a sub-agent with `delegate_task`, oldest first: the call, the
     /// sub-agent, the parent's run, the child run and its status now (subagents.md "앱이 읽는
-    /// 것"). `Runtime::run_handle` waits for a child; `Runtime::run_messages` reads what it wrote.
+    /// 것"). `RunHandle::wait` waits for a child; `RunHandle::messages` reads what it wrote.
     ///
     /// # Errors
     ///
@@ -784,19 +412,6 @@ impl Runtime {
         self.inner.store.thread_activity(&scope).await
     }
 
-    /// The messages stored in a standalone run's scope, each with its `seq`: a sub-agent's task
-    /// and what it wrote, to show its progress (`SubagentRun::run`), or a threadless run's.
-    /// A host-selected invocation is private. Use [`Self::tool_invocation`]
-    /// with the authenticated viewer instead.
-    ///
-    /// # Errors
-    ///
-    /// `INVALID_ID` for a malformed id; `INVALID_ARGUMENT` for a run in a conversation (read it
-    /// with `stored_messages`); `RUN_NOT_FOUND` for a private invocation or an unknown run.
-    pub async fn run_messages(&self, run: &RunRef) -> Result<Vec<StoredMessage>> {
-        crate::subagent::messages(self.inner.store.as_ref(), run).await
-    }
-
     /// Stop ordinary conversation work while leaving independent [`Self::start_task`]
     /// trees running. Use [`crate::TaskHandle::cancel`] to stop a specific tree.
     pub async fn cancel_foreground(&self, thread_id: &ThreadId) -> Result<()> {
@@ -813,11 +428,6 @@ impl Runtime {
         self.inner.engine.cancel_thread(&scope).await
     }
 
-    /// The thread's events from `at`, in order; `agui::sse(subscription)` puts them on an SSE
-    /// response. A stream: `next().await` is `Option<Result<Frame>>`.
-    ///
-    /// # Errors
-    ///
     /// Applies opt-in retention to older inactive grants and completed model call details.
     /// Each missing cutoff preserves that kind of row. Returns the number removed
     /// up to `max_rows`. A grant's audit references, an unsettled scope, and run/event
@@ -863,243 +473,6 @@ impl Runtime {
             .await
     }
 
-    /// `SHUT_DOWN` once `shutdown()` has begun: while it runs (its first step closes the
-    /// subscriptions) and after it returned.
-    pub async fn subscribe(&self, thread_id: &ThreadId, at: Subscribe) -> Result<Subscription> {
-        let scope = crate::ExecutionScope::from(thread_id);
-        self.open()?;
-        self.inner.subscriptions.subscribe(&scope, at).await
-    }
-
-    /// Read the current requester's text from exactly one run in a conversation.
-    ///
-    /// Authenticate `by` and check access to the conversation first. Recheck access
-    /// before disclosure. This can include drafts produced before tools or approvals.
-    /// The stream omits tool payloads, reasoning, raw errors, and other runs' events.
-    /// It never submits input, starts work or follows a merge or continuation.
-    /// Local deletion stops buffered output. A different worker's deletion is
-    /// observed on a page read or the tailer's next update.
-    ///
-    /// Pass `None` to read from the start or the last applied text event's
-    /// [cursor](crate::RunTextEvent::cursor) to resume. A message open there starts
-    /// with a synthetic Start without a cursor. Use [`Self::run_snapshot`] for
-    /// committed output when history has expired. Dropping a stream leaves the run alone.
-    ///
-    /// # Errors
-    /// Unknown runs and wrong or absent requesters return `INVALID_ARGUMENT`, as do
-    /// stale or mismatched cursors. Deletion and shutdown end an open stream with
-    /// `THREAD_DELETED` and `SHUT_DOWN` respectively. A gap while reading is `STORE_FAILED`.
-    pub async fn subscribe_run_text(
-        &self,
-        thread: &ThreadId,
-        run_id: &crate::RunId,
-        by: &Author,
-        after: Option<&crate::RunTextCursor>,
-    ) -> Result<crate::RunTextStream> {
-        self.open()?;
-        self.inner
-            .subscriptions
-            .subscribe_run_text(thread, run_id, by, after)
-            .await
-    }
-
-    /// Follow the private events of **one** independent task across turns. The application
-    /// authenticates `by` and checks access to the conversation. Unknown tasks and tasks of
-    /// another requester both give `INVALID_ARGUMENT`. Requires requester-scoped usage reads.
-    ///
-    /// `beginning()` and `join()` replay the retained journal. Resume with `after(seq)` from
-    /// the same task. A stale or future cursor is rejected. No catch-up frames are synthesized.
-    /// Even with `until_idle()`, the stream follows a waiting task until it is terminal and
-    /// its last run has settled. Use [`Self::task_usage`] or [`Self::watch_tasks`] for status.
-    ///
-    /// Keep the private frames inside the trusted application. They may include
-    /// tool payloads and reasoning, and do not have conversation `RUN_STARTED`/`RUN_FINISHED`
-    /// wrappers. Project only permitted content before showing it. Dropping the subscription
-    /// does not cancel the task.
-    pub async fn subscribe_task(
-        &self,
-        thread: &ThreadId,
-        task_id: &str,
-        by: &Author,
-        at: Subscribe,
-    ) -> Result<Subscription> {
-        self.open()?;
-        self.inner
-            .subscriptions
-            .subscribe_task(thread, task_id, by, at)
-            .await
-    }
-
-    /// One agent answers one AG-UI request: stores the request as [`receive`](Self::receive)
-    /// does, starts a run of `agent` when the request brought a new message of the person, and
-    /// returns the thread's events for the response. `agui::sse(events)` puts them on an SSE
-    /// response; plain code reads them with `next().await`.
-    ///
-    /// Input and the reservation for newly accepted ordinary messages commit together.
-    /// The worker starts committed work and opens the subscription afterwards.
-    ///
-    /// - An AG-UI 1.0 request without a cursor uses [`respond_run`](Self::respond_run).
-    ///   Its thread must match the route. A cursor or an unversioned request selects
-    ///   [`respond_thread`](Self::respond_thread) with the conversation semantics below.
-    /// - `agent` is always named. It is found when the run starts: a fixed agent with that key,
-    ///   else the resolver. A key that names no agent is not an error of this call: the run fails
-    ///   with `AGENT_NOT_FOUND` and the stream carries its `RUN_ERROR`.
-    /// - `by` is the person the application has checked. They are the author of the new
-    ///   messages, the one who answers the questions in `resume`, and the one the run is
-    ///   requested by.
-    /// - `after` is the last event sequence number the client has applied: the stream starts
-    ///   after it. `None` starts with a `join`, the whole state first. `Some(0)` is everything
-    ///   from the thread's first event (a `join` when those events were pruned). The stream ends
-    ///   when the thread is idle.
-    /// - The run takes the tools the screen offers in the request, an empty list included.
-    /// - A request that brings no new message starts no run. Answers and client tool results are
-    ///   carried on by the runs `receive` queued, and a request sent twice is answered once. Such
-    ///   a request still gets a stream.
-    /// - While a run is in progress the request is stored and its run waits its turn, or is
-    ///   merged into the same person's running run of the same agent. The stream then covers the
-    ///   running run too.
-    /// - If the process stops after commit, a worker sharing the store can start the queued
-    ///   work. A retry carrying the same message IDs does not reserve it twice.
-    ///
-    /// Use [`Self::respond_with`] to select skills or a predecessor. For a separate
-    /// subscription, [`Self::accept_agui_with`] commits the reservation before returning.
-    /// Use [`Self::dispatch_agui`] for a plan chosen per message.
-    ///
-    /// # Errors
-    ///
-    /// `INVALID_ID` for a malformed `agent` key, before anything is stored. Then what `receive`
-    /// returns, with nothing of the request stored: among them `ANSWER_NOT_ALLOWED` and
-    /// `REMEMBER_NOT_OFFERED`. A lost commit reply or failure to open the stream can return an
-    /// error after commit. Replay with the same message IDs in that case.
-    pub async fn respond(
-        &self,
-        thread_id: &ThreadId,
-        agent: impl Into<AgentKey>,
-        request: &RunAgentInput,
-        by: &Author,
-        after: Option<u64>,
-    ) -> Result<Subscription> {
-        if request.protocol_version.as_deref() == Some("1.0") && after.is_none() {
-            return self.respond_run(thread_id, agent, request, by).await;
-        }
-        self.respond_thread(thread_id, agent, request, by, after)
-            .await
-    }
-
-    /// Admit a tracked request as in [`Self::accept_agui_with`] and open the same
-    /// subscription as [`Self::respond`]. This method checks `threadId` and reserves
-    /// `runId` also when a cursor selects the conversation stream.
-    pub async fn respond_with(
-        &self,
-        thread_id: &ThreadId,
-        agent: impl Into<AgentKey>,
-        request: &RunAgentInput,
-        by: &Author,
-        after: Option<u64>,
-        options: crate::AguiRunOptions,
-    ) -> Result<Subscription> {
-        if request.protocol_version.as_deref() == Some("1.0") && after.is_none() {
-            return self
-                .respond_run_with(thread_id, agent.into(), request, by, options)
-                .await;
-        }
-        let (_, approval_only) = self
-            .record_submission(thread_id, agent.into(), request, by, options)
-            .await?;
-        if approval_only {
-            return self.approval_ack(thread_id, request);
-        }
-        let at = after.map_or_else(Subscribe::join, Subscribe::after);
-        self.subscribe(thread_id, at.until_idle()).await
-    }
-
-    /// Submit a request and stream its own run outcome under the request's wire ID.
-    /// Retries attach to previously committed work. Use subscribe for a conversation cursor.
-    pub async fn respond_run(
-        &self,
-        thread_id: &ThreadId,
-        agent: impl Into<AgentKey>,
-        request: &RunAgentInput,
-        by: &Author,
-    ) -> Result<Subscription> {
-        self.respond_run_with(
-            thread_id,
-            agent.into(),
-            request,
-            by,
-            crate::AguiRunOptions::new(),
-        )
-        .await
-    }
-
-    async fn respond_run_with(
-        &self,
-        thread_id: &ThreadId,
-        agent: AgentKey,
-        request: &RunAgentInput,
-        by: &Author,
-        options: crate::AguiRunOptions,
-    ) -> Result<Subscription> {
-        let targets = self
-            .accept_agui_with(thread_id, agent, request, by, options)
-            .await?;
-        let id = crate::RunId::from(request.run_id.as_str());
-        let policy = self.inner.store.supports_delegated_approvals().then(|| {
-            Arc::new(ResponseAccess {
-                engine: self.inner.engine.clone(),
-                by: by.clone(),
-            }) as Arc<dyn stonetread_agui::ResponsePolicy>
-        });
-        self.inner.subscriptions.response_for(
-            thread_id,
-            id,
-            targets,
-            request.messages.clone(),
-            policy,
-        )
-    }
-
-    // An account owner may approve a tool without gaining access to the
-    // requester's thread. Never open a conversation cursor for this case.
-    fn approval_ack(&self, thread: &ThreadId, request: &RunAgentInput) -> Result<Subscription> {
-        self.inner.subscriptions.response(
-            thread,
-            crate::RunId::from(request.run_id.as_str()),
-            Vec::new(),
-            Vec::new(),
-        )
-    }
-
-    /// Submit input and follow the entire conversation through idle using its durable cursor.
-    pub async fn respond_thread(
-        &self,
-        thread_id: &ThreadId,
-        agent: impl Into<AgentKey>,
-        request: &RunAgentInput,
-        by: &Author,
-        after: Option<u64>,
-    ) -> Result<Subscription> {
-        let agent = agent.into();
-        agent.validate()?;
-        match self
-            .read_input(thread_id, request, by, Some(&agent))
-            .await?
-        {
-            Admission::Ordinary(incoming) => {
-                self.inner
-                    .engine
-                    .respond(&crate::ExecutionScope::from(thread_id), agent, incoming, by)
-                    .await?;
-            }
-            Admission::Resumed(received) if received.continued.is_empty() => {
-                return self.approval_ack(thread_id, request);
-            }
-            Admission::Resumed(_) => {}
-        }
-        let at = after.map_or_else(Subscribe::join, Subscribe::after);
-        self.subscribe(thread_id, at.until_idle()).await
-    }
-
     /// Whether a named conversation exists and has not been deleted. An empty
     /// conversation can be opened with `append(thread, [])` without invoking a model.
     pub async fn thread_exists(&self, thread_id: &ThreadId) -> Result<bool> {
@@ -1110,25 +483,6 @@ impl Runtime {
             .thread(&crate::ExecutionScope::from(thread_id))
             .await?
             .is_some_and(|t| t.deleted_at.is_none()))
-    }
-
-    /// Read one conversation run immediately. Applications must authorize access
-    /// to the conversation before exposing the returned text or open questions.
-    pub async fn run_snapshot(
-        &self,
-        thread: &ThreadId,
-        run: &crate::RunId,
-    ) -> Result<crate::RunSnapshot> {
-        stonetread_agui::run_snapshot(self.inner.store.as_ref(), thread, run).await
-    }
-
-    /// The conversation as people see it, with the questions still open and the shared
-    /// state. Serializes to the AG-UI shape.
-    pub async fn snapshot(&self, thread_id: &ThreadId) -> Result<ThreadSnapshot> {
-        thread_id.validate()?;
-        let scope = crate::ExecutionScope::from(thread_id);
-
-        stonetread_agui::snapshot(self.inner.store.as_ref(), &scope).await
     }
 
     /// Every stored message of the thread, hidden ones too, each with its `seq`, `visible` and
@@ -1172,8 +526,8 @@ impl Runtime {
     /// its disclosure policy. The reader ID scopes continuation cursors only. Neither a
     /// cursor nor a thread ID establishes membership in the application.
     ///
-    /// Use [`crate::MessageCursor::after`] or [`crate::MessageCursor::before`] to start.
-    /// Each page scans 1 to [`crate::MAX_OUTPUT_PAGE_SCAN`] source positions, omitting
+    /// Use [`crate::output::MessageCursor::after`] or [`crate::output::MessageCursor::before`] to start.
+    /// Each page scans 1 to [`crate::output::MAX_OUTPUT_PAGE_SCAN`] source positions, omitting
     /// incomplete, empty, agent-only and tool-call messages. Follow `next` even after
     /// an empty page. Both directions return messages in ascending order. A new
     /// conversation is empty, and deleting one invalidates reads.
@@ -1181,9 +535,9 @@ impl Runtime {
         &self,
         thread: &ThreadId,
         by: &Author,
-        cursor: crate::MessageCursor,
+        cursor: crate::output::MessageCursor,
         scan_limit: u32,
-    ) -> Result<crate::MessagePage> {
+    ) -> Result<crate::output::MessagePage> {
         self.open()?;
         crate::output::message_page(self.inner.store.as_ref(), thread, by, cursor, scan_limit).await
     }
@@ -1205,9 +559,9 @@ impl Runtime {
     pub async fn read_output_page(
         &self,
         thread_id: &ThreadId,
-        cursor: Option<&crate::OutputCursor>,
+        cursor: Option<&crate::output::OutputCursor>,
         scan_limit: u32,
-    ) -> Result<crate::OutputPage> {
+    ) -> Result<crate::output::OutputPage> {
         self.open()?;
         crate::output::read_page(self.inner.store.as_ref(), thread_id, cursor, scan_limit).await
     }
@@ -1223,26 +577,6 @@ impl Runtime {
             .thread(&scope)
             .await?
             .map_or(0, |thread| thread.last_event_seq))
-    }
-
-    /// One `ThreadUpdated` each time one of the threads' last event sequence number rises. It
-    /// ends only at `shutdown` or when dropped. `SHUT_DOWN` once `shutdown()` has begun: while
-    /// it runs and after it returned.
-    pub async fn watch<I, T>(&self, threads: I) -> Result<ThreadWatch>
-    where
-        I: IntoIterator<Item = T>,
-        T: Into<ThreadId>,
-    {
-        self.open()?;
-        self.inner
-            .subscriptions
-            .watch(
-                threads
-                    .into_iter()
-                    .map(|t| crate::ExecutionScope::from(t.into()))
-                    .collect(),
-            )
-            .await
     }
 
     /// The named conversation summaries that match.
@@ -1335,7 +669,7 @@ impl Runtime {
     /// `SHUT_DOWN` when rows are left (an `Ok` would tell a test "delivered" when it was not).
     pub(crate) async fn observers_delivered(&self) -> Result<()> {
         let inner = &self.inner;
-        let interval = inner.engine.settings().flush_interval;
+        let interval = inner.engine.settings().worker.flush_interval;
         let mut delivered = std::pin::pin!(inner.engine.observers_delivered());
         loop {
             let left = inner.store.undelivered_observers().await?;

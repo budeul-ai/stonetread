@@ -252,6 +252,8 @@ pub(crate) async fn request(inner: &Arc<Inner>, request: RunRequest) -> Result<R
         requested_by,
         messages: request.messages,
         request: StoredRunRequest {
+            source: None,
+            task_roots: std::collections::BTreeMap::new(),
             team: None,
             dispatch_id: None,
             client_tools: request.client_tools,
@@ -362,8 +364,8 @@ pub(crate) async fn try_start(
         return Ok(None);
     }
     let start = RunStartWrite {
-        lease_owner: inner.settings.worker_name.clone(),
-        lease_duration: inner.settings.lease_duration,
+        lease_owner: inner.settings.worker.name.clone(),
+        lease_duration: inner.settings.worker.lease_duration,
         run_started: plans::run_started(&*inner.translator, &record),
     };
     inner.freeze.pass().await;
@@ -457,7 +459,7 @@ async fn adoptable(inner: &Arc<Inner>, run: &RunRef) -> Option<RunRecord> {
         .ok()??;
     let now = inner.health.with_deadline(inner.store.now()).await.ok()?;
     let ours = record.status == RunStatus::Running
-        && record.lease_owner.as_deref() == Some(inner.settings.worker_name.as_str())
+        && record.lease_owner.as_deref() == Some(inner.settings.worker.name.as_str())
         && record.lease_until.is_some_and(|until| until > now)
         && !inner.queue.has_body(run)
         && !inner.lease.holds(run);
@@ -745,8 +747,11 @@ async fn owed_closings(
     run: &RunRef,
     code: ErrorCode,
 ) -> Result<Vec<(ToolCallUpdate, stonetread_core::RunEvent)>> {
-    let Some(record) =
-        within_store_deadline(inner.settings.store_write_timeout, inner.store.run(run)).await?
+    let Some(record) = within_store_deadline(
+        inner.settings.worker.store_write_timeout,
+        inner.store.run(run),
+    )
+    .await?
     else {
         return Ok(Vec::new());
     };
@@ -822,7 +827,7 @@ fn complete_finish(inner: &Arc<Inner>, port: &RunPort, finish: &mut RunFinish) {
         finish.observers.push(crate::subagents::OBSERVER.to_owned());
     }
     finish.observer_hold = OBSERVER_HOLD;
-    finish.client_tool_timeout = inner.settings.client_tool_timeout;
+    finish.client_tool_timeout = inner.settings.limits.client_tool_timeout;
 }
 
 /// After a finish written here: the run is let go, local waiters are woken, the observers are
@@ -944,8 +949,8 @@ async fn take_over(inner: &Arc<Inner>, run: &RunRef) {
         .health
         .with_deadline(inner.store.take_over(
             run,
-            &inner.settings.worker_name,
-            inner.settings.lease_duration,
+            &inner.settings.worker.name,
+            inner.settings.worker.lease_duration,
         ))
         .await;
     let record = match taken {
@@ -1018,11 +1023,19 @@ async fn taken_over(inner: &Arc<Inner>, record: RunRecord, sent: Instant, place:
     .await
     {
         Ok(repair) => repair,
-        Err(error) if record.failed_attempts >= inner.settings.max_attempts => {
+        Err(error) if record.failed_attempts >= inner.settings.worker.max_attempts => {
             // The event history itself may be unreadable. Publish a terminal failure and
             // mark uncertain calls from their own durable rows without executing another body.
             tracing::error!(%error, run = %run.run_id, "the retry limit was reached with unreadable history");
-            too_many_attempts(inner, &record, &port, &signals, Repair::default(), place).await;
+            Box::pin(too_many_attempts(
+                inner,
+                &record,
+                &port,
+                &signals,
+                Repair::default(),
+                place,
+            ))
+            .await;
             return;
         }
         Err(error) => {
@@ -1033,8 +1046,11 @@ async fn taken_over(inner: &Arc<Inner>, record: RunRecord, sent: Instant, place:
         }
     };
     // Core O6: the takeovers that followed a lapse or a failure; hand-overs do not count.
-    if record.failed_attempts >= inner.settings.max_attempts {
-        too_many_attempts(inner, &record, &port, &signals, repair, place).await;
+    if record.failed_attempts >= inner.settings.worker.max_attempts {
+        Box::pin(too_many_attempts(
+            inner, &record, &port, &signals, repair, place,
+        ))
+        .await;
         return;
     }
     if write_repair(&port, &repair).await.is_err() {
@@ -1105,7 +1121,7 @@ async fn too_many_attempts(
         Vec::new()
     } else {
         match within_store_deadline(
-            inner.settings.store_write_timeout,
+            inner.settings.worker.store_write_timeout,
             inner
                 .store
                 .tool_calls(&ToolCallQuery::new(&run.scope).statuses([ToolCallStatus::Running])),
@@ -1134,7 +1150,7 @@ async fn too_many_attempts(
         ErrorCode::TooManyAttempts,
         format!(
             "the run's owner failed {} times (its lease lapsed, or its body panicked), which reaches the limit of {}",
-            record.failed_attempts, inner.settings.max_attempts
+            record.failed_attempts, inner.settings.worker.max_attempts
         ),
     ));
     finish.messages = repair.messages;
@@ -1199,7 +1215,8 @@ async fn recover_starts(inner: &Arc<Inner>) {
         let Some((attempt, sent)) = inner.queue.starts().get(&run).copied() else {
             continue;
         };
-        if inner.clock.now().saturating_duration_since(sent) >= inner.settings.lease_duration {
+        if inner.clock.now().saturating_duration_since(sent) >= inner.settings.worker.lease_duration
+        {
             inner.queue.starts().remove(&run);
             continue;
         }

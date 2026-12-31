@@ -134,6 +134,8 @@ pub(super) struct Team {
     pub delegated_approvals: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launched_by: Option<stonetread_core::AgentKey>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<super::TaskOrigin>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub background: Vec<stonetread_core::Message>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -195,6 +197,7 @@ impl Team {
             settled_at_ms: None,
             delegated_approvals: false,
             launched_by: None,
+            origin: None,
             background: Vec::new(),
             source_id: None,
             question_hash: None,

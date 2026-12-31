@@ -63,7 +63,7 @@ fn streaming(model: &Model, backend: Backend) -> Setup {
     match backend {
         Backend::Memory => setup,
         Backend::Mysql => setup.settings(|settings| {
-            settings.flush_interval = Duration::from_millis(25);
+            settings.worker.flush_interval = Duration::from_millis(25);
             settings.sweep_interval = Duration::from_millis(250);
         }),
     }
@@ -923,7 +923,7 @@ async fn a_run_taken_over_after_its_park(backend: Backend, before: Before) {
         .agent(lead)
         .agent(researcher())
         .agent(reviewer())
-        .pod_settings(0, |settings| settings.max_concurrent_runs = 1)
+        .pod_settings(0, |settings| settings.worker.max_concurrent_runs = 1)
         .on(backend)
         .await
     else {

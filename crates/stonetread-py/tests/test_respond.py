@@ -8,9 +8,9 @@ from typing import Any
 
 import pytest
 
-from stonetread import (
-    Agent, AguiRunOptions, InvalidArgumentError, InvalidIdError, MemoryStore, Runtime, ThreadSnapshot, tool,
-)
+from stonetread import ExecutionLimits, WorkerSettings, Agent, MemoryStore, Runtime, tool, agui
+from stonetread.agui import AguiRunOptions, ThreadSnapshot
+from stonetread.errors import InvalidArgumentError, InvalidIdError
 from stonetread.testing import Call, Pause, Reply, ScriptedProvider, Text
 from support.sse import events as sse_events
 
@@ -23,9 +23,9 @@ async def test_respond_replay_reads_the_same_committed_response() -> None:
         "tools": [], "context": [], "forwardedProps": {}, "state": {},
     }
     async with Runtime(store=MemoryStore(), model_providers=[provider], agents=[Agent("a", model="scripted")]) as rt:
-        stream = await rt.respond("t", "a", request, by="user:1", after=0)
+        stream = await agui.respond(rt, "t", "a", request, by="user:1", after=0)
         assert [f.event["type"] async for f in stream][-1] == "RUN_FINISHED"
-        replay = await rt.respond("t", "a", request, by="user:1", after=0)
+        replay = await agui.respond(rt, "t", "a", request, by="user:1", after=0)
         chunks = replay.as_sse()
         with pytest.raises(RuntimeError):
             replay.as_sse()
@@ -49,17 +49,17 @@ async def test_respond_with_tracks_a_cursor_request_across_disconnect() -> None:
         store=MemoryStore(), model_providers=[provider], agents=[Agent("a", model="scripted")],
     ) as rt:
         with pytest.raises(TypeError, match="AguiRunOptions"):
-            await rt.respond_with("t", "a", request, by="user:1", options={})  # type: ignore[arg-type]
+            await agui.respond_with(rt, "t", "a", request, by="user:1", options={})  # type: ignore[arg-type]
         with pytest.raises(TypeError, match="boolean"):
-            await rt.respond_with("t", "a", request, by="user:1", after=True)
+            await agui.respond_with(rt, "t", "a", request, by="user:1", after=True)
         with pytest.raises(InvalidArgumentError, match="threadId"):
-            await rt.respond_with("other", "a", request, by="user:1", after=0)
+            await agui.respond_with(rt, "other", "a", request, by="user:1", after=0)
         with pytest.raises(InvalidIdError):
-            await rt.respond_with("t", "a", request, by="user:1", options=AguiRunOptions(starts_after="bad id"))
+            await agui.respond_with(rt, "t", "a", request, by="user:1", options=AguiRunOptions(starts_after="bad id"))
         assert not await rt.stored_messages("t") and not await rt.stored_messages("other")
 
         try:
-            stream = await rt.respond_with("t", "a", request, by="user:1", after=0)
+            stream = await agui.respond_with(rt, "t", "a", request, by="user:1", after=0)
             await pause.entered()
             async for frame in stream:
                 if frame.event.get("runId") == "client":
@@ -68,8 +68,8 @@ async def test_respond_with_tracks_a_cursor_request_across_disconnect() -> None:
                 pytest.fail("the reserved run never started")
             assert frame.event["type"] == "RUN_STARTED" and frame.seq is not None
             await stream.aclose()
-            assert await rt.accept_agui_with("t", "a", request, by="user:1") == ["client"]
-            replay = await rt.respond_with("t", "a", request, by="user:1", after=frame.seq)
+            assert await agui.accept_with(rt, "t", "a", request, by="user:1") == ["client"]
+            replay = await agui.respond_with(rt, "t", "a", request, by="user:1", after=frame.seq)
         finally:
             pause.release()
         events = sse_events(b"".join([chunk async for chunk in replay.as_sse()]).decode())
@@ -89,16 +89,16 @@ async def test_respond_run_replays_only_the_requested_unversioned_post() -> None
                 "threadId": "t", "runId": run_id, "state": {}, "tools": [], "context": [], "forwardedProps": {},
                 "messages": [{"id": f"m-{run_id}", "role": "user", "content": run_id}],
             })
-            stream = await rt.respond_run("t", "a", request, by="user:1")
+            stream = await agui.respond_run(rt, "t", "a", request, by="user:1")
             events = [frame.event async for frame in stream]
             assert events[0]["type"] == "RUN_STARTED" and events[-1]["type"] == "RUN_FINISHED"
             assert events[0]["runId"] == events[-1]["runId"] == run_id
             assert "".join(e["delta"] for e in events if e["type"] == "TEXT_MESSAGE_CONTENT") == expected
 
         with pytest.raises(InvalidArgumentError, match="threadId"):
-            await rt.respond_run("other", "a", request, by="user:1")
+            await agui.respond_run(rt, "other", "a", request, by="user:1")
         with pytest.raises(InvalidArgumentError):
-            await rt.respond_run("t", "a", {**request, "messages": [
+            await agui.respond_run(rt, "t", "a", {**request, "messages": [
                 {"id": "extra", "role": "user", "content": "changed"},
             ]}, by="user:1")
         assert not await rt.stored_messages("other")
@@ -118,22 +118,22 @@ async def test_public_agui_input_accepts_mappings(
     }
     spec = {"name": "client", "description": "Runs on the client", "parameters": MappingProxyType({"type": "object"})}
     async with Runtime(store=MemoryStore(), model_providers=[provider], agents=[Agent("a", model="scripted")]) as rt:
-        received = await rt.receive("received", mapping(body), by="user:1")
+        received = await agui.receive(rt, "received", mapping(body), by="user:1")
         assert [message.id for message in received.messages] == ["m"]
         run = await rt.run("received", "a", client_tools=[mapping(spec)])
         assert (await run.wait()).text == "first"
         assert "client" in provider.requests[0].tool_names
 
-        response = await rt.respond("responded", "a", mapping({**body, "threadId": "responded"}), by="user:1", after=0)
+        response = await agui.respond(rt, "responded", "a", mapping({**body, "threadId": "responded"}), by="user:1", after=0)
         assert [frame.event["type"] async for frame in response][-1] == "RUN_FINISHED"
-        snapshot: ThreadSnapshot = await rt.snapshot("responded")
+        snapshot: ThreadSnapshot = await agui.snapshot(rt, "responded")
         assert isinstance(snapshot, dict)
         assert snapshot["threadId"] == "responded"
         assert snapshot["pendingQuestions"] == []
         assert [message["content"] for message in snapshot["messages"]] == ["hi", "second"]
 
         with pytest.raises(TypeError, match=r"request\['state'\]"):
-            await rt.receive("received", mapping({**body, "state": MappingProxyType({"invalid": object()})}), by="user:1")
+            await agui.receive(rt, "received", mapping({**body, "state": MappingProxyType({"invalid": object()})}), by="user:1")
         with pytest.raises(TypeError, match=r"client_tools\[0\]\['parameters'\]"):
             await rt.run("received", "a", client_tools=[mapping({**spec, "parameters": MappingProxyType({"invalid": object()})})])
     provider.assert_done()
@@ -190,7 +190,7 @@ async def test_foreign_loop_cannot_take_or_close_an_open_response() -> None:
         "context": [], "tools": [], "state": {}, "forwardedProps": {},
     }
     async with Runtime(store=MemoryStore(), model_providers=[provider], agents=[Agent("a", model="scripted")]) as rt:
-        stream = await rt.respond("t", "a", request, by="user:1", after=0)
+        stream = await agui.respond(rt, "t", "a", request, by="user:1", after=0)
 
         async def use_foreign_loop() -> None:
             with pytest.raises(RuntimeError, match="original event loop"):
@@ -209,8 +209,8 @@ async def test_foreign_loop_cannot_take_or_close_an_open_response() -> None:
 async def test_versioned_post_keeps_the_sdk_run_identity_and_readiness() -> None:
     runtime = Runtime(
         store=MemoryStore(), model_providers=[ScriptedProvider([Text("hello")])],
-        agents=[Agent("a", model="scripted")], store_write_timeout=5, store_retry_for=2,
-        max_parallel_tools=2, retired_observers=["old-feed"],
+        agents=[Agent("a", model="scripted")], worker=WorkerSettings(store_write_timeout=5, store_retry_for=2),
+        limits=ExecutionLimits(max_parallel_tools=2), retired_observers=["old-feed"],
     )
     assert not runtime.is_ready()
     async with runtime:
@@ -223,7 +223,7 @@ async def test_versioned_post_keeps_the_sdk_run_identity_and_readiness() -> None
                 "tools": [], "context": [], "forwardedProps": {}, "state": {}}
         for wire_id in ("sdk-1", "sdk-1", "sdk-2"):
             body["runId"] = wire_id
-            stream = await runtime.respond("t", "a", body, by="user:1")
+            stream = await agui.respond(runtime, "t", "a", body, by="user:1")
             frames = [frame.event async for frame in stream]
             assert frames[0]["runId"] == frames[-1]["runId"] == wire_id
             assert frames[-1]["type"] == "RUN_FINISHED"
@@ -242,7 +242,7 @@ async def test_queued_post_replays_the_open_card_even_after_approval() -> None:
         Agent("a", model="scripted", tools=[send])
     ]) as rt:
         async def post(run: str, count: int, resume: list[dict[str, Any]]) -> list[dict[str, Any]]:
-            stream = await rt.respond_run("t", "a", {
+            stream = await agui.respond_run(rt, "t", "a", {
                 "threadId": "t", "runId": run, "protocolVersion": "1.0", "resume": resume,
                 "state": {}, "tools": [], "context": [], "forwardedProps": {},
                 "messages": [{"role": "user", "id": str(n), "content": f"action {n}"} for n in range(count)],
@@ -270,7 +270,7 @@ async def test_reconnecting_after_a_client_result_replays_the_answer_once() -> N
         store=MemoryStore(), model_providers=[provider], agents=[Agent("a", model="scripted")]
     ) as rt:
         async def post(run: str, message: dict[str, str]) -> list[dict[str, Any]]:
-            stream = await rt.respond_run("t", "a", {
+            stream = await agui.respond_run(rt, "t", "a", {
                 "threadId": "t", "runId": run, "protocolVersion": "1.0", "messages": [message],
                 "tools": [{"name": "screen", "description": "Read the screen.", "parameters": {"type": "object"}}],
                 "context": [], "forwardedProps": {}, "state": {},

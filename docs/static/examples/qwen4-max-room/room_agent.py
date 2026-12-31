@@ -28,7 +28,7 @@ async def check_room(provider, mcp_url: str) -> str:
     office = Agent(
         "office", model="qwen:qwen4-max",
         instructions="회의실 안내 담당자다. 빈 시간 질문은 room-check 스킬을 읽고 따른다.",
-        toolsets=[SkillToolset(skill, tools=[room_code], toolsets=[calendar])],
+        skills=[SkillToolset(skill, tools=[room_code], toolsets=[calendar])],
         params=ModelParams(thinking=False, temperature=0, max_tokens=256), max_steps=7,
     )
     async with Runtime(

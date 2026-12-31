@@ -3,8 +3,11 @@ use crate::{errors, store::PyMysqlStore};
 use pyo3::{prelude::*, types::PyList};
 use std::sync::Arc;
 use stonetread::{
-    AgentKey, AgentRead, AgentRevision, AgentSource, AgentStore, Author, MemoryAgents, MysqlStore,
-    RunDefinitionRead, RunStart,
+    AgentKey, Author, RunStart,
+    definition::{
+        AgentRead, AgentRevision, AgentSource, AgentStore, MemoryAgents, RunDefinitionRead,
+    },
+    store::MysqlStore,
 };
 
 fn revision_type(py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
@@ -27,7 +30,7 @@ enum Backend {
     Memory(MemoryAgents),
     Mysql(String, Arc<tokio::sync::OnceCell<MysqlStore>>),
 }
-#[pyclass(frozen, module = "stonetread", name = "AgentStore")]
+#[pyclass(frozen, module = "stonetread.definition", name = "AgentStore")]
 #[derive(Clone)]
 pub(crate) struct PyAgents(Backend);
 
@@ -72,6 +75,33 @@ impl PyAgents {
                     .map_err(stonetread::Error::from)?)
             },
             optional,
+        )
+    }
+    /// Install immutable drafts in order. A retry reuses identical revisions.
+    fn install<'py>(
+        &self,
+        py: Python<'py>,
+        drafts: Vec<Py<PyChecked>>,
+        by: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let this = self.clone();
+        let checked = drafts.into_iter().map(|v| v.get().0.clone()).collect();
+        errors::coroutine(
+            py,
+            async move {
+                Ok(this
+                    .store()
+                    .await?
+                    .install(checked, &Author::new(by))
+                    .await?)
+            },
+            |py, rows| {
+                let out = PyList::empty(py);
+                for row in rows {
+                    out.append(stored(py, row)?)?;
+                }
+                Ok(out.into_any())
+            },
         )
     }
     fn create<'py>(

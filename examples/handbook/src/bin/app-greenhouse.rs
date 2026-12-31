@@ -2,11 +2,9 @@
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
-use stonetread::{
-    TokenCounter,
-    memory::{MemoryIndex, MemoryRecord},
-    prelude::*,
-};
+use stonetread::TokenCounter;
+use stonetread::jobs::{JobContext, JobQueue, JobResult, JobState, Jobs, MemoryJobs, job};
+use stonetread::memory::{MemoryIndex, MemoryRecord};
 use tokio::{sync::Mutex, time::timeout};
 
 // The event identifies a source. Worker payloads never contain field notes.

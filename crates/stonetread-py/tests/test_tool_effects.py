@@ -7,9 +7,20 @@ from typing import Any
 import pytest
 
 from stonetread import (
-    Agent, Answer, CallOrigin, Collaboration, InvalidArgumentError, MemoryStore,
-    PermissionDecision, Runtime, TaskToolOutcome, Tool, ToolEffect, tool,
+    WorkerSettings,
+    Agent,
+    Answer,
+    CallOrigin,
+    Collaboration,
+    MemoryStore,
+    PermissionDecision,
+    Runtime,
+    Tool,
+    ToolEffect,
+    tool,
 )
+from stonetread.errors import InvalidArgumentError
+from stonetread.task import TaskToolOutcome
 from stonetread.mcp import McpToolset, ToolsetTool
 from stonetread.testing import Call, Reply, ScriptedProvider, ScriptedToolset, Text
 
@@ -56,7 +67,7 @@ async def test_tool_effects_are_bound_to_the_original_call() -> None:
     owner = "user:sam"
     async with asyncio.timeout(30), Runtime(
         store=MemoryStore(), agents=[lead], model_providers=[model],
-        delegated_approvals=True, flush_interval=0.002,
+        delegated_approvals=True, worker=WorkerSettings(flush_interval=0.002),
     ) as rt:
         task = await rt.start_task("room", "lead", "Run", by=owner, request_id="task")
         questions = await task.wait_for_questions(by=owner)

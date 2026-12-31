@@ -4,9 +4,11 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use serde_json::json;
-use stonetread::prelude::*;
+use stonetread::task::{
+    TaskAction, TaskEvent, TaskGraph, TaskInputKey, TaskInputStatus, TaskNode, TaskObservation,
+};
 use stonetread::testing::{Pause, Reply, ScriptedProvider, ScriptedToolset};
-use stonetread::{Ask, ClockOffset, RememberOffer, ToolCallStatus};
+use stonetread::{Ask, ClockOffset, Grant, GrantQuery, Remember, RememberOffer, prelude::*};
 
 #[path = "app-proof-desk/typesetter.rs"]
 mod typesetter;
@@ -71,8 +73,11 @@ impl Book {
             .clock(self.clock.clone())
             .store(self.store.clone())
             .model_provider(model.clone())
-            .max_concurrent_runs(2)
-            .flush_interval(Duration::from_millis(2))
+            .worker(stonetread::WorkerSettings {
+                max_concurrent_runs: 2,
+                flush_interval: Duration::from_millis(2),
+                ..stonetread::WorkerSettings::default()
+            })
             .delegated_approvals(true)
             .agent(agent("copy").tool(read).build()?)
             .agent(agent("art").toolset(plates.clone()).build()?)
@@ -100,21 +105,18 @@ struct Desk<'a> {
 }
 
 impl Desk<'_> {
-    async fn inspect(&self, id: &str, options: TaskOptions) -> stonetread::Result<TaskHandle> {
+    fn plate(&self, id: &str) -> TaskRequest {
+        let instruction = "사진의 인쇄 해상도를 확인하세요.";
+        TaskRequest::new(&self.book.thread, "art", &self.book.editor, id, instruction)
+            .reuse_resource_grants(true)
+    }
+
+    async fn inspect(&self, request: TaskRequest) -> stonetread::Result<TaskHandle> {
         self.model
             .queue_for("art", Reply::call("plates__inspect", json!({})));
         self.model
             .queue_for("art", Reply::text("도판 검토를 마쳤습니다."));
-        self.rt
-            .start_task_with(
-                &self.book.thread,
-                "art",
-                &self.book.editor,
-                id,
-                "사진의 인쇄 해상도를 확인하세요.",
-                options,
-            )
-            .await
+        self.rt.start_task(request).await
     }
 
     // 예제의 편집자가 선택한 답을 재현한다. 실제 앱에서는 이 시점에 확인 화면을 연다.
@@ -147,9 +149,9 @@ impl Desk<'_> {
             .context("판본 열람 권한 누락")
     }
 
-    async fn unattended(&self, id: &str, options: TaskOptions, allowed: bool) -> Result<()> {
+    async fn unattended(&self, request: TaskRequest, allowed: bool) -> Result<()> {
         let before = self.plates.calls().len();
-        let task = self.inspect(id, options.refuse_questions(true)).await?;
+        let task = self.inspect(request.refuse_questions(true)).await?;
         ensure!(task.wait().await?.status == TaskStatus::Completed);
         let calls = task.tool_outcomes(&self.book.editor).await?;
         let [call] = calls.as_slice() else {
@@ -178,34 +180,31 @@ impl Desk<'_> {
     }
 }
 
-fn reuse() -> TaskOptions {
-    TaskOptions::new().reuse_resource_grants(true)
-}
-
 async fn check_revisions() -> Result<()> {
     let book = Book::new();
     let first = book.open(1, 300).await?;
-    let task = first.inspect("original-plate", reuse()).await?;
+    let task = first.inspect(first.plate("original-plate")).await?;
     first.approve(&task).await?;
     first.close().await;
 
     let same = book.open(1, 300).await?;
-    same.unattended("same-sheet", reuse(), true).await?;
-    same.unattended("no-opt-in", TaskOptions::new(), false)
+    same.unattended(same.plate("same-sheet"), true).await?;
+    same.unattended(same.plate("no-opt-in").reuse_resource_grants(false), false)
         .await?;
     same.close().await;
 
     let next = book.open(2, 360).await?;
-    next.unattended("changed", reuse(), false).await?;
+    next.unattended(next.plate("changed"), false).await?;
     let grant = next
-        .approve(&next.inspect("ask-again", reuse()).await?)
+        .approve(&next.inspect(next.plate("ask-again")).await?)
         .await?;
-    next.unattended("retouched", reuse(), true).await?;
+    next.unattended(next.plate("retouched"), true).await?;
     next.rt.revoke_grant(grant.id, &book.editor).await?;
-    next.unattended("revoked", reuse(), false).await?;
-    next.approve(&next.inspect("renew", reuse()).await?).await?;
+    next.unattended(next.plate("revoked"), false).await?;
+    next.approve(&next.inspect(next.plate("renew")).await?)
+        .await?;
     book.clock.advance(TTL + Duration::from_secs(1));
-    next.unattended("expired", reuse(), false).await?;
+    next.unattended(next.plate("expired"), false).await?;
     next.close().await;
     Ok(())
 }
@@ -246,7 +245,7 @@ async fn accept_sheet(desk: &Desk<'_>, copy: &TaskHandle, pause: Pause) -> Resul
         .input_receipt(by, key)
         .await?
         .context("조판 통지의 접수 기록 누락")?;
-    let usage = desk.rt.task_usage(&desk.book.thread, copy.id(), by).await?;
+    let usage = copy.usage(by).await?;
     ensure!(scheduled.status == TaskInputStatus::Scheduled && scheduled.seq == receipt.seq);
     ensure!(usage.run_ids.len() == 2 && scheduled.run_id.as_ref() == usage.run_ids.last());
     ensure!(copy.deliver_event(by, event).await? == scheduled);
@@ -313,14 +312,14 @@ async fn review(dpi: u16) -> Result<Option<String>> {
         Reply::text("조판 확인 전입니다.").pause_after(0, pause.clone()),
     );
     let (copy, art) = tokio::try_join!(
-        desk.rt.start_task(
+        desk.rt.start_task(TaskRequest::new(
             &book.thread,
             "copy",
             by,
             "p8-copy",
             "8쪽 설명의 줄바꿈을 확인하세요."
-        ),
-        desk.inspect("p8-photo", reuse())
+        )),
+        desk.inspect(desk.plate("p8-photo"))
     )?;
     pause.entered().await;
     desk.approve(&art).await?;
@@ -358,7 +357,13 @@ async fn review(dpi: u16) -> Result<Option<String>> {
             );
             let final_note = desk
                 .rt
-                .start_task(&book.thread, "editor", by, "p8-signoff", &notes)
+                .start_task(TaskRequest::new(
+                    &book.thread,
+                    "editor",
+                    by,
+                    "p8-signoff",
+                    &notes,
+                ))
                 .await?;
             let result = final_note.wait().await?;
             ensure!(result.status == TaskStatus::Completed);
@@ -439,12 +444,12 @@ mod tests {
         timeout(LIMIT, async {
             let mut book = Book::new();
             let first = book.open(1, 300).await?;
-            let task = first.inspect("original", reuse()).await?;
+            let task = first.inspect(first.plate("original")).await?;
             first.approve(&task).await?;
             first.close().await;
             book.editor = Author::user("guest");
             let other = book.open(1, 300).await?;
-            other.unattended("guest", reuse(), false).await?;
+            other.unattended(other.plate("guest"), false).await?;
             other.close().await;
             Ok(())
         })
@@ -461,13 +466,15 @@ mod tests {
                 .queue_for("copy", Reply::text("검토 중").pause_after(0, pause.clone()));
             let copy = desk
                 .rt
-                .start_task_with(
-                    &book.thread,
-                    "copy",
-                    &book.editor,
-                    "deadline",
-                    "마감 전 검토",
-                    TaskOptions::new().task_timeout(Duration::from_secs(10)),
+                .start_task(
+                    TaskRequest::new(
+                        &book.thread,
+                        "copy",
+                        &book.editor,
+                        "deadline",
+                        "마감 전 검토",
+                    )
+                    .task_timeout(Duration::from_secs(10)),
                 )
                 .await?;
             pause.entered().await;

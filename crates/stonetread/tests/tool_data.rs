@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use serde_json::json;
 use stonetread::prelude::*;
 use stonetread::testing::{ScriptedProvider, tool_context};
+use stonetread::{ErrorCode, Outcome, ResolveError, RunStart, callbacks::agent_resolver_fn};
 
 // Neither Clone nor serializable.
 #[derive(Default)]
@@ -254,7 +255,8 @@ async fn strict_permissions_check_static_and_resolved_agents_before_the_model()
     assert!(error.message().contains("price"));
     let candidate = Agent::builder("a")
         .model("scripted")
-        .skill_tool(price)
+        .tool(price)
+        .skill_only("price")
         .build()?;
     assert_eq!(
         build()

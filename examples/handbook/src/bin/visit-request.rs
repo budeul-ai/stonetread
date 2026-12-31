@@ -3,8 +3,11 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use serde_json::json;
-use stonetread::prelude::*;
+use stonetread::task::{TaskEvent, TaskInputKey, TaskInputStatus};
 use stonetread::testing::{Reply, ScriptedProvider};
+use stonetread::{
+    ContextAddition, ContextError, Instruction, callbacks::context_source_fn, prelude::*,
+};
 
 // 안내 문구는 실행을 시작할 때 서버가 확인한 열람실 업무에만 제공한다.
 async fn room_context(start: &RunStart) -> Result<ContextAddition, ContextError> {
@@ -59,15 +62,14 @@ async fn reading_room() -> Result<()> {
         .build()
         .await?;
     let visitor = Author::user("reader");
-    let task = rt
-        .start_task(
-            &ThreadId::from("library"),
-            "desk",
-            &visitor,
-            "visit-14",
-            "자료 도착과 방문 희망 시간을 기다려 열람 시간을 안내해 주세요.",
-        )
-        .await?;
+    let request = TaskRequest::new(
+        "library",
+        "desk",
+        &visitor,
+        "visit-14",
+        "자료 도착과 방문 희망 시간을 기다려 열람 시간을 안내해 주세요.",
+    );
+    let task = rt.start_task(request).await?;
     waiting(&task).await?;
     task.deliver_event(&visitor, TaskEvent::new("shelf", "arrival", "copy-3")?)
         .await?;
@@ -111,7 +113,7 @@ async fn the_second_answer_never_counts_for_the_first_input() -> Result<()> {
 #[tokio::test]
 async fn a_matching_name_without_a_task_cannot_open_the_desk() {
     let start = RunStart::new(
-        ExecutionScope::from("library"),
+        stonetread::ExecutionScope::from("library"),
         RunId::generate(),
         AgentKey::from("desk"),
         Some(Author::user("reader")),

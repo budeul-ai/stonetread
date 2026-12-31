@@ -1,5 +1,6 @@
 //! Read-side deletion checks shared with the SDK. A thread tombstone survives
 //! the purge, even when the reader already has a copy of a private run.
+use crate::body::StoreReads;
 use stonetread_core::{
     Error, ErrorCode, ExecutionScope, Result, RunRecord, RunRef, Store, ThreadId,
 };
@@ -43,7 +44,9 @@ pub async fn ensure_run(store: &dyn Store, run: &RunRecord) -> Result<()> {
     Ok(())
 }
 
-pub(crate) async fn find_run(store: &dyn Store, run: &RunRef) -> Result<Option<RunRecord>> {
+// Long reads (wait and messages) check the owning thread after assembling
+// their view. Match the exact identity first without a second Run lookup.
+pub(crate) async fn load_record(store: &StoreReads, run: &RunRef) -> Result<Option<RunRecord>> {
     run.scope.validate()?;
     run.run_id.validate()?;
     let Some(record) = store.run(run).await? else {
@@ -52,11 +55,18 @@ pub(crate) async fn find_run(store: &dyn Store, run: &RunRef) -> Result<Option<R
     if record.scope != run.scope || record.run_id != run.run_id {
         return Err(Error::store("unexpected run identity"));
     }
-    ensure_run(store, &record).await?;
     Ok(Some(record))
 }
 
-pub(crate) async fn read_run(store: &dyn Store, run: &RunRef) -> Result<RunRecord> {
+pub(crate) async fn find_run(store: &StoreReads, run: &RunRef) -> Result<Option<RunRecord>> {
+    let Some(record) = load_record(store, run).await? else {
+        return Ok(None);
+    };
+    store.ensure_visible(&record).await?;
+    Ok(Some(record))
+}
+
+pub(crate) async fn read_run(store: &StoreReads, run: &RunRef) -> Result<RunRecord> {
     find_run(store, run)
         .await?
         .ok_or_else(|| Error::run_not_found(&run.scope, &run.run_id))

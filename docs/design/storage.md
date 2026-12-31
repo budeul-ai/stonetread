@@ -2,6 +2,22 @@
 
 `Store`는 메시지와 이벤트의 순서, run의 담당 워커, 질문·승인·완료 알림의 상태를 함께 기록한다. MemoryStore와 MysqlStore는 같은 트랜잭션 처리 규칙을 따른다. 앱에서 Store를 선택하거나 기록을 조회하는 방법은 [Store](../components/store.mdx)에 있다.
 
+## 저장 권한을 전달하는 단위
+
+| 소비자 | 전달하는 계약 | 보존하는 경계 |
+| --- | --- | --- |
+| 실행 본문, 완료 결과·사용량·도구 근거 조회 | 엔진 내부 `StoreReads` | 저장된 원문과 승인 근거, 대화 삭제 여부를 읽는다. 실행 본문의 기록은 `RunPort`를 거친다. |
+| 실행 접수와 인계, Writer | `Store` | 원 요청의 동일성, 담당 워커·시도·쓰기 순번, 도구 결과와 이벤트의 동시 기록을 지킨다. 응답을 잃은 뒤 복구 함수에는 조회만 허용한다. |
+| 승인·동의와 요청 키 | `Store`의 질문·Grant 작업 | `record_answer_once`는 응답의 원래 순서와 접수 키를 한 트랜잭션에 기록한다. 동일한 재전송은 한 번 접수한다. 지원하지 않는 저장소에서는 거절한다. |
+| 완료 통지와 유지보수 | `Store`의 관찰자·정리 작업 | 통지의 처리권과 성공 또는 실패를 기록하고 보존 기한을 검사한다. 통지의 재배달에 대비해 수신자가 결과를 한 번만 반영한다. |
+| 협업 스케줄러 | 선택적 `TeamStore` | 담당자와 Task의 판본·접수 및 해당 Run의 실행 범위를 대조한다. |
+| 배포·편집, 실행 시 정의 조회 | 발행자는 `AgentStore`, 실행 소스는 `AgentSource` | 앱이 노출할 판본을 결정한다. 원래 인가한 판본과 자료를 다시 확인한다. |
+| 백그라운드 작업 | `JobBackend` | 처리권과 만료, 완료 및 후속 Job 등록을 함께 처리한다. |
+
+애플리케이션은 저장소를 만들 때 필요한 핸들을 보관한다. 엔진에서 원본 저장소를 다시 꺼내지 않는다.
+실행에 사용한 [Agent 스냅샷](../../crates/stonetread-core/src/agent/snapshot.rs)과 [정의 발행 계약](../../crates/stonetread-core/src/definition/store.rs)은 각각 독립적으로 검토한다.
+구조 변경 후에도 기존 스냅샷과 판본의 직렬화 형식, 승인자·연결·대상 대조 방식은 같다.
+
 ## 어떤 기록을 어디에 두는가
 
 아래 키는 업무상 한 기록을 찾는 값이다. 실제 기본 키와 보조 색인, 컬럼 타입은 [초기 스키마](../../crates/stonetread-store/migrations/0001_init.sql)와 [실행 범위 마이그레이션](../../crates/stonetread-store/migrations/0002_execution_scopes.sql)에 정의되어 있다.
@@ -59,7 +75,7 @@
 | --- | --- | --- |
 | `st_threads` | `id`, `thread_key` | 없다 |
 | `st_execution_scopes` | `scope_key`, `standalone_admission`, `parent_scope_id`(서브에이전트의 범위가 이어진 부모의 범위), `last_message_seq`, `last_event_seq`, `last_pruned_event_seq`, `oldest_event_at`, `running_run_id`, `archived_at`, `deleted_at` | `state`, `metadata` |
-| `st_runs` | `run_key`, `agent_key`, `continues_run_id`, `starts_after_run_id`, `status`, `merged_into_run_id`, `requested_by`, `model`, `input_through_seq`, `first_event_seq`, `last_event_seq`, `error_code`, `lease_owner`, `attempt`, `failed_attempts`(`max_attempts`에 드는 실패한 시도), `lease_handed_over`(종료할 때 담당을 넘긴 run이라 다음 인계를 실패로 세지 않는다), `lease_until`, `write_seq`, `cancel_requested_at`, 시각들 | `request`(시킨 사람의 표시 이름 `requested_by_name`도 든다. id는 컬럼 `requested_by`), `agent_snapshot`, `summary`, `token_usage`, `metadata` |
+| `st_runs` | `run_key`, `agent_key`, `continues_run_id`, `starts_after_run_id`, `status`, `merged_into_run_id`, `requested_by`, `model`, `input_through_seq`, `first_event_seq`, `last_event_seq`, `error_code`, `lease_owner`, `attempt`, `failed_attempts`(`worker.max_attempts`에 드는 실패한 시도), `lease_handed_over`(종료할 때 담당을 넘긴 run이라 다음 인계를 실패로 세지 않는다), `lease_until`, `write_seq`, `cancel_requested_at`, 시각들 | `request`(시킨 사람의 표시 이름 `requested_by_name`도 든다. id는 컬럼 `requested_by`), `agent_snapshot`, `summary`, `token_usage`, `metadata` |
 | `st_messages` | `seq`, `message_key`, `run_id`, `role`, `author`, `in_context`, `visible`, `for_agent_key` | `body`: 말한 사람의 이름, 글, 그 메시지가 만든 tool call의 id, tool 메시지가 답하는 호출(실행한 호출의 결과면 그 호출이 어떻게 허용됐는지와 누가 승인했는지), activity의 종류와 내용, metadata(답이면 어느 질문의 답인지), 쓰다 만 것인지 |
 | `st_tool_calls` | `tool_call_key`, `run_id`, `name`, `runs_on`, `account`, `account_owner`, `tool_target`, `status`, `retries`, `allowed_by`, `grant_id`, `result_seq`, 시각들 | 없다. `arguments`는 모델이 낸 그대로의 글이다. 대개 JSON이지만 모델이 틀릴 수 있고, 모델에게 바뀌지 않은 채 돌아가야 한다 |
 | `st_questions` | `question_key`, `run_id`, `agent_key`, `kind`, `blocking`, `gates_call`, `tool_call_key`, `status`, `answered_by`, `answered_at`, `answer_message_seq`, `read_by_run_id`, `expires_at` | `body`(화면에 보내는 것. 승인이면 계정의 주인과, 기억하게 내놓은 것(키, 누가 시키든인지)도 든다), `answer` |
@@ -89,7 +105,7 @@ builder와 두 Store 구현은 `stonetread_core::limits`에 정의한 한도를 
 | Toolset 도구의 입력 schema와 설명 | object schema, 32단계, JSON으로 64 KiB. 설명은 16 KiB. Engine이 목록을 읽을 때 본다 |
 | 이벤트의 종류 | 인쇄할 수 있는 ASCII 1~48바이트 |
 | 인증 연결 ID와 `ToolTarget` 키 각각 | 접두어를 포함해 255자 |
-| 담당하는 쪽(`worker_name`) | 128자 |
+| 담당하는 쪽(`worker.name`) | 128자 |
 | 오류의 글 | 65,535바이트. Engine은 더 긴 것을 잘라 맞춘다 |
 | 글 payload(메시지의 내용, 인자, 결과, 요약) | 16 MiB − 1바이트 |
 | JSON payload(이벤트, 상태, activity, 스냅숏, 질문, 요청) | 직렬화해 16 MiB − 1바이트, 100단계까지 |
@@ -118,7 +134,7 @@ MySQL과 MemoryStore가 공통으로 지켜야 하는 동작 규칙이다.
   끝내는 쓰기는 예외가 하나 있다: run이 더는 돌지 않지만 `attempt`가 맞고 `write_seq`가 하나 올라 있으면 그 끝내기는
   이미 쓰였고 답만 잃은 것이다(`AlreadyApplied`). 확인을 거친 메서드마다, `AlreadyApplied` 뒤에 부르는 쪽이 무엇을
   다시 읽는지가 정해져 있다. 끝내기 뒤에는 run 행을 다시 읽는다.
-- **다시 하기.** 확인을 거친 쓰기가 `STORE_FAILED`로 실패하면 기본 설정에서 같은 쓰기 번호와 같은 내용으로 50ms, 200ms, 800ms 뒤에 한 번씩 재시도한다. `store_retry_for`를 설정하면 첫 일시 오류부터 지정한 시간 동안 같은 쓰기를 재시도한다. 세 번째부터는 800ms 간격을 유지하며, 호출을 시작할 때 남은 시간이 개별 쓰기 마감보다 짧으면 남은 시간을 적용한다. `Lost`나 `OutOfStep`이면 해당 워커의 쓰기를 중단한다. 마감에 걸린 커밋을 재시도 기간 안에 확인할 수 없으면 해당 워커는 신규 run을 받지 않고 다른 워커가 인계한다.
+- **다시 하기.** 확인을 거친 쓰기가 `STORE_FAILED`로 실패하면 기본 설정에서 같은 쓰기 번호와 같은 내용으로 50ms, 200ms, 800ms 뒤에 한 번씩 재시도한다. `worker.store_retry_for`를 설정하면 첫 일시 오류부터 지정한 시간 동안 같은 쓰기를 재시도한다. 세 번째부터는 800ms 간격을 유지하며, 호출을 시작할 때 남은 시간이 개별 쓰기 마감보다 짧으면 남은 시간을 적용한다. `Lost`나 `OutOfStep`이면 해당 워커의 쓰기를 중단한다. 마감에 걸린 커밋을 재시도 기간 안에 확인할 수 없으면 해당 워커는 신규 run을 받지 않고 다른 워커가 인계한다.
   run 밖에서 오는 쓰기(요청, 답, 중지)는 저절로 다시 하지 않는다. 다시 한 답이 먼저 받아진 답을
   `QUESTION_NOT_PENDING`으로 알릴 수 있기 때문이다.
 - **run 밖의 소식을 쓰는 쪽은 이 확인을 하지 않는다.** 그 run을 맡지 않은 쓰기는 run 행도 `write_seq`도
@@ -193,8 +209,8 @@ stonetread-agui가 쓰는 읽기다.
   interrupt를 닫는 답이 적는다. 시계가 가는 중에 그 thread에 기다리는 interrupt가 새로 생기면, 그것을 만드는
   트랜잭션이 그 thread의 열린 Client Tool 호출의 `expires_at`을 NULL로 되돌린다. 마지막 interrupt가 닫히면
   시계는 처음부터 다시 간다. 그래서 시계는 열린 interrupt가 없을 때만 간다.
-- **만료 시각**은 `.expires_in(d)`, Runtime의 `question_timeout` 순서로 결정한다. 일반 대화에서는 기본 만료가 없으며 위임 질문에는 [별도 상한](delegated-approvals.md#clock)을 적용한다.
-  Client Tool 호출은 `client_tool_timeout`이다. 만료(`expire_question`)가 호출을 `expired`로 두는 것은 질문이
+- **만료 시각**은 `.expires_in(d)`, Runtime의 `limits.question_timeout` 순서로 결정한다. 일반 대화에서는 기본 만료가 없으며 위임 질문에는 [별도 상한](delegated-approvals.md#clock)을 적용한다.
+  Client Tool 호출은 `limits.client_tool_timeout`이다. 만료(`expire_question`)가 호출을 `expired`로 두는 것은 질문이
   기다리는 것이고 호출이 그 종류를 기다리는 상태일 때뿐이다(Client Tool이면 `awaiting_client`, 그 밖은
   `awaiting_approval`).
 - 답은 먼저 온 것만 받는다. `WHERE status = 'pending'`으로 갱신해서 두 번째 답은 고칠 행을 찾지 못한다.
@@ -374,7 +390,7 @@ Memory와 MySQL은 기한을 계산할 때 기간에서 1마이크로초 미만�
 - 담당 기한이 지난 run
 - 때가 된 RunObserver 행(`next_attempt_at`이 지난 것)
 - 만료 시각이 지난 `st_questions`의 열린 행 모두(위 표의 "만료"). Client Tool 호출은 시계가 가기 시작한
-  뒤 `client_tool_timeout`이 지나면 만료된다
+  뒤 `limits.client_tool_timeout`이 지나면 만료된다
 - 지울 이벤트가 있는 thread(`oldest_event_at`이 24시간보다 오래된 것, `ix_scopes_oldest_event`)
 
 지우기의 후보는 지울 것이 있는 thread뿐이다. 가장 오래된 이벤트가 모두 도는 run의 것인 thread는 후보가 아니다.
@@ -382,7 +398,7 @@ Memory와 MySQL은 기한을 계산할 때 기간에서 1마이크로초 미만�
 이어 가는 run을 만드는 찾기는 없다. 이어 가는 run은 답이나 만료의 트랜잭션이 고르거나 만들고, 읽히지 않은 답을 남기고 끝나는 run이 그 답을 읽을 run을 줄 세운다. 아무도 시작하지 않은 줄 선 이어 가는 run은 시작할 수 있는 run을 찾는 데서 찾는다. 멈추거나 실패하거나 결과를 쓰지 않고 끝난 이어 가는 run 대신
 새로 만드는 것은 없다. 그 호출들은 그 Agent의 다음 run이 결과 없는 호출을 대신하는 결과로 읽는다.
 
-맡는 것은 `max_concurrent_runs`까지다. thread가 한가한지(도는 run이 없다, 지금 시작할 수 있는 줄 선 run이 없다,
+맡는 것은 `worker.max_concurrent_runs`까지다. thread가 한가한지(도는 run이 없다, 지금 시작할 수 있는 줄 선 run이 없다,
 끝난 run의 RunObserver를 모두 한 번씩 불러 보았다)는 Store가 한 번의 읽기로 답한다([stonetread-agui](output.md#끝나는-방법)). 남의 run은 자기 DB 호출이 담당 기한의 길이만큼 끊김 없이
 성공한 뒤에만, 그리고 담당 기한이 여유 있게 지난 run만 인계받는다.
 
@@ -430,7 +446,7 @@ run 종료를 커밋할 때 등록된 RunObserver마다 전달할 행을 만든�
 
 1. 종료를 기록한 워커가 먼저 전달을 시도한다. 다른 워커는 해당 RunObserver 이름을 등록하고 `next_attempt_at`에 도달한 행만 받을 수 있다.
 2. 워커가 행을 받으면 `next_attempt_at`을 30초 뒤로 옮긴다. 이 기한은 연장하지 않는다. 호출을 완료하면 행을 삭제하지만, 워커가 중단되거나 호출이 기한을 넘기면 다른 워커가 같은 run을 전달할 수 있다. 앱의 갱신은 재전달을 감안해야 한다.
-3. 실패 시 1초, 2초, 4초로 재시도 간격을 늘리고 최대 간격을 5분으로 제한한다. run 종료 시각을 기준으로 `observer_retry_for`(기본 24시간)를 지난 뒤에도 실패하면 `abandoned_at`을 기록하고 마지막 오류를 `ERROR` 수준으로 남긴다.
+3. 실패 시 1초, 2초, 4초로 재시도 간격을 늘리고 최대 간격을 5분으로 제한한다. run 종료 시각을 기준으로 `worker.observer_retry_for`(기본 24시간)를 지난 뒤에도 실패하면 `abandoned_at`을 기록하고 마지막 오류를 `ERROR` 수준으로 남긴다.
 
 대기열의 다음 run은 RunObserver의 완료를 기다리지 않으므로 여러 run의 전달 순서는 보장되지 않는다. [완료 알림을 받는 앱 예제](../examples/memory.md#끝난-run을-피드에-쓰기)
 
@@ -521,7 +537,7 @@ run 종료를 커밋할 때 등록된 RunObserver마다 전달할 행을 만든�
 자식이나 팀 작업이 남아 있으면 `active`가 참일 수 있다. 기존 구독의 종료 조건은 그대로다.
 
 - `usage`는 보존 중인 각 실행 범위의 `st_runs.token_usage`를 한 번씩 합산한다. 종료 전이거나 시작하지 않은 run의 미확정 값은 `None`이다.
-- `Runtime::task_usage(&thread, task_id, &by)`는 해당 비동기 작업의 직접 사용량과 하위 작업을 포함한 `subtree_usage`를 구분한다. 같은 인스턴스를 재사용한 후속 작업도 작업 ID가 다르면 별도로 센다.
+- `task.usage(&by)`는 해당 비동기 작업의 직접 사용량과 하위 작업을 포함한 `subtree_usage`를 구분한다. 같은 인스턴스를 재사용한 후속 작업도 작업 ID가 다르면 별도로 센다.
 - 캐시 토큰은 입력에, 추론 토큰은 출력에 이미 포함된다. 대화 총량에 작업별 집계나 하위 합계를 다시 더하지 않는다.
 
 ## 스키마 검증

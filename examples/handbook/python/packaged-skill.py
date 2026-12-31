@@ -30,7 +30,7 @@ async def main() -> None:
             [question] = (await run.wait()).interrupts
             assert question.tool == "read_skill"
             answer = Answer.approve(question.id, remember="thread")
-            resumed = await runtime.answer(run, [answer], by="user:lee")
+            resumed = await run.answer([answer], by="user:lee")
             result = await resumed.wait()
 
     assert any("references/format.md" in m.text for m in model.requests[1].messages)

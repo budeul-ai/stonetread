@@ -84,7 +84,7 @@ pub(super) async fn finished(inner: &Inner, row: &TeamRecord, team: &Team) -> Re
     let Some(settled_at) = team.settled_at_ms else {
         return Ok(());
     };
-    let retry_until = after(settled_at, inner.settings.observer_retry_for);
+    let retry_until = after(settled_at, inner.settings.worker.observer_retry_for);
     let now = now_ms(inner).await?;
     for (name, attempt) in &team.observers {
         if attempt.next_ms > now || inner.queue.is_closed() {

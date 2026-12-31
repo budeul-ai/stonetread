@@ -11,9 +11,22 @@ from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 from stonetread import (
-    Agent, Answer, AnswerNotAllowedError, Author, MemoryStore, PendingQuestion,
-    QuestionNotPendingError, RunStart, Runtime, SSE_HEADERS, Skill, SkillToolset, ToolContext, ToolError, qwen_cloud, tool,
+    agui,
+    Agent,
+    Answer,
+    Author,
+    MemoryStore,
+    PendingQuestion,
+    RunStart,
+    Runtime,
+    Skill,
+    SkillToolset,
+    ToolContext,
+    ToolError,
+    qwen_cloud,
+    tool,
 )
+from stonetread.errors import AnswerNotAllowedError, QuestionNotPendingError
 from stonetread.testing import Call, ScriptedProvider, Text
 
 MEMBER = Author("user:mina", name="민아")
@@ -91,7 +104,7 @@ async def lifespan(app: FastAPI):
     async def resolve(start: RunStart) -> Agent:
         # 요청마다 대본을 분리해 서로 다른 대화가 동시에 진행될 수 있다.
         return Agent(
-            "booking", model=model or f"scripted:{start.thread_id}", toolsets=[booking],
+            "booking", model=model or f"scripted:{start.thread_id}", skills=[booking],
             instructions="회의실 예약 요청이 오면 booking 스킬을 읽고 안내에 따라 한국어로 답하세요.",
         )
 
@@ -133,11 +146,11 @@ async def submit(request_id: UUID, slot: Slot, request: Request, user: User):
         "threadId": thread, "runId": thread, "state": {}, "context": [], "forwardedProps": {}, "tools": [],
         "messages": [{"role": "user", "id": f"request-{thread}", "content": f"{slot.label()} 예약을 신청합니다."}],
     }
-    response = await runtime.respond(thread, "booking", body, by=user)
+    response = await agui.respond(runtime, thread, "booking", body, by=user)
     return StreamingResponse(
         response.as_sse(),
         media_type="text/event-stream",
-        headers=SSE_HEADERS,
+        headers=agui.SSE_HEADERS,
     )
 
 
@@ -153,7 +166,7 @@ async def inspect_request(request_id: UUID, request: Request, user: User):
     runtime: Runtime = request.app.state.runtime
     return {
         "slot": slot, "confirmed": reservation is not None and reservation[0] == thread,
-        "snapshot": await runtime.snapshot(thread),
+        "snapshot": await agui.snapshot(runtime, thread),
     }
 
 

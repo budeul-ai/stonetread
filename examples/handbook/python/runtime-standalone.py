@@ -1,6 +1,6 @@
 import asyncio
 
-from stonetread import Agent, MemoryStore, Message, Runtime
+from stonetread import Agent, MemoryStore, Message, RunRef, Runtime
 from stonetread.testing import ScriptedProvider, Text
 
 
@@ -14,7 +14,7 @@ async def main() -> None:
         revision_id = "minutes-42-v1"
         source = [Message.user("회의 원문: 금요일에 배포한다.")]
         await runtime.run(agent="writer", threadless=True, run_id=revision_id, messages=source)
-        reopened = await runtime.run_handle(run_id=revision_id)
+        reopened = runtime.run_handle(RunRef(None, revision_id))
         result = await reopened.wait()
         assert result.outcome == "succeeded", result.error
         print(f"{revision_id} → {result.text}")

@@ -9,8 +9,8 @@ use stonetread::testing::{Pause, Reply, ScriptedProvider};
 async fn main() -> anyhow::Result<()> {
     let thread = ThreadId::from("meeting");
     let owner = Author::user("sam");
-    let pine = Message::user("소나무실 정원은?").author(&owner).id("pine");
-    let maple = Message::user("단풍실 정원은?").author(&owner).id("maple");
+    let pine = Message::user("소나무실 정원은?").id("pine");
+    let maple = Message::user("단풍실 정원은?").id("maple");
     let pause = Pause::new();
     let model = ScriptedProvider::new()
         .then(Reply::text("기본 정원은 10명입니다.").pause_after(0, pause.clone()))
@@ -25,26 +25,22 @@ async fn main() -> anyhow::Result<()> {
         .store(MemoryStore::new())
         .agent(agent)
         .model_provider(model.clone())
-        .max_concurrent_runs(2)
+        .worker(WorkerSettings {
+            max_concurrent_runs: 2,
+            ..WorkerSettings::default()
+        })
         .build()
         .await?;
     rt.append(&thread, [Message::user("팀 회의 준비").author(&owner)])
         .await?;
 
-    let inherit = TaskOptions::new().inherit_context(true);
-    let a = rt
-        .start_task_for_message(
-            &thread,
-            "office",
-            &owner,
-            pine,
-            inherit.clone().publish_result(true),
-        )
-        .await?;
+    let pine_task = TaskRequest::for_message(&thread, "office", &owner, pine)
+        .inherit_context(true)
+        .publish_result(true);
+    let a = rt.start_task(pine_task).await?;
     tokio::time::timeout(Duration::from_secs(5), pause.entered()).await?;
-    let b = rt
-        .start_task_for_message(&thread, "office", &owner, maple, inherit)
-        .await?;
+    let maple_task = TaskRequest::for_message(&thread, "office", &owner, maple);
+    let b = rt.start_task(maple_task).await?;
 
     // B의 답은 검토 후 공유한다. 그동안 A에만 추가 지시를 보낸다.
     let review = tokio::time::timeout(Duration::from_secs(5), b.wait()).await??;
@@ -71,11 +67,17 @@ async fn main() -> anyhow::Result<()> {
         [tasks[0].id.as_str(), tasks[1].id.as_str()],
         [a.id(), b.id()]
     );
-    let a_runs = rt.task_usage(&thread, a.id(), &owner).await?.run_ids.len();
-    let b_runs = rt.task_usage(&thread, b.id(), &owner).await?.run_ids.len();
+    let a_runs = a.usage(&owner).await?.run_ids.len();
+    let b_runs = b.usage(&owner).await?.run_ids.len();
     assert_eq!((a_runs, b_runs), (2, 1));
     let requests = model.requests();
     assert!(requests[0].messages()[0].text().contains("팀 회의 준비"));
+    ensure!(
+        !requests[1]
+            .messages()
+            .iter()
+            .any(|m| m.text().contains("팀 회의 준비"))
+    );
     assert!(
         requests[2]
             .messages()

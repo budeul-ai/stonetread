@@ -180,7 +180,7 @@ impl Host {
         let by = cx.requested_by().ok_or_else(unavailable)?;
         let journal = self
             .store
-            .task_journal(link, by)
+            .task_journal(&link.thread, &link.task, by)
             .await
             .map_err(|_| unavailable())?
             .filter(|j| j.instance_id == link.instance && !j.status.is_terminal() && j.unfinished)

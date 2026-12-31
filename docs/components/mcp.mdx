@@ -55,6 +55,7 @@ where
 ```rust
 use stonetread::mcp::{McpBinding, McpServer};
 use stonetread::prelude::*;
+use stonetread::definition::{AgentSpecError, ToolsetRequest};
 
 fn endpoints() -> Result<AgentCatalog, AgentSpecError> {
     let mut catalog = AgentCatalog::builder();

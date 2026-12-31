@@ -11,7 +11,7 @@ import asyncio
 import sys
 import time
 
-from stonetread import Agent, MemoryStore, Message, Runtime, tool
+from stonetread import Agent, MemoryStore, Message, Runtime, tool, WorkerSettings
 from stonetread.testing import Call, ScriptedProvider, Text
 
 RUNS = 20
@@ -44,8 +44,7 @@ async def main(case: str) -> None:
         store=MemoryStore(),
         model_providers=[model],
         agents=[Agent("a", model="scripted", tools=[slow_async, slow_def, send])],
-        flush_interval=0.01,
-        shutdown_timeout=0.2,
+        worker=WorkerSettings(flush_interval=0.01, shutdown_timeout=0.2),
     )
     await runtime.start()
     runs = [await runtime.run(f"t-{i}", "a", messages=[Message.user("해 줘", author="user:1")]) for i in range(RUNS)]

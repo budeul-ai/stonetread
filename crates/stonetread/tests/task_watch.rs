@@ -8,13 +8,14 @@ use std::time::Duration;
 use serde_json::json;
 use stonetread::prelude::*;
 use stonetread::testing::{Pause, Reply, ScriptedProvider};
+use stonetread::{ErrorCode, ExecutionScope, TaskSnapshot, TaskStatus};
 use stonetread_store::testing::TestDatabase;
 use tokio::time::timeout;
 
 async fn host(store: impl stonetread::IntoStore, model: &ScriptedProvider) -> Runtime {
     Runtime::builder()
         .store(store)
-        .flush_interval(Duration::from_millis(2))
+        .worker(crate::support::test_worker())
         .model_provider(model.clone())
         .agent(
             Agent::builder("lead")
@@ -74,7 +75,13 @@ async fn changes(first: impl stonetread::IntoStore, second: impl stonetread::Int
     let mut mine = observer.watch_tasks(&thread, &sam).await.unwrap();
     let mut theirs = observer.watch_tasks(&thread, &pat).await.unwrap();
     let task = publisher
-        .start_task(&thread, "lead", &sam, "one", "Investigate.")
+        .start_task(TaskRequest::new(
+            &thread,
+            "lead",
+            &sam,
+            "one",
+            "Investigate.",
+        ))
         .await
         .unwrap();
 
@@ -226,14 +233,21 @@ async fn a_tombstone_hides_both_private_journals_and_public_messages() -> stonet
         "public"
     );
     let child = rt.subagent_runs(&thread).await?.remove(0).run;
-    let child_handle = rt.run_handle(&child).await?;
+    let child_handle = rt.run_handle(&child);
     let task = rt
-        .start_task(&thread, "lead", &by, "one", "private request")
+        .start_task(TaskRequest::new(
+            &thread,
+            "lead",
+            &by,
+            "one",
+            "private request",
+        ))
         .await?;
     let instance = RunId::from(support::within("task", task.wait()).await?.instance_id);
     let private = RunRef::new(ExecutionScope::standalone(&instance), instance);
-    for (reference, expected) in [(&child, "child"), (&private, "private")] {
-        let journal = rt.run_messages(reference).await?;
+    let private_handle = rt.run_handle(&private);
+    for (handle, expected) in [(&child_handle, "child"), (&private_handle, "private")] {
+        let journal = handle.messages().await?;
         assert_eq!(journal.last().unwrap().message.text(), expected);
     }
     // Simulate a process stopping after the mark, before the first purge.
@@ -248,9 +262,9 @@ async fn a_tombstone_hides_both_private_journals_and_public_messages() -> stonet
         rt.subagent_runs(&thread).await.unwrap_err().code(),
         ErrorCode::ThreadDeleted
     );
-    for reference in [&child, &private] {
+    for handle in [&child_handle, &private_handle] {
         assert_eq!(
-            rt.run_messages(reference).await.unwrap_err().code(),
+            handle.messages().await.unwrap_err().code(),
             ErrorCode::ThreadDeleted
         );
     }

@@ -6,6 +6,7 @@ use serde::Deserialize;
 use stonetread::agui;
 use stonetread::prelude::*;
 use stonetread::testing::ScriptedProvider;
+use stonetread::{agui::Subscribe, shutdown_signal};
 
 #[derive(Deserialize)]
 struct Cursor {
@@ -33,16 +34,16 @@ async fn start(
     Query(cursor): Query<Cursor>,
     agui::Input(request): agui::Input,
 ) -> Result<agui::Sse, (StatusCode, String)> {
-    let stream = runtime
-        .respond_thread(
-            &thread,
-            "assistant",
-            &request,
-            &Author::user("demo"),
-            cursor.after,
-        )
-        .await
-        .map_err(http_error)?;
+    let stream = agui::respond_thread(
+        &runtime,
+        &thread,
+        "assistant",
+        &request,
+        &Author::user("demo"),
+        cursor.after,
+    )
+    .await
+    .map_err(http_error)?;
     Ok(agui::sse(stream))
 }
 
@@ -54,7 +55,9 @@ async fn events(
 ) -> Result<agui::Sse, (StatusCode, String)> {
     let after = cursor.after.or_else(|| agui::last_event_id(&headers));
     let at = after.map_or_else(Subscribe::join, Subscribe::after);
-    let stream = runtime.subscribe(&thread, at).await.map_err(http_error)?;
+    let stream = agui::subscribe(&runtime, &thread, at)
+        .await
+        .map_err(http_error)?;
     Ok(agui::sse(stream))
 }
 
@@ -63,17 +66,15 @@ async fn accept(
     Path(thread): Path<ThreadId>,
     agui::Input(request): agui::Input,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    let me = Author::user("demo");
-    let received = runtime
-        .receive(&thread, &request, &me)
-        .await
-        .map_err(http_error)?;
-    if !received.messages.is_empty() {
-        let run = RunRequest::new(&thread, "assistant")
-            .requested_by(me)
-            .client_tools(received.client_tools);
-        runtime.run(run).await.map_err(http_error)?;
-    }
+    agui::accept(
+        &runtime,
+        &thread,
+        "assistant",
+        &request,
+        &Author::user("demo"),
+    )
+    .await
+    .map_err(http_error)?;
     Ok(StatusCode::ACCEPTED)
 }
 

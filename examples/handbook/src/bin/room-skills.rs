@@ -72,32 +72,21 @@ async fn main() -> Result<()> {
         .delegated_approvals(true)
         .build()
         .await?;
-    let checked = rt.check_agent(AgentSpec::from_yaml(DESK)?).await?;
+    let checked = rt.validator()?.check(AgentSpec::from_yaml(DESK)?).await?;
     roles.create(checked, &Author::user("editor")).await?;
 
     // Free rooms are visible without a skill. Booking still needs the booking skill.
-    let query = rt
-        .start_task_with(
-            &ThreadId::from("east-desk"),
-            "desk",
-            &sam,
-            "q1",
-            "Which rooms are free?",
-            TaskOptions::new(),
-        )
-        .await?;
+    let request = TaskRequest::new("east-desk", "desk", &sam, "q1", "Which rooms are free?");
+    let query = rt.start_task(request).await?;
     ensure!(query.wait().await?.status == TaskStatus::Completed);
     ensure!(east.calls().len() == 1 && west.calls().is_empty());
     ensure!(!model.requests()[0].tool_names().contains(&"calendar__book"));
 
     let room = ThreadId::from("west-desk");
     let task = rt
-        .start_task_for_message(
-            &room,
-            "desk",
-            &lee,
-            Message::user("Book Maple").id("q2"),
-            TaskOptions::new().skills(["lookup", "booking"]),
+        .start_task(
+            TaskRequest::for_message(&room, "desk", &lee, Message::user("Book Maple").id("q2"))
+                .skills(["lookup", "booking"]),
         )
         .await?;
     let questions = task

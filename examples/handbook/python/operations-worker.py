@@ -3,17 +3,19 @@ import os
 from uuid import uuid4
 
 from stonetread import (
+    ExecutionLimits,
+    WorkerSettings,
     Agent,
     Compaction,
     ContextPolicy,
     MemoryStore,
     Message,
     ModelSpec,
-    MysqlStore,
     OutputSpeed,
     Runtime,
     SummaryPolicy,
 )
+from stonetread.store import MysqlStore
 from stonetread.testing import ScriptedProvider, Text
 
 
@@ -38,11 +40,9 @@ async def main() -> None:
         run_summary=SummaryPolicy.cut(request_chars=400, response_chars=800),
     )
     runtime = Runtime(
-        store=store, worker_name=worker,
-        lease_duration=15.0, flush_interval=0.1,
-        max_concurrent_runs=200, max_attempts=5,
-        shutdown_timeout=20.0, client_tool_timeout=60.0,
-        observer_retry_for=24 * 3600.0, handle_signals=True,
+        store=store,
+        worker=WorkerSettings(name=worker, max_concurrent_runs=200),
+        limits=ExecutionLimits(operation_max_model_calls=12, operation_timeout=180),
         model_providers=[model], agents=[Agent("writer", model="scripted")],
         output_speed=OutputSpeed.unlimited(), context_policy=policy,
     )

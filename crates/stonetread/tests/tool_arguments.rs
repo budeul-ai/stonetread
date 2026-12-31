@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::json;
+use stonetread::Outcome;
 use stonetread::Store;
 use stonetread::prelude::*;
 use stonetread::testing::ScriptedProvider;
@@ -61,7 +62,10 @@ async fn runtime(
         .store(store)
         .data(calls.clone())
         .model_provider(model.clone())
-        .flush_interval(Duration::from_millis(2))
+        .worker(stonetread::WorkerSettings {
+            flush_interval: Duration::from_millis(2),
+            ..stonetread::WorkerSettings::default()
+        })
         .gate(|call, cx| async move {
             record(&cx, Seen::App(call.arguments));
             PermissionDecision::Open

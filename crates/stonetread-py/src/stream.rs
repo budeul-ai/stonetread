@@ -9,8 +9,8 @@ use pyo3::exceptions::{PyStopAsyncIteration, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyString};
 use stonetread::{
-    Author, RunId, RunTextCursor, RunTextEvent, RunTextStream, Subscribe, Subscription, TaskWatch,
-    ThreadId, ThreadWatch, agui,
+    Author, RunId, ThreadId, agui, agui::RunTextCursor, agui::RunTextEvent, agui::RunTextStream,
+    agui::Subscribe, agui::Subscription, agui::ThreadWatch, task::TaskWatch,
 };
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
@@ -133,10 +133,9 @@ impl ResponseSubscription {
     ) -> PyResult<Opening<'py, Self>> {
         let thread = ThreadId::parse(thread).map_err(|error| errors::to_py(py, &error))?;
         let state = StreamState::new(None);
-        let opening = state.open(
-            py,
-            async move { facade.get()?.subscribe(&thread, at).await },
-        )?;
+        let opening = state.open(py, async move {
+            agui::subscribe(&facade.get()?, &thread, at).await
+        })?;
         Ok((Self { state }, opening))
     }
 
@@ -151,10 +150,7 @@ impl ResponseSubscription {
         let at = after.map_or_else(Subscribe::beginning, Subscribe::after);
         let state = StreamState::new(None);
         let opening = state.open(py, async move {
-            facade
-                .get()?
-                .subscribe_task(&thread, &task_id, &by, at)
-                .await
+            agui::subscribe_task(&facade.get()?, &thread, &task_id, &by, at).await
         })?;
         Ok((Self { state }, opening))
     }
@@ -260,10 +256,7 @@ impl RunTextSubscription {
     ) -> PyResult<Opening<'_, Self>> {
         let state = StreamState::new(None);
         let opening = state.open(py, async move {
-            facade
-                .get()?
-                .subscribe_run_text(&thread, &run_id, &by, after.as_ref())
-                .await
+            agui::subscribe_run_text(&facade.get()?, &thread, &run_id, &by, after.as_ref()).await
         })?;
         Ok((Self { state }, opening))
     }
@@ -303,7 +296,10 @@ impl WatchSubscription {
             .map(|thread| ThreadId::parse(thread).map_err(|error| errors::to_py(py, &error)))
             .collect::<PyResult<Vec<_>>>()?;
         let state = StreamState::new(None);
-        let opening = state.open(py, async move { facade.get()?.watch(threads).await })?;
+        let opening = state.open(
+            py,
+            async move { agui::watch(&facade.get()?, threads).await },
+        )?;
         Ok((Self { state }, opening))
     }
 }

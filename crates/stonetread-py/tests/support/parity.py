@@ -33,6 +33,7 @@ FILES = {
     "test_example_skills_and_toolsets.py": "example_skills_and_toolsets.rs",
     "test_skill_toolset.py": "example_skills_and_toolsets.rs",
     "test_run_text.py": "run_text.rs",
+    "test_run_progress.py": None,
     "test_runtime.py": "runtime.rs",
     "test_hooks.py": "hooks.rs",
     "test_observer.py": "observer.rs",
@@ -46,6 +47,7 @@ FILES = {
     "test_delegated_approvals.py": None,
     "test_gemini.py": "gemini.rs",
     "test_definitions.py": "definitions.rs",
+    "test_execution_policy.py": "execution_policy.rs",
 }
 # Rust files whose tests without a Python twin are listed as `rust_only`, with the twin files'.
 ALSO_SCANNED = ["shutdown.rs", "sigterm.rs"]

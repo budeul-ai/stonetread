@@ -210,6 +210,10 @@ pub struct AgentSpec {
     pub skills: Vec<Reference<SkillRef>>,
     #[serde(default)]
     pub subagents: Vec<SubagentRef>,
+    /// Registered logical lead for opt-in task tools on conversation turns.
+    /// The host authorizes each use separately.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub background_agent: Option<AgentKey>,
     pub max_steps: Option<u32>,
     pub max_tool_calls: Option<u32>,
     #[serde(default)]
@@ -218,21 +222,85 @@ pub struct AgentSpec {
     pub metadata: JsonObject,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct AgentUses {
-    pub model: ModelRef,
+/// A present toolset either selects all registered members or an explicit subset.
+/// Missing toolsets have no entry in [`AgentResources::members`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    content = "members",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+pub enum ToolsetSelection {
+    All,
+    /// An empty set selects no members.
+    Selected(BTreeSet<String>),
+}
+
+impl ToolsetSelection {
+    /// Check every explicit member. A wildcard cannot prove a restricted allowlist.
+    pub fn allows_only(&self, mut allowed: impl FnMut(&str) -> bool) -> bool {
+        matches!(self, Self::Selected(names) if names.iter().all(|name| allowed(name)))
+    }
+
+    /// Merge one requirement. A wildcard already includes every member.
+    pub fn select(&mut self, member: &str) {
+        if let Self::Selected(names) = self {
+            names.insert(member.into());
+        }
+    }
+}
+
+/// Resources declared by a spec, resolved by a catalog, or observed by an
+/// execution policy. This summary neither grants access nor records actual calls.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentResources {
+    /// Absent only for model-free execution.
+    pub model: Option<ModelRef>,
+    /// Exact names, including explicitly selected toolset members after resolution.
     pub tools: BTreeSet<String>,
-    pub toolsets: BTreeSet<String>,
-    pub accounts: BTreeSet<String>,
-    /// Stable non-secret account IDs by toolset, including runtime selections.
+    /// Declared account hints by toolset. Never use these to authorize a connection.
+    pub selectors: BTreeMap<String, String>,
+    /// Stable non-secret connection IDs confirmed by the host, keyed by toolset.
     pub connections: BTreeMap<String, String>,
-    /// Names explicitly narrowed to require approval by this definition.
+    /// Confirmed connection IDs of bound local tools, keyed by exact tool name.
+    pub local_connections: BTreeMap<String, String>,
+    /// Names requiring approval by declaration or implementation.
     pub approval_required: BTreeSet<String>,
-    /// None means all members allowed by the registered toolset. An empty set selects none.
-    pub members: BTreeMap<String, Option<BTreeSet<String>>>,
+    pub members: BTreeMap<String, ToolsetSelection>,
     pub preloaded_skills: BTreeSet<String>,
     pub skills: BTreeSet<String>,
     pub subagents: BTreeSet<AgentKey>,
+    /// Declared or host-bound lead, independent of synchronous delegation.
+    pub background_agent: Option<AgentKey>,
+}
+
+impl AgentResources {
+    /// Selected toolsets, including those with no selected members.
+    pub fn toolsets(&self) -> impl Iterator<Item = &str> {
+        self.members.keys().map(String::as_str)
+    }
+
+    /// Distinct host-confirmed connections. Declared selectors are excluded.
+    #[must_use]
+    pub fn connection_ids(&self) -> BTreeSet<&str> {
+        self.connections
+            .values()
+            .chain(self.local_connections.values())
+            .map(String::as_str)
+            .collect()
+    }
+
+    /// Exact names excluding confirmed member references. Local group and tool
+    /// names may contain a double underscore even without a toolset.
+    pub fn local_tools(&self) -> impl Iterator<Item = &str> {
+        self.tools.iter().map(String::as_str).filter(|name| {
+            !crate::split_toolset_tool(name).is_some_and(|(set, member)| {
+                matches!(self.members.get(set), Some(ToolsetSelection::Selected(names)) if names.contains(member))
+            })
+        })
+    }
 }
 
 impl AgentSpec {
@@ -249,11 +317,14 @@ impl AgentSpec {
         spec.validate()?;
         Ok(spec)
     }
+    /// Only the names and selectors present in this definition, before catalog resolution.
     #[must_use]
-    pub fn uses(&self) -> AgentUses {
-        AgentUses {
-            model: self.model.clone(),
-            connections: self
+    pub fn declared_resources(&self) -> AgentResources {
+        AgentResources {
+            model: Some(self.model.clone()),
+            connections: BTreeMap::new(),
+            local_connections: BTreeMap::new(),
+            selectors: self
                 .toolsets
                 .iter()
                 .filter_map(|r| Some((r.name().into(), r.options()?.account.clone()?)))
@@ -278,7 +349,9 @@ impl AgentSpec {
                         r.name().to_owned(),
                         r.options()
                             .and_then(|o| o.tools.as_ref())
-                            .map(|m| m.iter().cloned().collect()),
+                            .map_or(ToolsetSelection::All, |m| {
+                                ToolsetSelection::Selected(m.iter().cloned().collect())
+                            }),
                     )
                 })
                 .collect(),
@@ -289,14 +362,9 @@ impl AgentSpec {
                 .map(|r| r.name().to_owned())
                 .collect(),
             tools: self.tools.iter().map(|v| v.name().to_owned()).collect(),
-            toolsets: self.toolsets.iter().map(|v| v.name().to_owned()).collect(),
-            accounts: self
-                .toolsets
-                .iter()
-                .filter_map(|v| v.options()?.account.clone())
-                .collect(),
             skills: self.skills.iter().map(|v| v.name().to_owned()).collect(),
             subagents: self.subagents.iter().map(|v| v.key.clone()).collect(),
+            background_agent: self.background_agent.clone(),
         }
     }
     fn check_references(&self, check: &mut impl FnMut(bool, &str, &str)) {
@@ -305,6 +373,13 @@ impl AgentSpec {
                 *limit > 0 && crate::limits::check_tool_name(name).is_ok(),
                 &format!("tool_call_limits.{name}"),
                 "invalid name or limit",
+            );
+        }
+        if let Some(lead) = &self.background_agent {
+            check(
+                lead.validate().is_ok(),
+                "background_agent",
+                "invalid lead key",
             );
         }
         for (i, s) in self.subagents.iter().enumerate() {

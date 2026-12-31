@@ -2,8 +2,7 @@
 use anyhow::{Result, ensure};
 use axum::{Json, Router, http::header, routing::post};
 use serde_json::{Value, json};
-use stonetread::prelude::*;
-use stonetread::{OpenAiCompatible, ToolCapabilities, ToolLoading, ToolPolicy};
+use stonetread::{OpenAiCompatible, ToolCapabilities, ToolLoading, ToolPolicy, prelude::*};
 
 struct Distance;
 
@@ -54,7 +53,7 @@ async fn main() -> Result<()> {
             .agent(agent)
             .build()
             .await?;
-        let request = RunRequest::new("demo", "converter").message(Message::user("3 km는 몇 m야?"));
+        let request = RunRequest::new("demo", "converter").message("3 km는 몇 m야?");
         let answer = runtime.run(request).await?.wait().await?;
         runtime.shutdown().await;
         ensure!(answer.outcome == Outcome::Succeeded, "{:?}", answer.outcome);

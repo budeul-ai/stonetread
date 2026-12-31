@@ -20,6 +20,7 @@ mod app;
 mod support;
 
 use std::time::Duration;
+use stonetread::agui;
 
 use futures::future::BoxFuture;
 use serde_json::json;
@@ -28,6 +29,10 @@ use stonetread::model::{ModelError, ModelRequest, ModelStream};
 use stonetread::prelude::*;
 use stonetread::testing::{Pause, Reply, ScriptedProvider};
 use stonetread::{ClockOffset, ModelProvider, OpenAiCompatible, Store};
+use stonetread::{
+    Compaction, ContextPolicy, ErrorCode, ModelSpec, Outcome, OutputSpeed, QuestionKind, RunStart,
+    SummaryPolicy, agui::Subscribe, store::MysqlStore,
+};
 use support::{calls, questions, runs, wait_until, within};
 
 use app::{Db, Feed, Instances};
@@ -39,6 +44,7 @@ use app::{Db, Feed, Instances};
 async fn operations_block_1(db: Db) -> anyhow::Result<()> {
     use std::time::Duration;
     use stonetread::prelude::*;
+    use stonetread::{Compaction, ContextPolicy, ModelSpec, OutputSpeed, SummaryPolicy, store::MysqlStore};
 
     let url = std::env::var("DATABASE_URL")?;
     // 모든 pod가 같은 데이터베이스를 쓴다. connect는 스키마를 올리지 않는다. 배포할 때 migrate가 올린다.
@@ -47,13 +53,16 @@ async fn operations_block_1(db: Db) -> anyhow::Result<()> {
     let runtime = Runtime::builder()
         .store(store)
         // run을 맡은 pod로 적히는 이름. Kubernetes라면 pod 이름을 준다.
-        .worker_name(std::env::var("POD_NAME").unwrap_or_else(|_| "local".into()))
-        .lease_duration(Duration::from_secs(15))
-        .flush_interval(Duration::from_millis(100))
-        .max_concurrent_runs(200)
-        .max_attempts(5) // 이 run 때문에 pod가 거듭 죽으면 여기서 멈춘다
-        .shutdown_timeout(Duration::from_secs(20))
-        .client_tool_timeout(Duration::from_secs(60))
+        .worker(stonetread::WorkerSettings {
+            name: std::env::var("POD_NAME").unwrap_or_else(|_| "local".into()),
+            max_concurrent_runs: 200,
+            ..stonetread::WorkerSettings::default()
+        })
+        .limits(stonetread::ExecutionLimits {
+            operation_max_model_calls: Some(12),
+            operation_timeout: Some(Duration::from_secs(180)),
+            ..stonetread::ExecutionLimits::default()
+        })
         .model_provider(
             qwen_cloud()?
                 // 이 예제는 모델 창을 131,072토큰으로 가정한다. 모델 사양을 생략하면 기본값은 32,000이다.
@@ -81,6 +90,7 @@ async fn operations_block_1(db: Db) -> anyhow::Result<()> {
 async fn operations_block_store_choice() -> anyhow::Result<()> {
     use std::sync::Arc;
     use stonetread::prelude::*;
+    use stonetread::store::MysqlStore;
     use stonetread::Store;
 
     // DATABASE_URL이 있으면 MySQL, 없으면 메모리. 메모리의 것은 프로세스가 끝나면 없어진다.
@@ -142,13 +152,16 @@ async fn the_settings_of_the_page(store: impl Store, db: Db) -> anyhow::Result<R
     let runtime = Runtime::builder()
         .store(store)
         // run을 맡은 pod로 적히는 이름. Kubernetes라면 pod 이름을 준다.
-        .worker_name(std::env::var("POD_NAME").unwrap_or_else(|_| "local".into()))
-        .lease_duration(Duration::from_secs(15))
-        .flush_interval(Duration::from_millis(100))
-        .max_concurrent_runs(200)
-        .max_attempts(5) // 이 run 때문에 pod가 거듭 죽으면 여기서 멈춘다
-        .shutdown_timeout(Duration::from_secs(20))
-        .client_tool_timeout(Duration::from_secs(60))
+        .worker(stonetread::WorkerSettings {
+            name: std::env::var("POD_NAME").unwrap_or_else(|_| "local".into()),
+            max_concurrent_runs: 200,
+            ..stonetread::WorkerSettings::default()
+        })
+        .limits(stonetread::ExecutionLimits {
+            operation_max_model_calls: Some(12),
+            operation_timeout: Some(Duration::from_secs(180)),
+            ..stonetread::ExecutionLimits::default()
+        })
         .model_provider(
             OpenAiCompatible::new("qwen", "http://127.0.0.1:9/v1", "not-a-key")? // changed: line 49
                 // 이 예제는 모델 창을 131,072토큰으로 가정한다. 모델 사양을 생략하면 기본값은 32,000이다.
@@ -213,15 +226,41 @@ async fn settings_out_of_range_are_invalid_argument() {
     };
     for (setting, wrong) in [
         (
-            "lease_duration",
-            builder()
-                .flush_interval(Duration::from_millis(100))
-                .lease_duration(Duration::from_millis(250)),
+            "worker.lease_duration",
+            builder().worker(stonetread::WorkerSettings {
+                flush_interval: Duration::from_millis(100),
+                lease_duration: Duration::from_millis(250),
+                ..stonetread::WorkerSettings::default()
+            }),
         ),
-        ("max_attempts", builder().max_attempts(0)),
-        ("worker_name", builder().worker_name("")),
-        ("max_concurrent_runs", builder().max_concurrent_runs(0)),
-        ("flush_interval", builder().flush_interval(Duration::ZERO)),
+        (
+            "worker.max_attempts",
+            builder().worker(stonetread::WorkerSettings {
+                max_attempts: 0,
+                ..stonetread::WorkerSettings::default()
+            }),
+        ),
+        (
+            "worker.name",
+            builder().worker(stonetread::WorkerSettings {
+                name: String::new(),
+                ..stonetread::WorkerSettings::default()
+            }),
+        ),
+        (
+            "worker.max_concurrent_runs",
+            builder().worker(stonetread::WorkerSettings {
+                max_concurrent_runs: 0,
+                ..stonetread::WorkerSettings::default()
+            }),
+        ),
+        (
+            "worker.flush_interval",
+            builder().worker(stonetread::WorkerSettings {
+                flush_interval: Duration::ZERO,
+                ..stonetread::WorkerSettings::default()
+            }),
+        ),
     ] {
         let error = wrong.build().await.unwrap_err();
         assert_eq!(error.code(), ErrorCode::InvalidArgument, "{setting}");
@@ -257,7 +296,10 @@ async fn shutdown_ends_subscriptions_first_then_releases_runs() -> stonetread::R
                 .build()?,
         )
         .data(hold.clone())
-        .shutdown_timeout(Duration::from_millis(300))
+        .worker(stonetread::WorkerSettings {
+            shutdown_timeout: Duration::from_millis(300),
+            ..stonetread::WorkerSettings::default()
+        })
         .build()
         .await?;
     let thread = ThreadId::generate();
@@ -267,7 +309,7 @@ async fn shutdown_ends_subscriptions_first_then_releases_runs() -> stonetread::R
         )
         .await?;
     within("the tool", hold.entered()).await;
-    let mut watching = runtime.subscribe(&thread, Subscribe::join()).await?;
+    let mut watching = agui::subscribe(&runtime, &thread, Subscribe::join()).await?;
 
     let shutting = tokio::spawn({
         let runtime = runtime.clone();
@@ -325,7 +367,7 @@ async fn pod(
                 .unwrap(),
         )
         .data(mailer.clone())
-        .flush_interval(Duration::from_millis(2))
+        .worker(crate::support::test_worker())
         .clock(clock.clone())
         .manual_ticks()
         .build()
@@ -389,12 +431,10 @@ async fn a_dead_pods_run_is_taken_over(
                 .build()
                 .unwrap(),
         )
-        .flush_interval(Duration::from_millis(2))
+        .worker(crate::support::test_worker())
         .build()
         .await?;
-    let mut frames = c
-        .subscribe(&thread, Subscribe::beginning().until_idle())
-        .await?;
+    let mut frames = agui::subscribe(&c, &thread, Subscribe::beginning().until_idle()).await?;
     let mut events = Vec::new();
     within("the whole stream", async {
         while let Some(frame) = frames.next().await {
@@ -579,7 +619,10 @@ async fn the_speed_is_found_in_run_agent_model_runtime_order() -> stonetread::Re
         .agent(search)
         .agent(flash)
         .output_speed(OutputSpeed::Unlimited)
-        .flush_interval(Duration::from_millis(100))
+        .worker(stonetread::WorkerSettings {
+            flush_interval: Duration::from_millis(100),
+            ..stonetread::WorkerSettings::default()
+        })
         .manual_ticks()
         .build()
         .await?;
@@ -708,7 +751,7 @@ async fn an_after_position_that_was_pruned_becomes_join() -> stonetread::Result<
 
     clock.advance(Duration::from_hours(25));
     runtime.test_control().tick_sweep().await;
-    let mut frames = runtime.subscribe(&thread, Subscribe::after(1)).await?;
+    let mut frames = agui::subscribe(&runtime, &thread, Subscribe::after(1)).await?;
     let first = within("the first frame", frames.next()).await.unwrap()?;
     assert_eq!(first.seq, None, "a catch-up, as for join");
     assert!(matches!(

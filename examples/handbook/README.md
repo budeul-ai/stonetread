@@ -2,6 +2,14 @@
 
 [빠른 시작](../../docs/examples/quickstart.md)과 [Components](../../docs/components/index.mdx)의 **전체 코드**에 표시되는 파일들이다. Rust 프로그램은 `src/bin/`, Python 프로그램은 `python/`에 있다. 아래 명령은 StoneTread 저장소 루트에서 실행한다.
 
+[Rust](src/bin/import-paths.rs)와 [Python](python/import-paths.py)에서 같은 YAML을 등록하고 안내소 질문 하나에 답한다. 기본 실행 코드와 정의 발행에 필요한 명시적 import를 비교할 수 있다.
+
+```sh
+cargo run --locked --manifest-path examples/handbook/Cargo.toml --bin import-paths
+python3 examples/handbook/python/import-paths.py
+python3 examples/handbook/python/print-catalog.py
+```
+
 ```sh
 cargo run --locked --manifest-path examples/handbook/Cargo.toml --bin quickstart-weather
 uv run --locked --project examples/handbook python examples/handbook/python/quickstart-weather.py
@@ -11,7 +19,14 @@ uv run --locked --project examples/handbook python examples/handbook/python/quic
 
 | 실행하려는 예제 | 준비 |
 | --- | --- |
+| [`catalogue-origin`](src/bin/catalogue-origin.rs) | 모델 대화에서 시작한 도서 조회 두 건을 역순으로 마치고 별도 표시 방에 원 글마다 한 번씩 답한다. |
+| [`background-check`](src/bin/background-check.rs) | 모델의 예약 제안을 거부하고 원 요청에 허용된 조회 한 건만 실행한다. 같은 글에 대한 도구 호출 두 번을 한 Task로 제한한다. |
+| [`parcel-archive`](src/bin/parcel-archive.rs) | 배송 업무의 저장소를 감싸고 실행 워커를 교체한 후 같은 승인 응답을 재전송한다. 운송장이 한 장만 출력되는지 확인한다. |
 | [`keyed-input`](src/bin/keyed-input.rs) | 좌석 예약 승인 응답을 잃은 뒤 같은 결정을 재전송하고, 같은 요청 ID를 다른 좌석에 재사용하면 거절되는지 확인한다. |
+| [`print-catalog`](src/bin/print-catalog.rs) · [Python](python/print-catalog.py) | 워커를 시작하지 않고 후보를 묶어서 검사한 뒤 판본을 발행한다. |
+| [`library-chat`](src/bin/library-chat.rs) · [Python](python/library-chat.py) | 같은 [YAML](fixtures/library-chat.yaml)을 발행한다. 도서관 운영 시간을 바로 안내하고, 독립 검색이 진행되는 동안 다른 Agent에게 책 제목 확인을 맡긴다. |
+| [`library-counter`](src/bin/library-counter.rs) | 기본 도구와 대출 Skill의 추가 도구를 구분하고 정책에서 `AgentResources`를 읽는다. |
+| [`assembly-labels`](src/bin/assembly-labels.rs) | 같은 Agent를 조립하는 동안에만 원 요청 자료를 공유한다. |
 | [`candidate-roster`](src/bin/candidate-roster.rs) | 해안 산책로 안내소가 두 후보의 요약을 전달한다. 선택된 물때 담당자만 실행하고 버스 담당자의 정의는 읽지 않는다. |
 | [`observatory-limits`](src/bin/observatory-limits.rs) | 천문대의 연구 업무만 두 Task와 네 모델 단계로 제한한다. 같은 루트가 맡긴 날씨 확인은 계속 진행한다. 계정이나 DB 없이 `cargo run --locked --manifest-path examples/handbook/Cargo.toml --bin observatory-limits`로 실행한다. |
 | `reservation-receipt` | [방문자와 캘린더 소유자](src/bin/reservation-receipt.rs)가 다른 회의실 예약에서 응답이 끊긴다. 서비스의 예약은 한 건이고 SDK의 원 호출은 미확인 상태다. 기본은 메모리이며 `STONETREAD_HANDBOOK_MYSQL_URL`을 지정하면 전용 MySQL에 스키마를 적용하고 같은 검사를 실행한다. |

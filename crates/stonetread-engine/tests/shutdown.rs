@@ -111,7 +111,7 @@ async fn a_released_run_is_taken_over_without_waiting_for_its_lease(backend: Bac
 async fn shutdown_gives_up_on_a_body_after_the_timeout_and_still_releases() {
     let h = Setup::new(2)
         .engine_settings(0, |settings| {
-            settings.shutdown_timeout = Duration::from_millis(50);
+            settings.worker.shutdown_timeout = Duration::from_millis(50);
         })
         .memory()
         .await;
@@ -143,7 +143,7 @@ async fn an_engine_that_shuts_down_starts_no_run() {
     // During the shutdown: stored, not started here.
     let t2 = thread("t2");
     let handle = h.a().engine.run(ask(&t2, "a")).await.unwrap();
-    assert_eq!(handle.status, RunStatus::Queued);
+    assert_eq!(handle.status, Some(RunStatus::Queued));
     assert_eq!(
         h.a().store.count("start_run"),
         1,
@@ -159,7 +159,7 @@ async fn an_engine_that_shuts_down_starts_no_run() {
 async fn a_stalled_background_sweep_cannot_hold_shutdown_open() {
     let h = Setup::new(1)
         .auto()
-        .settings(|settings| settings.shutdown_timeout = Duration::from_millis(50))
+        .settings(|settings| settings.worker.shutdown_timeout = Duration::from_millis(50))
         .memory()
         .await;
     let stalled = h.a().store.hold_next("startable_runs");
@@ -317,14 +317,14 @@ async fn calls_after_shutdown_are_shut_down() {
     engine.observers_delivered().await.unwrap();
     engine.shutdown().await;
     engine.shutdown_now();
-    assert_eq!(engine.settings().worker_name, "pod-a");
+    assert_eq!(engine.settings().worker.name, "pod-a");
     let _ = RunRef::clone(&finished.run_ref());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn current_status_reads_the_store() {
     let h = Setup::new(1)
-        .engine_settings(0, |settings| settings.max_concurrent_runs = 1)
+        .engine_settings(0, |settings| settings.worker.max_concurrent_runs = 1)
         .memory()
         .await;
     let (busy, work, _) = working(&h, &thread("t0")).await;
@@ -344,7 +344,7 @@ async fn current_status_reads_the_store() {
         .run(ask(&t, "a").requested_by(person("1")))
         .await
         .unwrap();
-    assert_eq!(queued.status, RunStatus::Queued);
+    assert_eq!(queued.status, Some(RunStatus::Queued));
     work.release();
     h.wait_status(&busy.run_ref(), RunStatus::Succeeded).await;
     // busy's place is freed after its finish is in the store: sweep until the queued run starts.
@@ -399,7 +399,7 @@ async fn calls_during_shutdown_still_store() {
     let t = thread("t");
     let starts = h.a().store.count("start_run");
     let requested = h.a().engine.run(ask(&t, "a")).await.unwrap();
-    assert_eq!(requested.status, RunStatus::Queued);
+    assert_eq!(requested.status, Some(RunStatus::Queued));
     let carrier = h
         .a()
         .engine
@@ -449,7 +449,7 @@ fn call_act(id: &str) -> Act {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_wait_in_flight_ends_with_shut_down() {
     let h = Setup::new(1)
-        .engine_settings(0, |settings| settings.max_concurrent_runs = 1)
+        .engine_settings(0, |settings| settings.worker.max_concurrent_runs = 1)
         .memory()
         .await;
     h.body.script("a", vec![end(RunStatus::Succeeded)]);
@@ -458,7 +458,7 @@ async fn a_wait_in_flight_ends_with_shut_down() {
     let hold = Hold::new();
     h.body.script("h", vec![Act::Hold(hold.clone())]);
     let busy = h.a().engine.run(ask(&thread("t0"), "h")).await.unwrap();
-    if busy.status == RunStatus::Queued {
+    if busy.status == Some(RunStatus::Queued) {
         // `done`'s place is freed after its finish is in the store.
         h.a()
             .sweep_until("the busy run to start", || async { hold.was_entered() })
@@ -466,7 +466,7 @@ async fn a_wait_in_flight_ends_with_shut_down() {
     }
     hold.entered().await;
     let queued = h.a().engine.run(ask(&thread("t"), "a")).await.unwrap();
-    assert_eq!(queued.status, RunStatus::Queued);
+    assert_eq!(queued.status, Some(RunStatus::Queued));
     let waiting = tokio::spawn(async move { queued.wait().await });
     tokio::time::sleep(Duration::from_millis(20)).await;
     h.a().engine.shutdown().await;
@@ -485,7 +485,7 @@ async fn a_wait_in_flight_ends_with_shut_down() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shutdown_now_starts_nothing_and_hands_over() {
     let h = Setup::new(2)
-        .engine_settings(0, |settings| settings.max_concurrent_runs = 1)
+        .engine_settings(0, |settings| settings.worker.max_concurrent_runs = 1)
         .memory()
         .await;
     let t = thread("t");
@@ -494,7 +494,7 @@ async fn shutdown_now_starts_nothing_and_hands_over() {
     let held = h.a().engine.run(ask(&t, "a")).await.unwrap();
     work.entered().await;
     let queued = h.a().engine.run(ask(&thread("q"), "b")).await.unwrap();
-    assert_eq!(queued.status, RunStatus::Queued);
+    assert_eq!(queued.status, Some(RunStatus::Queued));
     let starts = h.a().store.count("start_run");
     h.a().engine.shutdown_now();
     wait_until("the held run to be let go", || async {
@@ -556,13 +556,13 @@ async fn cancel_thread_of_a_thread_that_does_not_exist_is_ok() {
 
 // ---- run_handle ----
 
-crate::both!(run_handle_reads_the_run_row, threads);
+crate::both!(reattaching_is_lazy_and_progress_reads_the_run_once, threads);
 /// A run B started, waited on from A, which never saw it.
-async fn run_handle_reads_the_run_row(backend: Backend) {
+async fn reattaching_is_lazy_and_progress_reads_the_run_once(backend: Backend) {
     let Some(h) = Setup::new(2)
         .engine_settings(0, |settings| {
-            settings.flush_interval = Duration::from_mins(1);
-            settings.lease_duration = Duration::from_mins(3);
+            settings.worker.flush_interval = Duration::from_mins(1);
+            settings.worker.lease_duration = Duration::from_mins(3);
         })
         .on(backend)
         .await
@@ -572,11 +572,28 @@ async fn run_handle_reads_the_run_row(backend: Backend) {
     let t = thread("t");
     let hold = Hold::new();
     h.body.script("a", vec![Act::Hold(hold.clone())]);
-    let started = h.b().engine.run(ask(&t, "a")).await.unwrap();
+    let by = person("requester");
+    let started = h
+        .b()
+        .engine
+        .run(ask(&t, "a").requested_by(&by))
+        .await
+        .unwrap();
     hold.entered().await;
-    let handle = h.a().engine.run_handle(&started.run_ref()).await.unwrap();
+    h.a().store.forget();
+    let handle = h.a().engine.run_handle(&started.run_ref());
     assert_eq!(handle.run_ref(), started.run_ref());
-    assert_eq!(handle.status, RunStatus::Running, "the status at the read");
+    assert_eq!(handle.status, None);
+    assert_eq!(h.a().store.count("run"), 0);
+    let progress = handle.progress(&by).await.unwrap();
+    assert_eq!(progress.current.status, Some(RunStatus::Running));
+    assert_eq!(h.a().store.count("run"), 1);
+    assert_eq!(handle.current_status().await.unwrap(), RunStatus::Running);
+    assert_eq!(h.a().store.count("run"), 2);
+    assert_eq!(
+        handle.progress(&person("other")).await.unwrap_err().code(),
+        stonetread_core::ErrorCode::RunNotFound
+    );
     h.a().store.forget();
     let waiter = handle.clone();
     let waiting = tokio::spawn(async move { waiter.wait().await });
@@ -598,6 +615,28 @@ async fn run_handle_reads_the_run_row(backend: Backend) {
 }
 
 #[tokio::test]
+async fn malformed_attachments_fail_before_accessing_storage() {
+    let h = Harness::memory(1).await;
+    h.a().store.forget();
+    for invalid in [
+        stonetread_core::RunRef::new(thread("room"), ""),
+        stonetread_core::RunRef::standalone_child("", "valid"),
+    ] {
+        let run = h.a().engine.run_handle(&invalid);
+        let by = person("reader");
+        for error in [
+            run.current_status().await.unwrap_err(),
+            run.progress(&by).await.unwrap_err(),
+            run.wait().await.unwrap_err(),
+            run.cancel().await.unwrap_err(),
+        ] {
+            assert_eq!(error.code(), stonetread_core::ErrorCode::InvalidId);
+        }
+    }
+    assert_eq!(h.a().store.count("run"), 0);
+}
+
+#[tokio::test]
 async fn run_handle_of_an_unknown_run_is_run_not_found() {
     let h = Harness::memory(1).await;
     let t = thread("t");
@@ -608,7 +647,14 @@ async fn run_handle_of_an_unknown_run_is_run_not_found() {
     let not_found = |error: stonetread_core::Error| {
         assert_eq!(error.code(), stonetread_core::ErrorCode::RunNotFound);
     };
-    not_found(h.a().engine.run_handle(&unknown_thread).await.unwrap_err());
+    not_found(
+        h.a()
+            .engine
+            .run_handle(&unknown_thread)
+            .current_status()
+            .await
+            .unwrap_err(),
+    );
     h.body.script("a", vec![end(RunStatus::Succeeded)]);
     let r = h.a().engine.run(ask(&t, "a")).await.unwrap();
     h.wait_status(&r.run_ref(), RunStatus::Succeeded).await;
@@ -616,10 +662,27 @@ async fn run_handle_of_an_unknown_run_is_run_not_found() {
         scope: t.clone(),
         run_id: "r".into(),
     };
-    not_found(h.a().engine.run_handle(&unknown_run).await.unwrap_err());
-    // A purged thread: its runs are gone.
+    not_found(
+        h.a()
+            .engine
+            .run_handle(&unknown_run)
+            .current_status()
+            .await
+            .unwrap_err(),
+    );
+    // Both an existing handle and a new attachment must respect the tombstone.
+    let existing = h.a().engine.run_handle(&r.run_ref());
     h.a().engine.delete_thread(&t).await.unwrap();
-    not_found(h.a().engine.run_handle(&r.run_ref()).await.unwrap_err());
+    not_found(existing.current_status().await.unwrap_err());
+    not_found(existing.cancel().await.unwrap_err());
+    not_found(
+        h.a()
+            .engine
+            .run_handle(&r.run_ref())
+            .current_status()
+            .await
+            .unwrap_err(),
+    );
 }
 
 #[tokio::test]
@@ -630,8 +693,8 @@ async fn run_handle_works_after_shutdown() {
     let r = h.a().engine.run(ask(&t, "a")).await.unwrap();
     h.wait_status(&r.run_ref(), RunStatus::Succeeded).await;
     h.a().engine.shutdown().await;
-    let handle = h.a().engine.run_handle(&r.run_ref()).await.unwrap();
-    assert_eq!(handle.status, RunStatus::Succeeded);
+    let handle = h.a().engine.run_handle(&r.run_ref());
+    assert_eq!(handle.current_status().await.unwrap(), RunStatus::Succeeded);
     assert_eq!(
         handle.wait().await.unwrap().outcome,
         stonetread_core::Outcome::Succeeded,
@@ -707,7 +770,7 @@ async fn a_handed_over_run_is_taken_within_grace_and_one_sweep() {
         .settings(|settings| {
             settings.sweep_interval = Duration::from_secs(2);
             // The taker must have been healthy for a lease's length (here 3 s) first.
-            settings.lease_duration = Duration::from_secs(3);
+            settings.worker.lease_duration = Duration::from_secs(3);
         })
         .on(Backend::Mysql)
         .await

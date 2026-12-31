@@ -6,6 +6,7 @@
 use super::Db;
 
 use stonetread::prelude::*;
+use stonetread::{FinishedRun, ObserverError, Outcome, RunObserver, callbacks::BoxFuture};
 
 /// 인스턴스의 답이 다른 인스턴스를 부르면 그 인스턴스의 run을 시작한다.
 #[derive(Clone)]

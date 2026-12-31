@@ -8,9 +8,17 @@ from dataclasses import replace
 import pytest
 
 from stonetread import (
-    Agent, Answer, Collaboration, InvalidArgumentError, InvalidIdError, MemoryStore, Runtime,
-    TaskGraph, TaskNode, TaskObservation, TaskPlan, TaskSnapshot, tool,
+    WorkerSettings,
+    Agent,
+    Answer,
+    Collaboration,
+    MemoryStore,
+    Runtime,
+    TaskSnapshot,
+    tool,
 )
+from stonetread.errors import InvalidArgumentError, InvalidIdError
+from stonetread.task import TaskGraph, TaskNode, TaskObservation, TaskPlan
 from stonetread.testing import Call, Pause, Reply, ScriptedProvider, Text
 
 
@@ -197,7 +205,7 @@ async def test_recovers_existing_roots_and_confirms_cancellation() -> None:
     store = MemoryStore()
 
     def host() -> Runtime:
-        return Runtime(store=store, model_providers=[model], flush_interval=0.002,
+        return Runtime(store=store, model_providers=[model], worker=WorkerSettings(flush_interval=0.002),
                        agents=[Agent("worker", model="scripted", collaboration=Collaboration())])
 
     async with asyncio.timeout(25):

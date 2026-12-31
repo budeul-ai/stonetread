@@ -12,11 +12,11 @@ use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
 };
+use stonetread::mcp::{McpBinding, McpServer};
+use stonetread::testing::{Reply, ScriptedProvider};
 use stonetread::{
-    ToolCallStatus, ToolObservation,
-    mcp::{McpBinding, McpServer},
-    prelude::*,
-    testing::{Reply, ScriptedProvider},
+    PendingQuestion, ToolOutcomeReason, definition::ToolsetRequest, prelude::*,
+    store::ToolObservation,
 };
 
 #[derive(Clone)]
@@ -117,9 +117,8 @@ async fn exercise(
         model.queue_for("desk", Reply::call("hall__reserve", json!({"slot":7})));
         model.queue_for("desk", Reply::text("Checked the outcome."));
         let thread = ThreadId::generate();
-        let root = runtime
-            .start_task(&thread, "lead", account, action, "Book a hall")
-            .await?;
+        let request = TaskRequest::new(&thread, "lead", account, action, "Book a hall");
+        let root = runtime.start_task(request).await?;
         let question = root
             .wait_for_questions(account)
             .await?
@@ -233,7 +232,7 @@ async fn example() -> anyhow::Result<()> {
     );
     ensure!(
         catalog
-            .assemble(&desk, &guest)
+            .assemble_for_resolver(&desk, &guest)
             .await
             .map_err(|_| anyhow::anyhow!("guest resolution failed"))?
             .build()?
@@ -258,7 +257,7 @@ async fn example() -> anyhow::Result<()> {
     )?;
     for definition in [desk, lead] {
         source
-            .create(runtime.check_agent(definition).await?, &account)
+            .create(runtime.validator()?.check(definition).await?, &account)
             .await?;
     }
     exercise(&runtime, &model, &active, &entries, &account).await?;

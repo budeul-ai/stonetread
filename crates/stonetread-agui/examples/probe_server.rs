@@ -151,11 +151,14 @@ impl App {
         let tailer = EventTailer::start(Arc::clone(&self.store), tailing);
         let store: Arc<dyn Store> = Arc::new(Waking::new(Arc::clone(&self.store), tailer.clone()));
         let settings = EngineSettings {
-            worker_name: format!("probe-{index}"),
-            flush_interval: Duration::from_millis(20),
+            worker: stonetread_engine::WorkerSettings {
+                name: format!("probe-{index}"),
+                flush_interval: Duration::from_millis(20),
+                // A scenario's held point never ends by itself: a graceful shutdown stops it soon.
+                shutdown_timeout: Duration::from_millis(500),
+                ..stonetread_engine::WorkerSettings::default()
+            },
             sweep_interval: Duration::from_millis(100),
-            // A scenario's held point never ends by itself: a graceful shutdown stops it soon.
-            shutdown_timeout: Duration::from_millis(500),
             ..EngineSettings::default()
         };
         let resolver: Arc<dyn AgentResolver> = self.resolver.clone();

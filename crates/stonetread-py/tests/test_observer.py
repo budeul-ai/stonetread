@@ -6,7 +6,17 @@ import asyncio
 
 import pytest
 
-from stonetread import Agent, FinishedRun, MemoryStore, Message, ObserverFailedError, RunHandle, Runtime, ShutDownError, StoneTreadError
+from stonetread import (
+    Agent,
+    FinishedRun,
+    MemoryStore,
+    Message,
+    RunHandle,
+    Runtime,
+    StoneTreadError,
+    WorkerSettings,
+)
+from stonetread.errors import ObserverFailedError, ShutDownError
 from stonetread.testing import ScriptedProvider, Text, observers_delivered
 
 from support.wait import wait_until
@@ -26,7 +36,7 @@ async def test_an_observer_gets_the_runtime_and_can_start_a_run() -> None:
     model = ScriptedProvider()
     model.script("first", [Text("첫째")]).script("second", [Text("둘째")])
     agents = [Agent("first", model="scripted:first"), Agent("second", model="scripted:second")]
-    rt = Runtime(store=MemoryStore(), model_providers=[model], agents=agents, observers={"chain": Chain()}, flush_interval=0.001)
+    rt = Runtime(store=MemoryStore(), model_providers=[model], agents=agents, observers={"chain": Chain()}, worker=WorkerSettings(flush_interval=0.001))
     async with rt:
         await (await rt.run("t-1", "first", messages=[Message.user("시작", author="user:1")])).wait()
         await observers_delivered(rt)
@@ -50,7 +60,7 @@ async def test_an_observer_error_is_retried_by_the_engine() -> None:
     model = ScriptedProvider([Text("끝")])
     rt = Runtime(
         store=MemoryStore(), model_providers=[model], agents=[Agent("a", model="scripted")],
-        observers={"feed": flaky}, flush_interval=0.001,
+        observers={"feed": flaky}, worker=WorkerSettings(flush_interval=0.001),
     )
     async with rt:
         await (await rt.run("t-1", "a", messages=[Message.user("해 줘", author="user:1")])).wait()
@@ -79,7 +89,7 @@ async def test_observers_delivered_fails_naming_an_observer_that_failed() -> Non
     model = ScriptedProvider([Text("끝")])
     rt = Runtime(
         store=MemoryStore(), model_providers=[model], agents=[Agent("a", model="scripted")],
-        observers={"feed": broken}, flush_interval=0.001,
+        observers={"feed": broken}, worker=WorkerSettings(flush_interval=0.001),
     )
     async with rt:
         await (await rt.run("t-1", "a", messages=[Message.user("해 줘", author="user:1")])).wait()
@@ -99,7 +109,7 @@ async def test_observers_delivered_returns_at_once_after_shutdown() -> None:
     model = ScriptedProvider([Text("끝")])
     rt = Runtime(
         store=MemoryStore(), model_providers=[model], agents=[Agent("a", model="scripted")],
-        observers={"stuck": stuck}, shutdown_timeout=0.05, flush_interval=0.001,
+        observers={"stuck": stuck}, worker=WorkerSettings(shutdown_timeout=0.05, flush_interval=0.001),
     )
     await rt.start()
     await (await rt.run("t-1", "a", messages=[Message.user("해 줘", author="user:1")])).wait()
@@ -119,7 +129,7 @@ async def test_observers_delivered_after_shutdown_with_nothing_left_is_ok() -> N
     model = ScriptedProvider([Text("끝")])
     rt = Runtime(
         store=MemoryStore(), model_providers=[model], agents=[Agent("a", model="scripted")],
-        observers={"count": lambda runtime, run: seen.append(run.run_id)}, flush_interval=0.001,
+        observers={"count": lambda runtime, run: seen.append(run.run_id)}, worker=WorkerSettings(flush_interval=0.001),
     )
     await rt.start()
     await (await rt.run("t-1", "a", messages=[Message.user("해 줘", author="user:1")])).wait()
@@ -155,7 +165,7 @@ async def test_waiting_task_observer_rechecks_policy_and_receives_cancellation()
     agent = Agent("mail", model="scripted", tools=[send], collaboration=Collaboration())
     async with asyncio.timeout(20), Runtime(
         store=MemoryStore(), agents=[agent], model_providers=[model], delegated_approvals=True,
-        task_observers={"desk": Desk()}, flush_interval=0.002,
+        task_observers={"desk": Desk()}, worker=WorkerSettings(flush_interval=0.002),
     ) as rt:
         root = await rt.start_task("paper", "mail", "Send proof", by="user:sam", request_id="one")
         first = await waiting.get()
@@ -191,7 +201,7 @@ async def test_task_observer_retries_only_the_failed_delivery() -> None:
     provider = ScriptedProvider([Text("done")])
     async with asyncio.timeout(20), Runtime(
         store=MemoryStore(), agents=[Agent("mail", model="scripted", collaboration=Collaboration())],
-        model_providers=[provider], task_observers={"flaky": flaky, "save": save}, flush_interval=0.002,
+        model_providers=[provider], task_observers={"flaky": flaky, "save": save}, worker=WorkerSettings(flush_interval=0.002),
     ) as rt:
         root = await rt.start_task("a", "mail", "Estimate", by="user:sam", request_id="one")
         result = await root.wait()
@@ -220,14 +230,14 @@ async def test_only_opted_in_run_observers_see_explicit_stops() -> None:
     model = ScriptedProvider([Reply.text("First").pause_after(0, pause)])
     async with asyncio.timeout(20), Runtime(
         store=MemoryStore(), model_providers=[model], agents=[Agent("desk", model="scripted")],
-        observers={"feed": Feed(), "counter": count}, flush_interval=0.002,
+        observers={"feed": Feed(), "counter": count}, worker=WorkerSettings(flush_interval=0.002),
     ) as rt:
         first = await rt.run("room", "desk", requested_by="ann", messages=[Message.user("First")])
         try:
             await pause.entered()
             second = await rt.run("room", "desk", requested_by="ben", messages=[Message.user("Second")])
-            await rt.cancel(second)
-            await rt.cancel(second)
+            await second.cancel()
+            await second.cancel()
         finally:
             pause.release()
         assert (await first.wait()).text == "First"

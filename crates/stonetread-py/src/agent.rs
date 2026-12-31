@@ -87,7 +87,7 @@ impl PySkill {
     /// reads it (an `async def`, a plain `def` run in a worker thread, or a `partial` of
     /// either). `preload=True` puts a short body in the instructions of every run.
     #[new]
-    #[pyo3(signature = (name, description, body=None, *, preload=false, load=None, tools=None, approval=None, pin_content=false, revision=None))]
+    #[pyo3(signature = (name, description, body=None, *, preload=false, load=None, tool_refs=None, approval=None, pin_content=false, revision=None))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         name: String,
@@ -95,13 +95,13 @@ impl PySkill {
         #[pyo3(from_py_with = convert::opt_string)] body: Option<String>,
         preload: bool,
         load: Option<&Bound<'_, PyAny>>,
-        tools: Option<&Bound<'_, PyAny>>,
+        tool_refs: Option<&Bound<'_, PyAny>>,
         approval: Option<&tool::PyApproval>,
         pin_content: bool,
         revision: Option<String>,
     ) -> PyResult<Self> {
         let load = load.filter(|load| !load.is_none());
-        let names = each(tools, "tools")?
+        let names = each(tool_refs, "tool_refs")?
             .iter()
             .map(|item| convert::string(item, "skill tool name"))
             .collect::<PyResult<Vec<_>>>()?;
@@ -216,7 +216,7 @@ impl PySkill {
 
     /// Model-facing names selected from the agent's skill tools.
     #[getter]
-    fn tools(&self) -> Vec<String> {
+    fn tool_refs(&self) -> Vec<String> {
         self.skill.tool_refs().to_vec()
     }
 
@@ -260,6 +260,14 @@ pub(crate) fn remote_toolset(item: &Bound<'_, PyAny>) -> PyResult<Arc<dyn Toolse
             "expected McpToolset or ScriptedToolset, got {}",
             type_name(item)
         )))
+    }
+}
+
+pub(crate) fn skill_binding(item: &Bound<'_, PyAny>) -> PyResult<SkillToolset> {
+    if let Ok(binding) = item.cast::<PySkillToolset>() {
+        Ok(binding.get().binding.clone())
+    } else {
+        Ok(item.cast::<PySkill>()?.get().skill.clone().into())
     }
 }
 
@@ -399,7 +407,7 @@ impl PyAgent {
     #[new]
     #[pyo3(signature = (
         key, *, name=None, model, params=None, instructions=None, tools=None, toolsets=None,
-        skills=None, skill_tools=None, context_sources=None, context_policy=None, output_speed=None, max_steps=None,
+        skills=None, skill_only=None, context_sources=None, context_policy=None, output_speed=None, max_steps=None,
         max_tool_calls=None, tool_call_limits=None,
         read_messages_while_running=None, subagents=None, collaboration=None, background_agent=None
     ))]
@@ -414,7 +422,7 @@ impl PyAgent {
         tools: Option<&Bound<'_, PyAny>>,
         toolsets: Option<&Bound<'_, PyAny>>,
         skills: Option<&Bound<'_, PyAny>>,
-        skill_tools: Option<&Bound<'_, PyAny>>,
+        skill_only: Option<&Bound<'_, PyAny>>,
         context_sources: Option<&Bound<'_, PyAny>>,
         context_policy: Option<&PyContextPolicy>,
         output_speed: Option<&PyOutputSpeed>,
@@ -450,28 +458,16 @@ impl PyAgent {
         for item in each(tools, "tools")? {
             builder = builder.tool(tool::tool_from_py(&item)?);
         }
-        for item in each(skill_tools, "skill_tools")? {
-            if item.is_instance_of::<PyMcpToolset>() || item.is_instance_of::<PyScriptedToolset>() {
-                builder = builder.skill_toolset_source(remote_toolset(&item)?);
-            } else {
-                builder = builder.skill_tool(tool::tool_from_py(&item)?);
+        if let Some(names) = skill_only {
+            for name in convert::strings(names, "skill_only")? {
+                builder = builder.skill_only(name);
             }
         }
         for item in each(toolsets, "toolsets")? {
-            if let Ok(binding) = item.cast::<PySkillToolset>() {
-                builder = builder.skill_toolset(binding.get().binding.clone());
-            } else {
-                builder = builder.toolset(remote_toolset(&item)?);
-            }
+            builder = builder.toolset(remote_toolset(&item)?);
         }
         for item in each(skills, "skills")? {
-            let skill = item.cast::<PySkill>().map_err(|_| {
-                PyTypeError::new_err(format!(
-                    "skills= takes Skill objects, not {}",
-                    type_name(&item)
-                ))
-            })?;
-            builder = builder.skill(skill.get().skill.clone());
+            builder = builder.skill(skill_binding(&item)?);
         }
         if let Some(target) = background_agent {
             builder = builder.background_agent(target);

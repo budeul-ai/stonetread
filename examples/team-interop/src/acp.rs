@@ -2,6 +2,7 @@
 //! Capture ownership from the runtime, never from IDs supplied by the client.
 use std::collections::HashMap;
 use std::path::Path;
+use stonetread::agui;
 
 use anyhow::Result;
 use serde_json::{Value, json};
@@ -144,7 +145,7 @@ pub async fn serve(
     mut out: impl AsyncWrite + Unpin,
 ) -> Result<()> {
     let session = ThreadId::generate();
-    let mut watch = runtime.watch([session.clone()]).await?;
+    let mut watch = agui::watch(runtime, [session.clone()]).await?;
     let mut lines = input.lines();
     let mut initialized = false;
     let mut opened = false;
@@ -210,13 +211,13 @@ pub async fn serve(
                     && let Some(text) = prompt(params) =>
             {
                 match runtime
-                    .start_task(
+                    .start_task(stonetread::TaskRequest::new(
                         &session,
                         super::LEAD,
                         by,
                         MessageId::generate().as_str(),
                         &text,
-                    )
+                    ))
                     .await
                 {
                     Ok(root) => {

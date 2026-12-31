@@ -2,7 +2,7 @@
 
 import asyncio
 
-from stonetread import Agent, AguiRunOptions, MemoryStore, Runtime, Skill
+from stonetread import Agent, MemoryStore, Runtime, Skill, agui
 from stonetread.testing import ScriptedProvider, Text
 
 
@@ -16,16 +16,16 @@ async def main() -> None:
         "messages": [{"id": "m42", "role": "user", "content": "강변길 보수, 오후 4시 종료, 숲길로 우회"}],
         "tools": [], "context": [], "state": {}, "forwardedProps": {},
     }
-    options = AguiRunOptions(skills=["notice"])
+    options = agui.AguiRunOptions(skills=["notice"])
     async with Runtime(store=MemoryStore(), agents=[guide], model_providers=[model]) as runtime:
-        first = await runtime.respond_with("riverside", "guide", request, by="user:park", options=options)
+        first = await agui.respond_with(runtime, "riverside", "guide", request, by="user:park", options=options)
         started = await anext(first)
         await first.aclose()
         assert started.event["runId"] == "repair-42"
 
         # 요청별 응답을 받던 중 연결이 끊겼다. 저장한 대화 커서가 없어 처음부터 읽는다.
-        replay = await runtime.respond_with(
-            "riverside", "guide", request, by="user:park", options=options, after=0,
+        replay = await agui.respond_with(
+            runtime, "riverside", "guide", request, by="user:park", options=options, after=0,
         )
         frames = [frame async for frame in replay]
         assert frames[-1].seq == await runtime.last_event_seq("riverside")

@@ -13,11 +13,13 @@
 mod support;
 
 use std::time::Duration;
+use stonetread::agui;
 
 use serde_json::json;
 use stonetread::ToolCallStatus;
 use stonetread::prelude::*;
 use stonetread::testing::{Reply, ScriptedProvider};
+use stonetread::{ClientToolResult, ErrorCode, Outcome, RunStatus, agui::Subscribe};
 use stonetread::{ClockOffset, ToolCallId};
 use support::{approval_tool, calls, client_tool, request, request_text, runs, wait_idle, within};
 
@@ -144,10 +146,7 @@ async fn the_run_request_stream_ends_when_the_thread_waits_for_the_client() -> s
 {
     let s = Setup::new(ScriptedProvider::new().then(opens()), false).await;
     let thread = ThreadId::generate();
-    let mut frames = s
-        .runtime
-        .subscribe(&thread, Subscribe::join().until_idle())
-        .await?;
+    let mut frames = agui::subscribe(&s.runtime, &thread, Subscribe::join().until_idle()).await?;
     s.opened(&thread).await;
     let mut ended_with = None;
     within("the stream to end", async {
@@ -185,10 +184,7 @@ async fn a_tool_message_in_the_next_request_carries_the_run_on() -> stonetread::
         json!([]),
         json!([]),
     );
-    let received = s
-        .runtime
-        .receive(&thread, &body, &Author::user("1"))
-        .await?;
+    let received = agui::receive(&s.runtime, &thread, &body, &Author::user("1")).await?;
     assert!(received.messages.is_empty());
     assert_eq!(received.continued.len(), 1);
     assert_eq!(received.continued[0].wait().await?.text(), "열었습니다");
@@ -272,10 +268,7 @@ async fn an_approval_and_a_client_tool_in_one_step_carry_on_in_one_run() -> ston
         json!([{ "interruptId": asks[0].id.as_str(), "status": "resolved", "payload": { "approved": true } }]),
         json!([]),
     );
-    let received = s
-        .runtime
-        .receive(&thread, &body, &Author::user("1"))
-        .await?;
+    let received = agui::receive(&s.runtime, &thread, &body, &Author::user("1")).await?;
     assert_eq!(received.continued.len(), 1, "one run carries both on");
     assert_eq!(
         received.continued[0].wait().await?.text(),
@@ -363,7 +356,7 @@ async fn cancel_closes_a_waiting_client_tool_call() -> stonetread::Result<()> {
     let s = Setup::new(ScriptedProvider::new().then(opens()), false).await;
     let thread = ThreadId::generate();
     let (run, call) = s.opened(&thread).await;
-    s.runtime.cancel(&run.run_ref()).await?;
+    run.cancel().await?;
     assert_eq!(
         calls(&s.store, &thread).await[0].status,
         ToolCallStatus::Cancelled

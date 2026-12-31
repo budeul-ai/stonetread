@@ -1,5 +1,8 @@
 #![cfg(feature = "a2ui")]
 use serde_json::{Value, json};
+use stonetread::agui;
+use stonetread::definition::AgentStore;
+use stonetread::{ContextPolicy, agui::Subscribe};
 use stonetread::{
     a2ui::{self, A2uiVersion, UiCatalog},
     agui::Event,
@@ -14,7 +17,7 @@ fn ui() -> stonetread::Result<Tool> {
     a2ui::render_tool(UiCatalog::basic(A2uiVersion::V1_0)?.keeping(["Text"]))
 }
 async fn total(rt: &Runtime, thread: &ThreadId) -> anyhow::Result<u64> {
-    let mut stream = rt.subscribe(thread, Subscribe::join().until_idle()).await?;
+    let mut stream = agui::subscribe(rt, thread, Subscribe::join().until_idle()).await?;
     while let Some(frame) = stream.next().await {
         if let Some(Event::MessagesSnapshot(m)) = frame?.event()? {
             let history = a2ui::surfaces_in(&m.messages)?;
@@ -49,7 +52,7 @@ async fn retry_two_renders_then_update_and_join() -> anyhow::Result<()> {
     )?;
     store
         .agents()
-        .create(rt.check_agent(s).await?, &Author::user("me"))
+        .create(rt.validator()?.check(s).await?, &Author::user("me"))
         .await?;
     let t = ThreadId::from("cart");
     let mut last_position = 0;
@@ -61,7 +64,7 @@ async fn retry_two_renders_then_update_and_join() -> anyhow::Result<()> {
             .await?;
         assert_eq!(r.text(), answer, "{r:?}");
         assert_eq!(total(&rt, &t).await?, expected);
-        let history = rt.snapshot(&t).await?.messages;
+        let history = agui::snapshot(&rt, &t).await?.messages;
         let positions = a2ui::surface_positions(&history);
         let expected_seq = history
             .iter()
@@ -73,7 +76,7 @@ async fn retry_two_renders_then_update_and_join() -> anyhow::Result<()> {
         last_position = expected_seq;
     }
     assert_eq!(
-        rt.snapshot(&t)
+        agui::snapshot(&rt, &t)
             .await?
             .messages
             .iter()
@@ -110,7 +113,7 @@ async fn oversized_results_do_not_publish_a_partial_surface() -> anyhow::Result<
         .await?
         .wait()
         .await?;
-    let view = rt.snapshot(&t).await?;
+    let view = agui::snapshot(&rt, &t).await?;
     assert!(!view.messages.iter().any(|m| m.message.activity.is_some()));
     assert!(
         view.messages

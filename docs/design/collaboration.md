@@ -18,7 +18,7 @@
 
 ## 일반 대화에서 팀 시작하기
 
-일반 대화에서 `delegate_task`와 독립 조사 중 하나를 모델이 고르게 하려면 대화 Agent에 `background_agent`를 지정한다. 지시문에는 바로 결과를 써야 하는 일과 별도 팀으로 진행할 일의 기준을 적는다. 등록된 팀 리더만 지정할 수 있고, 같은 Agent 키를 두 역할에 쓸 수도 있다.
+일반 대화에서 `delegate_task`와 독립 조사 중 하나를 모델이 고르게 하려면 대화 Agent에 `background_agent`를 지정한다. 지시문에는 바로 결과를 써야 하는 일과 별도 팀으로 진행할 일의 기준을 적는다. 고정 설정에서는 `Collaboration`을 켠 등록 리더를 사용한다. 같은 Agent 키를 두 역할에 쓸 수도 있다.
 
 ```rust
 let chat = Agent::builder("chat")
@@ -37,6 +37,44 @@ let research = Agent::builder("research")
 
 이 도구들은 요청자가 명시된 일반 대화에만 제공한다. 동기 자식, 팀 내부, dispatch 단계, 대화 없는 실행에 다시 제공하지 않는다. 대화에서 입력한 지시문과 도구 인자는 해당 대화의 다른 참여자에게도 보인다. 모델 도구로 만든 작업의 결과와 진행 보고는 비공개다. 앱은 [상속과 결과 공개 옵션](task-and-run.md)으로 공개 대화를 복사하거나 완료된 답을 명시적으로 게시할 수 있다.
 
+### 요청마다 실행 권한과 대상 정하기 {#background-authorization}
+
+등록된 고정 리더를 쓰는 대화에서는 별도 콜백이 필요 없다. 발행한 정의에서 `background_agent`를 선택하거나 실행마다 실제 리더를 결정할 때는 `background_task_policy`를 등록한다. 콜백을 등록하면 고정 리더에 대한 모델 명령도 검사한다. 사용자가 직접 시작하는 Task의 `task_lead_policy`만으로는 모델에 동적 배정 권한을 주지 않는다.
+
+| 모델 요청 | 호스트에서 결정할 내용 |
+|---|---|
+| `Start` | 원 요청자와 대화, 원문, 실행 역할과 논리 리더를 검증하고 `BackgroundDecision::start(TaskRequest::new(...))`를 반환한다. 모델 지시문은 제안으로 취급한다. |
+| `List` | 현재 사용자가 볼 수 있는 한 대화방을 `BackgroundDecision::Access(thread)`로 지정한다. |
+| `Inspect` | 해당 요청자와 발신 대화·역할·논리 리더에 속하는 각 루트에서 실제 실행 키와 현재 열람 범위를 검증한다. 거부한 트리는 목록에서 제외한다. |
+| `Steer`, `Cancel` | 저장된 루트의 실행 키와 실제 작업 ID를 검사한다. 새 지시도 허용 범위 안에 있어야 한다. 승인한 방이 원래 소유한 방과 다르면 거부한다. |
+
+동적 실행 키는 `task_lead` 등록 또는 `task_lead_policy`를 추가로 통과해야 한다. 모델이 제출한 신원·대상·권한·기한을 그대로 복사하지 않는다. 호스트는 `TaskRequest`에 Skill, 하위 한도, 시간 제한, 질문 허용 여부를 설정할 수 있다. 문맥은 명시적으로 선택한 경우에만 상속한다. 모델이 시작하는 경로에서는 새 공개 질문 추가, 자동 결과 공개, 대화·자원 동의 재사용을 거절한다. 별도 동의를 받아야 하는 작업에는 [일반 접수](task-and-run.md)와 도구별 승인을 사용한다.
+
+요청 키를 정할 때 `request.request_id`는 모델의 한 도구 호출을 식별한다. 도구 호출이 여러 번이어도 사용자 입력 하나당 한 루트만 허용하려면 대상 대화에서 유일한 원 입력 키를 쓴다. 최초 작업을 저장할 때 발신 Run과 호출 ID를 함께 고정한다. 같은 호출과 같은 선택은 원 작업을 돌려준다. 다른 호출이 그 키를 재사용하면 거절한다. `origin.source`가 없으면 최근 메시지를 임의로 연결하지 않는다.
+
+SDK는 실행 리더와 문맥을 확인한 뒤 저장 직전에 같은 `Start` 정책을 다시 호출한다. 정책은 부수 효과 없이 현재 허용 상태를 확인해야 한다. 선택한 실행 키나 옵션이 달라지면 접수하지 않는다. 이후의 권한 회수는 실행 시점의 Agent 정책과 도구별 전송·승인 검사에도 적용한다.
+
+[Rust 예제](../../examples/handbook/src/bin/background-check.rs)는 모델이 두 번 예약을 제안해도 사용자 요청대로 조회 한 건만 실행한다. [Python 예제](../../examples/handbook/python/library-origins.py)는 발신 대화가 다른 작업을 한 방에 접수하고 재시작 후 결과의 원 요청을 찾는다.
+
+### 모델이 시작한 업무의 원 요청 찾기 {#task-origin}
+
+모델이 대화에서 `start_task`를 호출하면 SDK가 같은 트랜잭션에 루트와 `TaskOrigin`을 기록한다. 앱이 직접 시작한 Task는 `origin`이 없다. 원 요청자의 현재 접근 권한을 두 대화에서 모두 확인한 뒤 다음 API를 사용한다.
+
+| 찾으려는 정보 | Rust | Python |
+|---|---|---|
+| 원 요청이 시작한 루트 전체 | `run.launched_tasks(&room, &by).await?` | `await run.launched_tasks(room, by=by)` |
+| 대기·종료된 Task와 그 자식이 속한 루트의 출처 | `task.origin(&by).await?` | `await task.origin(by=by)` |
+| 호스트가 지정한 요청 키 한 건 | `runtime.task_for_request(&room, key, &by).await?` | `await runtime.task_for_request(room, key, by=by)` |
+
+`room`은 호스트가 지정한 Task 소유 대화다. 별도 모델 대화가 있다면 `origin.run`은 모델이 실제 도구를 호출한 대화와 Run을 나타낸다. `origin.request`는 승인이 이어지기 전의 최초 요청이고, `origin.call`은 도구 호출 ID다. `launcher`는 대화 Agent, `lead`는 허용된 논리 리더다. 실행할 때 호스트가 선택한 실제 리더는 루트의 `snapshot`에서 확인한다.
+
+- `origin.source`에는 모델 대화에서 접수한 요청자 본인의 공개 메시지 ID와 순번이 들어간다. 입력이 여러 건이거나 다른 요청이 합쳐졌다면 비워 둔다. 최근 메시지나 본문 일치로 원 요청을 추정하지 않는다.
+- 표시 방에서 사용자가 이미 쓴 메시지에 연결할 때는 그 방의 검증한 순번을 `TaskRequest::reply_to`에 지정한다. 모델 대화의 순번을 그대로 복사하지 않는다. 이 연결로 대화 내용이나 도구 권한이 넘어가지는 않는다.
+- 작업을 접수한 뒤 도구 응답이 유실되면 원 요청의 핸들로 다시 조회한다. 최초 접수 시 발신 Run의 호출 ID에 루트 키를 같은 트랜잭션으로 고정한다. 워커가 교체된 뒤 목적지나 접수 키가 달라지면 거절한다. `launched_tasks`는 검증된 후속 실행 경로에서 연결된 루트만 직접 찾아 표시 방과 대조한다. 앱에 안정적인 키가 있다면 `task_for_request`가 한 건을 바로 찾는다. 두 조회 모두 업무를 시작하지 않는다.
+- 대화의 접수 답변은 작업 완료를 뜻하지 않는다. `TaskObserver`의 종료 알림에서 결과와 현재 공개 권한을 검사하고 필요한 외부 변경은 서비스 원본에서 확인한다. 공개가 허용된 완료 결과만 `publish_result`로 게시한다. 중복 알림에는 같은 `result_message_id`가 적용된다.
+
+[도서 조회 예제](../../examples/handbook/src/bin/catalogue-origin.rs)는 두 건을 역순으로 끝내도 표시 방의 원 글에 한 번씩만 답한다. [저장소 통합 시험](../../crates/stonetread/tests/task_origin.rs)에서는 승인 중 워커를 바꾸고 같은 결과를 반복 전달한다. [인계 시험](../../crates/stonetread-engine/tests/team_retry.rs)은 Task가 커밋되고 도구 결과는 저장되지 않은 시점에 다른 워커가 원 요청을 찾는지 확인한다.
+
 ## 독립 Task에서 사람의 답을 받기
 
 Runtime에 `delegated_approvals`를 켜면 승인·호출 정책의 입력·재실행 질문을 남긴 Task는 `waiting_input`이 된다. 자식이나 메시지를 기다리는 `waiting`과 구분한다. 이때 모델 호출은 멈추지만 질문에 답하거나 Task를 취소할 수 있다. `steer`로 보낸 새 지시는 현재 승인 요청의 인자를 바꾸지 않는다.
@@ -51,20 +89,20 @@ Runtime에 `delegated_approvals`를 켜면 승인·호출 정책의 입력·재�
 
 `rt.watch_tasks(&thread, &owner).await?`가 반환한 구독의 `next().await`로 첫 목록을 받고 변경된 전체 목록을 계속 받는다. 여러 변경이 합쳐질 수 있다. 재접속하면 최신 목록부터 받는다. 공개 AG-UI 로그에는 상태만 남는다. Python에서는 `async for tasks in rt.watch_tasks(thread, by=owner)`를 쓴다. 앱은 구독을 열기 전에 요청자의 대화 접근권을 확인한다. Python에서 처음 목록을 받을 때 요청자 ID가 비어 있으면 `InvalidIdError`, 구독 중 대화가 삭제되면 `ThreadDeletedError`가 발생한다. 삭제를 정상 종료로 취급하는 앱은 반복문 밖에서 이 예외를 처리한다.
 
-`thread_usage`는 요청자의 일반 실행과 동기 자식, 독립 팀의 사용량을 합쳐 보여준다. `task_usage`는 본인 작업의 직접 비용과 하위 합계를 구분한다. [사용량 집계 기준](storage.md)을 참고한다.
+`thread_usage`는 요청자의 일반 실행과 동기 자식, 독립 팀의 사용량을 합쳐 보여준다. `task.usage`는 본인 작업의 직접 비용과 하위 합계를 구분한다. [사용량 집계 기준](storage.md)을 참고한다.
 
 ## Task의 전체 기한과 실행 시간 {#time-limits}
 
-외부 검사를 두 시간 동안 기다릴 수 있어도 Agent의 실제 실행은 3분으로 제한할 수 있다. Runtime을 만들 때 `operation_timeout`을 3분으로 설정한다. Rust의 `start_task_with`와 `start_task_for_message`에는 `TaskOptions::new().task_timeout(Duration::from_hours(2))`를 전달한다. Python은 `start_task`와 `start_task_for_message`의 `task_timeout=7200`으로 같은 시간을 지정한다.
+외부 검사를 두 시간 동안 기다릴 수 있어도 Agent의 실제 실행은 3분으로 제한할 수 있다. Runtime을 만들 때 `limits.operation_timeout`을 3분으로 설정한다. Rust에서는 `request.task_timeout(Duration::from_hours(2))`를 지정한다. Python은 `start_task`의 `task_timeout=7200`으로 같은 시간을 지정한다.
 
 | 설정 | 시계가 흐르는 구간 |
 |---|---|
 | `task_timeout` | 접수부터 루트 Task가 끝날 때까지다. 큐, 외부 응답과 승인 대기를 포함하며 자식도 이 기한을 넘길 수 없다. 범위는 1밀리초에서 366일이다. |
-| `operation_timeout` | 각 Task의 Run이 실제로 실행된 시간의 합이다. 이벤트와 승인으로 다시 시작한 Run에도 앞서 쓴 시간을 반영한다. 실행 중 인계 시간은 포함한다. |
-| `question_timeout`, 도구의 `expires_in` | [질문의 응답 기한](delegated-approvals.md#clock)을 정한다. 전체 기한을 연장하지 않는다. |
+| `limits.operation_timeout` | 각 Task의 Run이 실제로 실행된 시간의 합이다. 이벤트와 승인으로 다시 시작한 Run에도 앞서 쓴 시간을 반영한다. 실행 중 인계 시간은 포함한다. |
+| `limits.question_timeout`, 도구의 `expires_in` | [질문의 응답 기한](delegated-approvals.md#clock)을 정한다. 전체 기한을 연장하지 않는다. |
 | `wait_agent`의 `timeout_ms` | 한 번의 대기 시간이다. 대기 중에는 모델 실행 자리를 반환한다. 대기가 먼저 끝나면 시간 초과를 알리는 Run을 예약한다. |
 
-같은 요청 ID와 옵션으로 재접수해도 최초에 저장한 기한을 유지한다. 다른 시간을 지정하면 거절한다. 전체 기한이 지나면 Task는 `Expired`가 되고 늦은 알림이나 승인으로 다시 실행하지 않는다. `task_timeout`을 생략하면 기존처럼 `operation_timeout` 또는 `subagent_timeout`을 루트 기한으로 쓰고 [승인 대기 시간](delegated-approvals.md#clock)을 반영한다.
+같은 요청 ID와 옵션으로 재접수해도 최초에 저장한 기한을 유지한다. 다른 시간을 지정하면 거절한다. 전체 기한이 지나면 Task는 `Expired`가 되고 늦은 알림이나 승인으로 다시 실행하지 않는다. `task_timeout`을 생략하면 기존처럼 `limits.operation_timeout` 또는 `limits.subagent_timeout`을 루트 기한으로 쓰고 [승인 대기 시간](delegated-approvals.md#clock)을 반영한다.
 
 ### 같은 Task에서 실행 한도를 이어 쓰는 기준
 
@@ -140,23 +178,27 @@ if observed is not None:
 **앱이 대화 접근권과 요청자 신원을 확인한 뒤 서버에서만 읽는다.** 다른 요청자의 작업과 없는 작업은 모두 `INVALID_ARGUMENT`다. 이벤트에는 도구 인자, 결과, 추론이 포함될 수 있다. 화면에 허용한 항목만 골라 전달한다. 이 기록에는 대화용 `RUN_STARTED`, `RUN_FINISHED`, `RUN_ERROR`가 없으므로 AG-UI 응답으로 그대로 전송하지 않는다.
 
 ```rust
-let mut events = rt.subscribe_task(&thread, task.id(), &owner, Subscribe::beginning()).await?;
+use stonetread::agui;
+
+let mut events = agui::subscribe_task(&rt, &thread, task.id(), &owner, agui::Subscribe::beginning()).await?;
 while let Some(frame) = events.next().await {
     let frame = frame?;
     // 이 작업에서 화면에 반영한 마지막 frame.seq를 보관한다.
 }
-let status = rt.task_usage(&thread, task.id(), &owner).await?.status;
+let status = task.usage(&owner).await?.status;
 ```
 
 ```python
-events = rt.subscribe_task(thread, task.id, by=owner)
+from stonetread import agui
+
+events = agui.subscribe_task(rt, thread, task.id, by=owner)
 try:
     async for frame in events:
         # 이 작업에서 화면에 반영한 마지막 frame.seq를 보관한다.
         cursor = frame.seq
 finally:
     await events.aclose()
-status = (await rt.task_usage(thread, task.id, by=owner)).status
+status = (await task.usage(by=owner)).status
 ```
 
 - Rust의 `Subscribe::beginning()`, `Subscribe::join()`과 Python의 기본값은 보관된 처음부터 읽는다. 같은 대화·요청자·Task의 마지막 순번이 `n`이면 Rust는 `Subscribe::after(n)`, Python은 `after=n`으로 **그 다음**부터 읽는다. 순번 사이에 다른 작업의 이벤트가 있어 번호가 건너뛸 수 있다. 다른 작업이나 대화의 커서를 재사용하지 않는다.
@@ -178,8 +220,8 @@ let lead = Agent::builder("lead")
 let mail = Agent::builder("mail").model("scripted:mail").build()?;
 
 let owner = Author::user("sam");
-let report = rt.start_task(&thread, "lead", &owner, "msg-1", "주간보고").await?;
-let meeting = rt.start_task(&thread, "lead", &owner, "msg-2", "오늘 일정").await?;
+let report = rt.start_task(TaskRequest::new(&thread, "lead", &owner, "msg-1", "주간보고")).await?;
+let meeting = rt.start_task(TaskRequest::new(&thread, "lead", &owner, "msg-2", "오늘 일정")).await?;
 report.steer(&owner, "note-1", "출시 관련 내용만").await?;
 let first = meeting.wait().await?;
 let updated = report.snapshot().await?;
@@ -226,7 +268,7 @@ result = await report.wait()
 3. `claim_work`로 준비된 일을 선점한다. 임대는 기본 300초, 허용 범위는 1~3,600초다. 실행 주체는 엔진이 작업 ID에서 결정한다.
 4. `release_work`와 `complete_work`는 현재 담당자와 임대 토큰을 함께 확인한다. 기한이 지난 항목은 다른 작업이 선점할 수 있다. 이전 토큰으로 완료할 수 없다. 어느 일부터 맡을지와 결과의 품질 판단은 앱의 지침에 따른다.
 
-기본 상한은 루트 포함 작업 32개, 명시적 메시지 128개, 위임 깊이 1, 팀 전체 모델 단계 128개다. `max_tasks`, `max_messages`, `max_depth`, `max_steps`로 조정한다. 워커의 동시 실행 수는 기존 `max_concurrent_runs`를 따른다. 대기 중인 부모는 슬롯을 점유하지 않는다. 자식은 자기 기한과 [부모 기한](#time-limits) 중 이른 값을 사용한다.
+기본 상한은 루트 포함 작업 32개, 명시적 메시지 128개, 위임 깊이 1, 팀 전체 모델 단계 128개다. `max_tasks`, `max_messages`, `max_depth`, `max_steps`로 조정한다. 워커의 동시 실행 수는 기존 `worker.max_concurrent_runs`를 따른다. 대기 중인 부모는 슬롯을 점유하지 않는다. 자식은 자기 기한과 [부모 기한](#time-limits) 중 이른 값을 사용한다.
 
 ## 문맥과 공개 범위
 

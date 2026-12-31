@@ -21,10 +21,14 @@ mod commands;
 mod context;
 mod conversation;
 mod wait;
-pub use conversation::TaskOptions;
 pub(crate) use wait::wait_for_tasks;
 mod foreground;
+mod origin;
 pub(crate) use foreground::foreground_specs;
+pub use foreground::{
+    BackgroundAction, BackgroundDecision, BackgroundRequest, BackgroundTaskPolicyFn,
+};
+pub use origin::TaskOrigin;
 mod leads;
 pub(crate) use leads::Leads;
 pub use leads::TaskLeadPolicyFn;
@@ -38,16 +42,19 @@ use std::time::Duration;
 
 use crate::engine::{Engine, Inner};
 pub(crate) use commands::{before_step, execute, guard, specs};
-use conversation::TaskInput;
+use conversation::{TaskInput, TaskOptions};
 pub(crate) use scheduler::{Scheduler, kick, sweep};
 use sha2::{Digest, Sha256};
 pub use state::{TaskSnapshot, TaskStatus};
 use state::{Team, invalid, text};
-use stonetread_core::{AgentKey, Author, Error, Result, TeamRecord, TeamStore, ThreadId};
+use stonetread_core::{
+    AgentKey, Author, Collaboration, Error, Result, TeamRecord, TeamStore, ThreadId,
+};
 
 pub(crate) fn policies(
     agents: &[stonetread_core::Agent],
     resolved: Vec<(AgentKey, stonetread_core::Collaboration)>,
+    mapped: bool,
 ) -> Result<std::collections::HashMap<AgentKey, stonetread_core::Collaboration>> {
     let mut collaborators: std::collections::HashMap<_, _> = agents
         .iter()
@@ -69,6 +76,7 @@ pub(crate) fn policies(
     }
     for agent in agents {
         if let Some(target) = agent.background_agent()
+            && !mapped
             && !collaborators.contains_key(target)
         {
             return Err(Error::invalid_argument(format!(
@@ -276,6 +284,147 @@ fn root_key(thread: &ThreadId, key: &str) -> String {
     format!("team-{}", hex::encode(&hash.finalize()[..16]))
 }
 
+/// One submission to a conversation's independent task tree. The application
+/// authorizes the conversation and requester before submission.
+#[derive(Clone, PartialEq)]
+pub struct TaskRequest {
+    thread: ThreadId,
+    agent: AgentKey,
+    by: Author,
+    input: TaskInput,
+    options: TaskOptions,
+}
+
+impl TaskRequest {
+    /// Reserve a private instruction under a stable application request ID.
+    #[must_use]
+    pub fn new(
+        thread: impl Into<ThreadId>,
+        agent: impl Into<AgentKey>,
+        by: &Author,
+        request_id: &str,
+        instruction: &str,
+    ) -> Self {
+        Self {
+            thread: thread.into(),
+            agent: agent.into(),
+            by: by.clone(),
+            input: TaskInput::Instruction(request_id.into(), instruction.into()),
+            options: TaskOptions::default(),
+        }
+    }
+
+    /// Commit the user message and the task together. The message ID is the
+    /// request key. The message must belong to the requester.
+    #[must_use]
+    pub fn for_message(
+        thread: impl Into<ThreadId>,
+        agent: impl Into<AgentKey>,
+        by: &Author,
+        message: stonetread_core::Message,
+    ) -> Self {
+        Self {
+            thread: thread.into(),
+            agent: agent.into(),
+            by: by.clone(),
+            input: TaskInput::Question(Box::new(message)),
+            options: TaskOptions::default(),
+        }
+    }
+
+    /// Limit each subtree led by a delegated task of `agent`. The task itself
+    /// counts as one task at relative depth zero. Its descendants and their
+    /// follow-ups share the task and model-step budgets, even across restarts.
+    /// All enclosing limits still apply. A sibling starts its own subtree.
+    ///
+    /// Only `max_tasks`, `max_depth` and `max_steps` can be set here. Leave
+    /// messaging and shared work at their defaults. The root controls both.
+    /// Repeating a key replaces its earlier entry.
+    #[must_use]
+    pub fn subtree_limits(mut self, agent: impl Into<AgentKey>, limits: Collaboration) -> Self {
+        self.options.subtree_limits.insert(agent.into(), limits);
+        self
+    }
+
+    /// Select a skill for the root's first model input and subsequent turns.
+    /// As for [`RunRequest::skill`](stonetread_core::RunRequest::skill), the
+    /// host authorizes reading the instructions. Tool gates still apply.
+    /// Children receive only the skills configured on their own agents.
+    #[must_use]
+    pub fn skill(mut self, name: impl Into<String>) -> Self {
+        let name = name.into();
+        if !self.options.skills.contains(&name) {
+            self.options.skills.push(name);
+        }
+        self
+    }
+
+    /// Select several root skills in order. Repeated names are loaded once.
+    #[must_use]
+    pub fn skills<T: Into<String>>(self, names: impl IntoIterator<Item = T>) -> Self {
+        names.into_iter().fold(self, Self::skill)
+    }
+
+    /// Set a fixed deadline for this task tree (1 ms to 366 days). Queueing,
+    /// message waits and human decisions all count towards this limit.
+    /// The runtime's operation timeout still bounds actual execution time.
+    /// Reusing a request ID with the same options keeps the original deadline.
+    /// By default the root uses the operation or subagent timeout with credit
+    /// for eligible approval waits.
+    #[must_use]
+    pub const fn task_timeout(mut self, timeout: Duration) -> Self {
+        self.options.task_timeout = Some(timeout);
+        self
+    }
+
+    /// Disable new questions for unattended work. A valid grant can still apply.
+    #[must_use]
+    pub const fn refuse_questions(mut self, enabled: bool) -> Self {
+        self.options.refuse_questions = enabled;
+        self
+    }
+
+    /// Let this task tree use and remember matching grants in its parent conversation.
+    /// This is independent of the runtime's permission to ask a person.
+    #[must_use]
+    pub const fn reuse_thread_grants(mut self, enabled: bool) -> Self {
+        self.options.reuse_thread_grants = enabled;
+        self
+    }
+
+    /// Let this root task use and remember resource-scoped approvals in its
+    /// originating conversation. This does not enable ordinary thread grants,
+    /// or pass this permission to delegated children. The gate must supply a
+    /// [resource offer](stonetread_core::RememberOffer::for_resource) on each call.
+    #[must_use]
+    pub const fn reuse_resource_grants(mut self, enabled: bool) -> Self {
+        self.options.reuse_resource_grants = enabled;
+        self
+    }
+
+    /// Give the root the preceding public conversation, excluding tool and hidden data.
+    #[must_use]
+    pub const fn inherit_context(mut self, enabled: bool) -> Self {
+        self.options.inherit_context = enabled;
+        self
+    }
+
+    /// Authorize publishing the root's successful final answer to all participants.
+    #[must_use]
+    pub const fn publish_result(mut self, enabled: bool) -> Self {
+        self.options.publish_result = enabled;
+        self
+    }
+
+    /// Answer an already stored user message. The snapshot stops before this sequence.
+    /// The source message ID is included in the published reply's `replyTo` metadata.
+    #[must_use]
+    pub const fn reply_to(mut self, seq: u64) -> Self {
+        self.options.reply_to = Some(seq);
+        self
+    }
+}
+
 /// Stable reference to one logical task. The app authorizes the conversation
 /// before returning a handle. Dropping it never cancels work.
 #[derive(Clone)]
@@ -293,6 +442,15 @@ impl TaskHandle {
     #[must_use]
     pub fn thread_id(&self) -> &ThreadId {
         &self.thread
+    }
+
+    /// Direct and subtree usage for the authenticated requester. The application
+    /// checks conversation access before disclosing either total.
+    pub async fn usage(&self, by: &Author) -> Result<stonetread_core::TaskUsage> {
+        self.inner
+            .store
+            .task_usage(&self.thread, &self.id, by)
+            .await
     }
 
     /// The latest committed state of this task. A deleted conversation's
@@ -353,126 +511,54 @@ impl TaskHandle {
 }
 
 impl Engine {
-    /// Start or reattach to a background collaboration. Submission does not
-    /// depend on this process continuing to run after the commit.
-    pub async fn start_task(
-        &self,
-        thread: &ThreadId,
-        agent: AgentKey,
-        by: &Author,
-        request_id: &str,
-        instruction: &str,
-    ) -> Result<TaskHandle> {
-        self.start_task_with(
-            thread,
-            agent,
-            by,
-            request_id,
-            instruction,
-            TaskOptions::new(),
-        )
-        .await
-    }
-
-    /// Start a task with explicit conversation access and publication choices.
-    pub async fn start_task_with(
-        &self,
-        thread: &ThreadId,
-        agent: AgentKey,
-        by: &Author,
-        request_id: &str,
-        instruction: &str,
-        options: TaskOptions,
-    ) -> Result<TaskHandle> {
-        self.start_task_from(
-            thread,
-            agent,
-            by,
-            TaskInput::Instruction {
-                request_id,
-                launcher: None,
-                text: instruction,
-            },
-            options,
-            None,
-        )
-        .await
-    }
-
-    /// Commit the public question and the private reservation together. The question
-    /// ID is the request key. A retry must use the same message and options.
-    pub async fn start_task_for_message(
-        &self,
-        thread: &ThreadId,
-        agent: AgentKey,
-        by: &Author,
-        mut message: stonetread_core::Message,
-        options: TaskOptions,
-    ) -> Result<TaskHandle> {
-        if options.reply_to.is_some() || message.author.as_ref().is_some_and(|a| a.id() != by.id())
-        {
-            return Err(invalid(
-                "a new question must belong to the requester and cannot set reply_to",
-            ));
-        }
-        message.author = Some(by.clone());
-        crate::engine::validate_messages(std::slice::from_ref(&message))?;
-        self.start_task_from(
-            thread,
-            agent,
-            by,
-            TaskInput::Question(&message),
-            options,
-            None,
-        )
-        .await
+    /// Start or reattach by the submission's request key, input and caller.
+    pub async fn start_task(&self, request: TaskRequest) -> Result<TaskHandle> {
+        self.start_task_from(request, None).await
     }
 
     async fn start_task_from(
         &self,
-        thread: &ThreadId,
-        agent: AgentKey,
-        by: &Author,
-        input: TaskInput<'_>,
-        options: TaskOptions,
-        origin: Origin<'_>,
+        request: TaskRequest,
+        source: Option<(&BackgroundRequest, u32)>,
     ) -> Result<TaskHandle> {
+        let check = source
+            .filter(|_| self.inner.collaborators.background.is_some())
+            .map(|(call, _)| (call, request.clone()));
+        let TaskRequest {
+            ref thread,
+            agent,
+            ref by,
+            mut input,
+            options,
+        } = request;
+        let origin = source.map(|(call, attempt)| (&call.origin.run, attempt));
+        let (request_id, instruction, question) = input.parts(by, &options)?;
         if (options.reuse_thread_grants || options.reuse_resource_grants)
             && !self.inner.store.supports_delegated_approvals()
         {
             return Err(invalid("store does not support delegated approvals"));
         }
-        let (request_id, instruction, question) = input.parts();
-        options.validate_subtrees()?;
-        if let Some(timeout) = options.task_timeout
-            && !(Duration::from_millis(1)..=Duration::from_hours(366 * 24)).contains(&timeout)
-        {
-            return Err(invalid("task_timeout must be between 1 ms and 366 days"));
-        }
+        options.validate()?;
         self.inner.open()?;
         thread.validate()?;
         agent.validate()?;
         by.validate()?;
         stonetread_core::MessageId::from(request_id).validate()?;
         text(instruction)?;
+        let limits = &self.inner.settings.limits;
         let policy = self
             .inner
             .collaborators
-            .resolve(
-                thread,
-                &agent,
-                by,
-                origin.is_none(),
-                self.inner.settings.hook_timeout,
-            )
-            .await?;
+            .resolve(thread, &agent, by, origin.is_none(), limits.hook_timeout)
+            .await?
+            .ok_or_else(|| invalid("enable collaboration on the team lead"))?;
         self.inner.open()?;
         let root = root_key(thread, request_id);
         let now = now_ms(&self.inner).await?;
         let duration = options
             .task_timeout
-            .or(self.inner.settings.operation_timeout)
-            .unwrap_or(self.inner.settings.subagent_timeout);
+            .or(limits.operation_timeout)
+            .unwrap_or(limits.subagent_timeout);
         let deadline = now.saturating_add(i64::try_from(duration.as_millis()).unwrap_or(i64::MAX));
         let mut team = Team::new(&root, agent.as_str(), by, instruction, policy, deadline);
         if options.task_timeout.is_some() {
@@ -484,9 +570,8 @@ impl Engine {
             team.observers
                 .insert(name.clone(), observer::Attempt::new());
         }
-        if let TaskInput::Instruction { launcher, .. } = input {
-            team.launched_by = launcher.cloned();
-        }
+        team.launched_by = source.map(|(call, _)| call.origin.launcher.clone());
+        team.origin = source.map(|(call, _)| call.origin.clone());
         team.question_hash = question.map(conversation::fingerprint).transpose()?;
         let record = TeamRecord {
             thread: thread.clone(),
@@ -498,6 +583,9 @@ impl Engine {
         for attempt in 0..64 {
             let mut candidate = team.clone();
             conversation::capture(&self.inner, thread, &mut candidate, question).await?;
+            if let Some((call, approved)) = &check {
+                call.recheck(self, approved, &candidate.policy).await?;
+            }
             if save(
                 &self.inner,
                 record.clone(),

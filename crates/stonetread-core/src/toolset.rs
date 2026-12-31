@@ -428,6 +428,13 @@ pub trait Toolset: Send + Sync + 'static {
     /// contain `__`.
     fn name(&self) -> &str;
 
+    /// An exact pre-listing member restriction enforced by the implementation.
+    /// Unrestricted and unknown sets default to a wildcard for authorization.
+    #[doc(hidden)]
+    fn selected_members(&self) -> Option<std::collections::BTreeSet<String>> {
+        None
+    }
+
     /// The label of the account it acts on. Written on the tool call when the call is gated,
     /// shown in the question, and compared again before an approved call runs.
     /// The `local:v1:` prefix belongs to [`crate::ToolTarget`] and is rejected here.
@@ -526,6 +533,10 @@ pub trait Toolset: Send + Sync + 'static {
 impl<T: Toolset + ?Sized> Toolset for std::sync::Arc<T> {
     fn name(&self) -> &str {
         (**self).name()
+    }
+
+    fn selected_members(&self) -> Option<std::collections::BTreeSet<String>> {
+        (**self).selected_members()
     }
 
     fn account(&self) -> Option<&str> {

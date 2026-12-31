@@ -5,7 +5,7 @@ use crate::toolset::policy::Rule;
 use crate::{Agent, Approval, Remember, Tool};
 
 /// How a tool is configured before the runtime's application gate runs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 pub enum PermissionMode {
     Open,
     Approval,

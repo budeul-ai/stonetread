@@ -9,6 +9,7 @@ use serde_json::json;
 use stonetread::agui;
 use stonetread::prelude::*;
 use stonetread::testing::{Reply, ScriptedProvider};
+use stonetread::{agui::Subscribe, shutdown_signal};
 
 type HttpError = (StatusCode, String);
 
@@ -56,7 +57,7 @@ async fn dispatch(
     input: &agui::RunAgentInput,
     user: Author,
 ) -> stonetread::Result<()> {
-    let received = runtime.receive(thread, input, &user).await?;
+    let received = agui::receive(runtime, thread, input, &user).await?;
     let text = received
         .messages
         .iter()
@@ -90,8 +91,7 @@ async fn runs(
     Query(cursor): Query<Cursor>,
     agui::Input(body): agui::Input,
 ) -> Result<agui::Sse, HttpError> {
-    let events = rt
-        .subscribe(&t, at(cursor.after).until_idle())
+    let events = agui::subscribe(&rt, &t, at(cursor.after).until_idle())
         .await
         .map_err(http_error)?;
     dispatch(&rt, &t, &body, user).await.map_err(http_error)?;
@@ -116,7 +116,9 @@ async fn events(
 ) -> Result<agui::Sse, HttpError> {
     let after = cursor.after.or_else(|| agui::last_event_id(&headers));
     Ok(agui::sse(
-        rt.subscribe(&t, at(after)).await.map_err(http_error)?,
+        agui::subscribe(&rt, &t, at(after))
+            .await
+            .map_err(http_error)?,
     ))
 }
 
@@ -124,7 +126,7 @@ async fn history(
     State(rt): State<Runtime>,
     Path(t): Path<ThreadId>,
 ) -> Result<Json<agui::ThreadSnapshot>, HttpError> {
-    Ok(Json(rt.snapshot(&t).await.map_err(http_error)?))
+    Ok(Json(agui::snapshot(&rt, &t).await.map_err(http_error)?))
 }
 
 async fn stop(State(rt): State<Runtime>, Path(t): Path<ThreadId>) -> Result<StatusCode, HttpError> {
@@ -138,9 +140,9 @@ async fn status(
 ) -> Result<Json<RunStatus>, HttpError> {
     Ok(Json(
         rt.run_handle(&RunRef::new(t, run))
+            .current_status()
             .await
-            .map_err(http_error)?
-            .status,
+            .map_err(http_error)?,
     ))
 }
 

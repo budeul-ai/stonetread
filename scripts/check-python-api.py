@@ -13,6 +13,8 @@ from pathlib import Path
 
 import griffe
 
+from review_api import reviewed
+
 
 def api(root):
     package = griffe.load(
@@ -36,7 +38,10 @@ def check(old, new):
         for export in sorted(set(previous.exports or ()) - set(current.exports or ())):
             yield f"Removed export {previous.path}.{export}"
         for change in griffe.find_breaking_changes(previous, current):
-            yield change.explain()
+            # Keep the complete public path and signature diagnostic, without
+            # console colors, checkout-specific locations or changing line numbers.
+            description = re.sub(r"\x1b\[[\d;]*m", "", change.explain())
+            yield f"{previous.path} {description.split(': ', 1)[1]}"
 
 
 def release(root):
@@ -63,6 +68,9 @@ def baseline_api(baseline):
 if __name__ == "__main__":
     baseline = Path(sys.argv[1]).resolve()
     issues = sorted(set(check(baseline_api(baseline), api(Path.cwd()))))
-    if issues:
+    if release(baseline) == "0.4.4" and release(Path.cwd()) == "0.4.5":
+        reviewed("python", issues)
+    elif issues:
         sys.exit("\n".join(issues))
-    print("Python API compatible")
+    else:
+        print("Python API compatible")

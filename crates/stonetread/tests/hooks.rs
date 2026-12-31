@@ -11,10 +11,12 @@ mod support;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use stonetread::agui;
 
 use serde_json::json;
 use stonetread::prelude::*;
 use stonetread::testing::ScriptedProvider;
+use stonetread::{ErrorCode, GateError, Outcome, PendingQuestion, ToolCall};
 use support::{approval_tool, builder, scripted_agent, within};
 
 /// A tool without a gate of its own that counts its runs.
@@ -371,7 +373,13 @@ async fn may_answer_that_fails_is_a_refusal() -> stonetread::Result<()> {
         .answer(&thread, [Answer::approve(&question)], &Author::user("1"))
         .await;
     assert_eq!(refused.unwrap_err().code(), ErrorCode::AnswerNotAllowed);
-    assert_eq!(runtime.snapshot(&thread).await?.pending_questions.len(), 1);
+    assert_eq!(
+        agui::snapshot(&runtime, &thread)
+            .await?
+            .pending_questions
+            .len(),
+        1
+    );
 
     runtime.shutdown().await;
     provider.assert_done();
@@ -421,7 +429,13 @@ async fn a_panicking_may_answer_refuses(
     });
     let refused = answering.await.expect("the caller does not panic");
     assert_eq!(refused.unwrap_err().code(), ErrorCode::AnswerNotAllowed);
-    assert_eq!(runtime.snapshot(&thread).await?.pending_questions.len(), 1);
+    assert_eq!(
+        agui::snapshot(&runtime, &thread)
+            .await?
+            .pending_questions
+            .len(),
+        1
+    );
     runtime.shutdown().await;
     provider.assert_done();
     Ok(())

@@ -23,10 +23,16 @@ async fn worker(store: MysqlStore, name: &str, model: ScriptedProvider) -> Engin
         .model_provider(Arc::new(model))
         .agent(agent("a").build().unwrap())
         .settings(EngineSettings {
-            worker_name: name.to_owned(),
-            operation_max_model_calls: Some(1),
-            lease_duration: Duration::from_millis(500),
-            flush_interval: Duration::from_millis(10),
+            worker: stonetread_engine::WorkerSettings {
+                name: name.to_owned(),
+                lease_duration: Duration::from_millis(500),
+                flush_interval: Duration::from_millis(10),
+                ..stonetread_engine::WorkerSettings::default()
+            },
+            limits: stonetread_engine::ExecutionLimits {
+                operation_max_model_calls: Some(1),
+                ..stonetread_engine::ExecutionLimits::default()
+            },
             sweep_interval: Duration::from_millis(50),
             ..EngineSettings::default()
         })

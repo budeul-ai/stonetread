@@ -2,6 +2,8 @@
 use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
+use stonetread::agui;
+use stonetread::agui::Subscribe;
 
 use opentelemetry::Value;
 use serde_json::json;
@@ -94,9 +96,8 @@ async fn parallel_calls_keep_the_batch_and_replay_cannot_repeat_usage() -> anyho
         let handle = runtime.run(request(&thread)).await?;
         assert_eq!(handle.wait().await?.outcome, Outcome::Succeeded);
         for _ in 0..2 {
-            let mut events = runtime
-                .subscribe(&thread, Subscribe::beginning().until_idle())
-                .await?;
+            let mut events =
+                agui::subscribe(&runtime, &thread, Subscribe::beginning().until_idle()).await?;
             let mut any = false;
             while let Some(frame) = events.next().await {
                 frame?;
@@ -256,7 +257,7 @@ async fn cancelling_partial_output_distinguishes_estimates_and_reported_usage() 
                 .await?;
             let handle = runtime.run(request(&ThreadId::generate())).await?;
             pause.entered().await;
-            runtime.cancel(&handle.run_ref()).await?;
+            handle.cancel().await?;
             assert_eq!(handle.wait().await?.outcome, Outcome::Cancelled);
             pause.release();
             runtime.shutdown().await;

@@ -1,7 +1,5 @@
 use serde_json::json;
-use stonetread::agui;
-use stonetread::prelude::*;
-use stonetread::testing::ScriptedProvider;
+use stonetread::{agui, prelude::*, testing::ScriptedProvider};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -25,7 +23,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "context":[], "state":{}, "forwardedProps":{}
     });
     let input = agui::decode(request.to_string().as_bytes())?;
-    let received = runtime.receive(&thread, &input, &me).await?;
+    let received = agui::receive(&runtime, &thread, &input, &me).await?;
     let screen_tools = received.client_tools.into_iter().filter(|t| {
         thread.as_str() == "private-1" && ["open_page", "show_message"].contains(&t.name.as_str())
     });
@@ -48,7 +46,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "role": "tool", "id": "m2", "toolCallId": call.id.as_str(), "content": "봄 행사 화면을 열었다"
     }));
     let input = agui::decode(request.to_string().as_bytes())?;
-    let received = runtime.receive(&thread, &input, &me).await?;
+    let received = agui::receive(&runtime, &thread, &input, &me).await?;
     println!("{}", received.continued[0].wait().await?.text());
     model.assert_done();
     runtime.shutdown().await;

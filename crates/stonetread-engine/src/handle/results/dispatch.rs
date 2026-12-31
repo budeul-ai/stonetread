@@ -2,10 +2,11 @@
 
 use super::{lookup, matches_call, matches_outcome, message, metadata, task_journal};
 use crate::TaskToolOutcome;
+use crate::body::StoreReads;
 use std::fmt;
 use stonetread_core::{
     AllowedBy, Author, Error, QuestionId, QuestionKind, QuestionQuery, Result, Role, RunRef,
-    RunsOn, Store, TeamLink, ToolAdmission, ToolCallStatus, ToolConnection, ToolTarget,
+    RunsOn, TeamLink, ToolAdmission, ToolCallStatus, ToolConnection, ToolTarget,
 };
 
 /// The original input and most recent admission of one started server call.
@@ -32,7 +33,7 @@ fn unknown() -> Error {
 }
 
 pub(crate) async fn task_dispatch(
-    store: &dyn Store,
+    store: &StoreReads,
     link: &TeamLink,
     by: &Author,
     outcome: &TaskToolOutcome,

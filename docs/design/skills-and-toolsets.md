@@ -4,9 +4,14 @@
 
 ## SkillToolset 활성화 {#스킬을-읽은-뒤에만-도구-공개하기}
 
-여러 Skill이 같은 도구를 쓰면 앱이 구현을 한 번 등록한다. Python은 `Agent(skill_tools=[room_code, calendar])`, Rust는 `skill_tool(room_code)`와 `skill_toolset_source(calendar)`를 쓴다. 각 Skill은 Python의 `tools` 또는 Rust의 `tool_refs`로 필요한 이름을 고른다. 로컬 도구는 등록 이름으로, 원격 도구는 `calendar__next_slot`처럼 Toolset 이름을 포함한 전체 이름으로 선택한다. 모델은 활성화된 Skill 중 하나라도 선택한 도구를 한 번만 받는다.
+여러 Skill이 같은 도구를 쓰면 구현을 한 번 등록한다. Rust와 Python 모두 `tool_refs`로 로컬 이름이나 `calendar__next_slot` 같은 멤버 이름을 참조한다. 모델은 여러 Skill이 공유하는 도구를 한 번만 받는다.
 
-한 Skill에 구현을 직접 연결하려면 `SkillToolset`을 쓴다. Rust는 Agent 빌더의 `skill_toolset`에, Python은 `Agent`의 `toolsets`에 등록한다. 각 구현의 이름은 Agent 안에서 고유하고, 여러 Skill이 그 이름을 참조할 수 있다.
+- Catalog는 `tool`, `tool_group`, `toolset`, `toolset_provider`로 구현을 등록한다. 정의의 `tools`와 `toolsets`에 지정한 기본 도구는 해당 이름을 참조하는 Skill의 활성 상태와 관계없이 보인다.
+- 호스트는 `.skill_only("calendar")`로 등록한 이름을 Skill 전용으로 제한할 수 있다. Python에서는 `skill_only=["calendar"]`로 쓴다. 일반 정의가 이 이름을 기본 도구나 기본 Toolset으로 선택하면 검증에 실패한다. 호스트가 관리하는 이 설정은 Agent YAML에 들어가지 않는다.
+- 고정 Agent의 `.tool()`과 `.toolset()`은 기본으로 노출된다. Skill에서만 사용할 구현은 같은 빌더의 `skill_only`로 제한한다. Toolset에서 일부 멤버를 기본 도구로 쓰고 나머지를 Skill에서 선택하는 경우는 Catalog에서 명시적인 멤버 목록으로 정의한다.
+- 한 Skill이 구현을 직접 소유할 때만 `SkillToolset`에 묶는다. Rust는 `.skill(binding)`, Python은 `skills=[binding]`으로 등록한다.
+
+[편집국 예제](../../examples/handbook/src/bin/press-desk.rs)에서 로컬 도구, 공유 Toolset과 동적 공급자를 조합하고 발행을 승인한다.
 
 | 활성화 경로 | 연결한 도구가 처음 보이는 시점 |
 | --- | --- |

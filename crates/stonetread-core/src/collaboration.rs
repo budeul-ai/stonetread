@@ -118,9 +118,9 @@ impl TaskStatus {
 
 /// Original public question verified against the root task's requester.
 /// A child cannot inherit this link by supplying a message ID in its model input.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskSource {
-    /// ID in the team link's conversation.
+    /// ID in the conversation identified by the enclosing link or origin.
     pub message_id: crate::MessageId,
     /// Its position in the shared conversation.
     pub seq: u64,
@@ -216,8 +216,13 @@ pub trait TeamStore: Send + Sync {
         origin: Option<(&'a crate::RunId, u32)>,
     ) -> StoreFuture<'a, bool>;
     /// Check a private turn in its own execution scope under the same transaction
-    /// as the team write. A conversation run uses the foreground check. Stores
-    /// without cross-scope checks must not commit a private worker's command.
+    /// as the team write. For a host-authorized second conversation, also
+    /// verify the foreground scope, requester and pinned launcher under lock.
+    /// A model launch also reserves the tool call in the originating run's
+    /// [`task_roots`](crate::StoredRunRequest::task_roots) map in the same write.
+    /// The same call cannot reserve a different root after a restart. Return
+    /// false for an exact retry so the engine can verify the stored assignment.
+    /// The default rejects all cross-scope writes.
     fn save_team_for_run<'a>(
         &'a self,
         record: TeamRecord,

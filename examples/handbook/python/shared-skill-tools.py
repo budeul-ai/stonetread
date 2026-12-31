@@ -23,11 +23,11 @@ async def main() -> None:
         ),
     )
     lookup = Skill("room-check", "회의실 빈 시간 조회", "회의실 코드로 다음 빈 시간을 조회한다.",
-                   tools=["room_code", "calendar__next_slot"])
+                   tool_refs=["room_code", "calendar__next_slot"])
     booking = Skill("room-book", "회의실 예약", "빈 시간을 확인한 뒤 예약한다.",
-                    tools=[*lookup.tools, "calendar__book_slot"])
+                    tool_refs=[*lookup.tool_refs, "calendar__book_slot"])
     office = Agent("office", model="scripted", skills=[lookup, booking],
-                   skill_tools=[room_code, calendar])
+                   tools=[room_code], toolsets=[calendar], skill_only=["room_code", "calendar"])
 
     model = ScriptedProvider([
         Call("read_skill", {"name": "room-check"}),
@@ -46,7 +46,7 @@ async def main() -> None:
         )
         [approval] = (await booking_run.wait()).interrupts
         assert [call.tool for call in calendar.calls] == ["next_slot"]
-        resumed = await runtime.answer(booking_run, [Answer.approve(approval.id)], by="user:demo")
+        resumed = await booking_run.answer([Answer.approve(approval.id)], by="user:demo")
         assert (await resumed.wait()).text == "예약 완료"
         assert [call.tool for call in calendar.calls] == ["next_slot", "book_slot"]
 

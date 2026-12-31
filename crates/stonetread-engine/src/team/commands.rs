@@ -451,7 +451,7 @@ pub(crate) async fn before_step(live: &mut Live) -> Result<bool, Exit> {
                 let capacity = team.capacity(j)?;
                 if !j.step_keys.contains(&key) {
                     let settings = &live.owned.settings;
-                    if let Some(limit) = settings.operation_max_tokens {
+                    if let Some(limit) = settings.limits.operation_max_tokens {
                         let used = team.jobs.values().fold(live.progress.tokens(), |sum, j| {
                             sum.saturating_add(j.view.input_tokens)
                                 .saturating_add(j.view.output_tokens)
@@ -461,6 +461,7 @@ pub(crate) async fn before_step(live: &mut Live) -> Result<bool, Exit> {
                         }
                     }
                     let max_steps = settings
+                        .limits
                         .operation_max_model_calls
                         .unwrap_or(u32::MAX)
                         .min(team.policy.max_steps);

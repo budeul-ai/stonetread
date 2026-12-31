@@ -1,5 +1,4 @@
-use stonetread::prelude::*;
-use stonetread::testing::ScriptedProvider;
+use stonetread::{prelude::*, store::MysqlStore, testing::ScriptedProvider};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {

@@ -272,7 +272,7 @@ fn run_events(run: &RunScope<'_>, event: &RunEvent) -> Vec<Event> {
 }
 
 /// `metadata.stonetread.subagent` of a sub-agent that works: its agent and its run, which the
-/// application can read with `Runtime::run_messages` (subagents.md "AG-UI").
+/// application can read with `RunHandle::messages` (subagents.md "AG-UI").
 fn subagent_marks(agent: &AgentKey, child: &RunId) -> stonetread_core::JsonObject {
     let mut marks = stonetread_core::JsonObject::new();
     marks.insert(

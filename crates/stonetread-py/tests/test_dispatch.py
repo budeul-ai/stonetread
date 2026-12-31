@@ -3,10 +3,10 @@ import asyncio
 
 import pytest
 
-from stonetread import (
-    Agent, Answer, DispatchPlan, InvalidArgumentError, MemoryStore, Message,
-    MysqlStore, RunHandle, RunRef, Runtime, tool,
-)
+from stonetread import Agent, Answer, MemoryStore, Message, RunRef, Runtime, tool, agui
+from stonetread.dispatch import DispatchPlan
+from stonetread.errors import InvalidArgumentError
+from stonetread.store import MysqlStore
 from stonetread.testing import Call, Pause, Reply, ScriptedProvider, Text
 
 
@@ -40,15 +40,14 @@ async def exercise(store: MemoryStore | MysqlStore) -> None:
             await rt.dispatch("thread", msg, plan=DispatchPlan.start("other"))
     async with host() as rt:
         job = await rt.dispatch_handle("thread", "m1")
-        question = (await (await rt.run_handle("thread", first)).wait()).interrupts[0]
+        question = (await rt.run_handle(RunRef("thread", first)).wait()).interrupts[0]
         continued = await rt.answer("thread", [Answer.approve(question.id)], by="user:sam")
         done = await job.wait()
         assert done.status == "succeeded"
         assert done.steps[0].first_run_id == first
         assert done.steps[0].run_id == continued.run_id
-        refs: list[RunHandle | RunRef] = [continued, continued.run_ref, await rt.run_handle("thread", first)]
-        for ref in refs:
-            owning = await rt.dispatch_for_run(ref)
+        for run in (continued, rt.run_handle(continued.run_ref), rt.run_handle(RunRef("thread", first))):
+            owning = await run.dispatch()
             assert owning is not None and (await owning.snapshot()) == done
         assert done.final_message and done.final_message.text == "summarized"
         replay = await rt.dispatch("thread", msg, plan=plan)
@@ -103,17 +102,17 @@ async def test_agui_dispatch_new_messages_only_and_rolls_back() -> None:
             "messages": [{"id": "m1", "role": "user", "content": "minutes"}],
         }
         first = DispatchPlan.start("search").then_on_success("summary")
-        [job] = await rt.dispatch_agui("t", body, by="user:sam", plans={"m1": first})
+        [job] = await agui.dispatch(rt, "t", body, by="user:sam", plans={"m1": first})
         assert (await job.wait()).status == "succeeded"
-        assert await rt.dispatch_agui("t", body, by="user:sam", plans={}) == []
+        assert await agui.dispatch(rt, "t", body, by="user:sam", plans={}) == []
         body["messages"] = [
             {"id": "m1", "role": "user", "content": "minutes"},
             {"id": "m2", "role": "user", "content": "next"},
         ]
         with pytest.raises(InvalidArgumentError):
-            await rt.dispatch_agui("t", body, by="user:sam", plans={})
-        [job] = await rt.dispatch_agui(
-            "t", body, by="user:sam",
+            await agui.dispatch(rt, "t", body, by="user:sam", plans={})
+        [job] = await agui.dispatch(
+            rt, "t", body, by="user:sam",
             plans={"m2": DispatchPlan.start("summary").client_tools([])},
         )
         result = await job.wait()

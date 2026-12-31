@@ -1,9 +1,15 @@
 //! Async function hooks borrow the request for as long as their future needs it.
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use stonetread::ContextSource;
 
 use stonetread::prelude::*;
 use stonetread::testing::{ScriptedProvider, observers_delivered, run_start};
+use stonetread::{
+    ContextAddition, ContextError, ErrorCode, FinishedRun, Instruction, ObserverError, Outcome,
+    ResolveError, RunStart,
+    callbacks::{agent_resolver_fn, context_source_fn, run_observer_fn},
+};
 
 async fn source(start: &RunStart) -> Result<ContextAddition, ContextError> {
     tokio::task::yield_now().await;
@@ -26,7 +32,7 @@ async fn resolve(start: &RunStart) -> Result<Agent, ResolveError> {
 
 async fn observe(rt: &Runtime, run: &FinishedRun) -> Result<(), ObserverError> {
     tokio::task::yield_now().await;
-    let record = rt.run_handle(&RunRef::new(&run.scope, &run.run_id)).await?;
+    let record = rt.run_handle(&RunRef::new(&run.scope, &run.run_id));
     assert_eq!(record.wait().await?.text(), run.text());
     Ok(())
 }

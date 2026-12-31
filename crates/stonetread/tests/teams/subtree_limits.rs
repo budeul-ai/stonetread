@@ -1,7 +1,7 @@
 //! Limits belong to a delegated task, not to the agent name or the shared journal.
 use super::{
-    Arc, ClockOffset, Duration, Pause, Reply, ScriptedProvider, Shared, TaskHandle, TaskStatus,
-    TestDatabase, author, last_tool_result, model_input, spawn, wait,
+    Arc, ClockOffset, Duration, Pause, Reply, ScriptedProvider, Shared, TaskStatus, TestDatabase,
+    author, last_tool_result, model_input, spawn, wait,
 };
 use serde_json::json;
 use stonetread::prelude::*;
@@ -55,10 +55,8 @@ async fn runtime(store: Shared, clock: &ClockOffset, model: &ScriptedProvider) -
         .unwrap()
 }
 
-async fn begin(rt: &Runtime, thread: &ThreadId, options: TaskOptions) -> TaskHandle {
-    rt.start_task_with(thread, "lead", &author(), "one", "Prepare a guide", options)
-        .await
-        .unwrap()
+fn guide(thread: &ThreadId) -> TaskRequest {
+    TaskRequest::new(thread, "lead", &author(), "one", "Prepare a guide")
 }
 
 fn first_branch() -> ScriptedProvider {
@@ -95,8 +93,8 @@ async fn size_includes_finished_tasks_and_blocks_followups(store: Shared, clock:
         );
     let rt = runtime(store, &clock, &model).await;
     let thread = ThreadId::generate();
-    let options = TaskOptions::new().subtree_limits("desk", Collaboration::new().max_tasks(2));
-    let root = begin(&rt, &thread, options).await;
+    let work = guide(&thread).subtree_limits("desk", Collaboration::new().max_tasks(2));
+    let root = rt.start_task(work).await.unwrap();
     paused.entered().await;
     let worker = rt
         .tasks(&thread)
@@ -149,10 +147,10 @@ async fn descendant_depth_is_relative_and_cannot_be_relaxed(store: Shared, clock
         );
     let rt = runtime(store, &clock, &model).await;
     let thread = ThreadId::generate();
-    let options = TaskOptions::new()
+    let work = guide(&thread)
         .subtree_limits("desk", Collaboration::new().max_depth(1))
         .subtree_limits("reader", Collaboration::new().max_depth(3));
-    let root = begin(&rt, &thread, options).await;
+    let root = rt.start_task(work).await.unwrap();
     assert_eq!(root.wait().await.unwrap().status, TaskStatus::Completed);
     assert_eq!(rt.tasks(&thread).await.unwrap().len(), 3);
     for request in model.requests_for("reader") {
@@ -190,10 +188,10 @@ async fn followup_is_a_new_child_within_the_original_parent_budget(
         );
     let rt = runtime(store, &clock, &model).await;
     let thread = ThreadId::generate();
-    let opts = TaskOptions::new()
+    let work = guide(&thread)
         .subtree_limits("desk", Collaboration::new().max_tasks(3).max_steps(8))
         .subtree_limits("reader", Collaboration::new().max_steps(1));
-    let root = begin(&rt, &thread, opts).await;
+    let root = rt.start_task(work).await.unwrap();
     paused.entered().await;
     let reader = rt
         .tasks(&thread)
@@ -250,8 +248,8 @@ async fn a_single_step_is_shared_under_contention(store: Shared, clock: ClockOff
         .then_text("Last step");
     let rt = runtime(store, &clock, &model).await;
     let thread = ThreadId::generate();
-    let options = TaskOptions::new().subtree_limits("desk", Collaboration::new().max_steps(2));
-    let root = begin(&rt, &thread, options).await;
+    let work = guide(&thread).subtree_limits("desk", Collaboration::new().max_steps(2));
+    let root = rt.start_task(work).await.unwrap();
     assert_eq!(root.wait().await.unwrap().status, TaskStatus::Completed);
     let tasks = rt.tasks(&thread).await.unwrap();
     assert_eq!(tasks.len(), 4);
@@ -287,12 +285,12 @@ async fn limits_survive_approval_and_restart(store: Shared, clock: ClockOffset) 
             ],
         );
     let thread = ThreadId::generate();
-    let options = TaskOptions::new().subtree_limits(
+    let work = guide(&thread).subtree_limits(
         "desk",
         Collaboration::new().max_tasks(2).max_depth(1).max_steps(4),
     );
     let rt = runtime(store.clone(), &clock, &model).await;
-    let root = begin(&rt, &thread, options.clone()).await;
+    let root = rt.start_task(work.clone()).await.unwrap();
     let question = root
         .wait_for_questions(&author())
         .await
@@ -302,12 +300,18 @@ async fn limits_survive_approval_and_restart(store: Shared, clock: ClockOffset) 
     rt.shutdown().await;
     drop(rt);
     let rt = runtime(store, &clock, &model).await;
-    let replay = begin(&rt, &thread, options).await;
+    let replay = rt.start_task(work).await.unwrap();
     assert_eq!(replay.id(), root.id());
     assert!(
-        rt.start_task(&thread, "lead", &author(), "one", "Prepare a guide")
-            .await
-            .is_err()
+        rt.start_task(TaskRequest::new(
+            &thread,
+            "lead",
+            &author(),
+            "one",
+            "Prepare a guide"
+        ))
+        .await
+        .is_err()
     );
     rt.answer(&thread, [Answer::approve(question.id)], &author())
         .await
@@ -351,15 +355,12 @@ async fn subtree_options_are_scoped_and_validated_before_admission() {
     let rt = runtime(Arc::new(MemoryStore::new()), &ClockOffset::new(), &model).await;
     let thread = ThreadId::generate();
     let owner = author();
-    let submit = |limits| {
-        rt.start_task_for_message(
-            &thread,
-            "lead",
-            &owner,
-            Message::user("Two readers").id("question"),
-            limits,
-        )
-    };
+    let request = TaskRequest::for_message(
+        &thread,
+        "lead",
+        &owner,
+        Message::user("Two readers").id("question"),
+    );
     let limits = Collaboration::new().max_steps(1).max_tasks(1);
     for invalid in [
         limits.clone().max_depth(0),
@@ -370,22 +371,22 @@ async fn subtree_options_are_scoped_and_validated_before_admission() {
         limits.clone().max_messages(1),
     ] {
         assert!(
-            submit(TaskOptions::new().subtree_limits("desk", invalid))
+            rt.start_task(request.clone().subtree_limits("desk", invalid))
                 .await
                 .is_err()
         );
     }
     assert!(
-        submit(TaskOptions::new().subtree_limits("", limits.clone()))
+        rt.start_task(request.clone().subtree_limits("", limits.clone()))
             .await
             .is_err()
     );
     assert_eq!(rt.tasks(&thread).await.unwrap().len(), 0);
     assert_eq!(rt.stored_messages(&thread).await.unwrap().len(), 0);
-    let options = TaskOptions::new().subtree_limits("desk", limits);
-    let (a, b) = tokio::try_join!(submit(options.clone()), submit(options)).unwrap();
+    let work = request.clone().subtree_limits("desk", limits);
+    let (a, b) = tokio::try_join!(rt.start_task(work.clone()), rt.start_task(work)).unwrap();
     assert_eq!(a.id(), b.id());
-    assert!(submit(TaskOptions::new()).await.is_err());
+    assert!(rt.start_task(request).await.is_err());
     assert_eq!(a.wait().await.unwrap().status, TaskStatus::Completed);
     let tasks = rt.tasks(&thread).await.unwrap();
     assert_eq!(tasks.len(), 3);

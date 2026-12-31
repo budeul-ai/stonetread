@@ -59,15 +59,12 @@ async fn launch(backend: Backend, after_commit: bool, revoke: bool) {
     let scope = thread("chat");
     let id = scope.validate_conversation().unwrap();
     let paused = Hold::new();
-    if after_commit {
-        h.a()
-            .store
-            .fault_next("update_tool_calls", Fault::Hold(paused.clone()));
+    let (method, fault) = if after_commit {
+        ("update_tool_calls", Fault::Hold(paused.clone()))
     } else {
-        h.a()
-            .store
-            .fault_next("start_tool_calls", Fault::HoldReply(paused.clone()));
-    }
+        ("start_tool_calls", Fault::HoldReply(paused.clone()))
+    };
+    h.a().store.fault_next(method, fault);
     let handle = h
         .a()
         .engine
@@ -78,6 +75,14 @@ async fn launch(backend: Backend, after_commit: bool, revoke: bool) {
     let before = h.b().engine.tasks(id).await.unwrap();
     assert_eq!(before.len(), usize::from(after_commit));
     if after_commit {
+        // The write committed but the foreground tool result is still missing.
+        let retry = h.b().engine.run_handle(&handle.run_ref());
+        let linked = retry.launched_tasks(id, &person("sam")).await.unwrap();
+        assert_eq!(linked.len(), 1);
+        assert_eq!(linked[0].id(), before[0].id);
+        let origin = linked[0].origin(&person("sam")).await.unwrap().unwrap();
+        assert_eq!(origin.run, handle.run_ref());
+        assert_eq!(origin.source.unwrap().seq, 1);
         h.a()
             .sweep_until("original task completed", || async {
                 h.a().engine.tasks(id).await.unwrap()[0]
@@ -90,7 +95,7 @@ async fn launch(backend: Backend, after_commit: bool, revoke: bool) {
     h.a().kill();
     h.advance(PAST_LEASE);
     h.b().tick_sweep().await;
-    let task = h.b().engine.run_handle(&handle.run_ref()).await.unwrap();
+    let task = h.b().engine.run_handle(&handle.run_ref());
     let outcome = tokio::time::timeout(PATIENCE, task.wait())
         .await
         .unwrap()
@@ -99,6 +104,12 @@ async fn launch(backend: Backend, after_commit: bool, revoke: bool) {
     assert_eq!(outcome.outcome, Outcome::Succeeded);
     let row = calls_named(&h, &scope, "start_task").await.remove(0);
     let tasks = h.b().engine.tasks(id).await.unwrap();
+    let recovered = task.launched_tasks(id, &person("sam")).await.unwrap();
+    assert_eq!(recovered.len(), tasks.len());
+    if let Some(root) = recovered.first() {
+        let origin = root.origin(&person("sam")).await.unwrap().unwrap();
+        assert_eq!(origin.call, row.tool_call_id);
+    }
     let seen = results(&model.requests_for("chat")[1]);
     let answer = &seen[0].1;
     if revoke {
@@ -138,6 +149,98 @@ async fn a_committed_launch_is_reattached_once(backend: Backend) {
 }
 both!(a_committed_launch_is_reattached_once);
 
+// Both decisions are individually permitted. Neither can substitute a new
+// destination for a call whose task committed before the worker lost its lease.
+async fn a_committed_launch_cannot_be_retargeted(backend: Backend) {
+    use stonetread_engine::{BackgroundDecision, TaskRequest};
+    for changed in [("elsewhere", "lead"), ("display", "replacement")] {
+        let model = launch_script();
+        model.queue_for("lead", Reply::text("Private answer."));
+        let takeover = Arc::new(AtomicBool::new(false));
+        let second = takeover.clone();
+        let mut parts = Parts::new(&model)
+            .agent(agent_own("chat").background_agent("desk").build().unwrap())
+            .resolver(TestResolver::with(vec![
+                agent_own("lead").build().unwrap(),
+                agent_own("replacement").build().unwrap(),
+            ]));
+        parts.lead_policy = Some(Arc::new(|_, _, _| {
+            Box::pin(async { Ok(Some(Collaboration::new().max_tasks(1))) })
+        }));
+        parts.background = Some(Arc::new(move |call| {
+            let (thread, lead) = if second.load(Ordering::SeqCst) {
+                changed
+            } else {
+                ("display", "lead")
+            };
+            Box::pin(async move {
+                Ok(Some(BackgroundDecision::start(TaskRequest::new(
+                    thread,
+                    lead,
+                    &call.requested_by,
+                    "visit",
+                    "Research.",
+                ))))
+            })
+        }));
+        let Some(h) = Harness::agents_on(backend, 2, parts).await else {
+            return;
+        };
+        let paused = Hold::new();
+        h.a()
+            .store
+            .fault_next("update_tool_calls", Fault::Hold(paused.clone()));
+        let scope = thread("chat");
+        let by = person("sam");
+        let run = h
+            .a()
+            .engine
+            .run(ask(&scope, "chat").message(Message::user("Run it.").author(&by)))
+            .await
+            .unwrap();
+        paused.entered().await;
+        let display = stonetread_core::ThreadId::from("display");
+        let submitted = h
+            .b()
+            .engine
+            .task_for_request(&display, "visit", &by)
+            .await
+            .unwrap()
+            .unwrap();
+        h.a()
+            .sweep_until("original task completed", || async {
+                submitted.snapshot().await.unwrap().status.is_terminal()
+            })
+            .await;
+        let origin = submitted.origin(&by).await.unwrap().unwrap();
+        assert_eq!(origin.run, run.run_ref());
+        takeover.store(true, Ordering::SeqCst);
+        h.a().kill();
+        h.advance(PAST_LEASE);
+        h.b().tick_sweep().await;
+        let recovered = h.b().engine.run_handle(&run.run_ref());
+        let answer = tokio::time::timeout(PATIENCE, recovered.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        paused.release();
+        assert_eq!(answer.outcome, Outcome::Succeeded);
+        let call = calls_named(&h, &scope, "start_task").await.remove(0);
+        assert_eq!(call.tool_call_id, origin.call);
+        assert_eq!((call.status, call.retries), (ToolCallStatus::Failed, 1));
+        let roots = recovered.launched_tasks(&display, &by).await.unwrap();
+        assert_eq!(roots.len(), 1);
+        assert_eq!(roots[0].id(), submitted.id());
+        assert_eq!(roots[0].snapshot().await.unwrap().agent, "lead");
+        assert_eq!(h.b().engine.tasks(&display).await.unwrap().len(), 1);
+        assert_empty(&h.b().engine.tasks(&"elsewhere".into()).await.unwrap());
+        assert_eq!(model.requests_for("lead").len(), 1);
+        assert!(model.requests_for("replacement").is_empty());
+        model.assert_done();
+    }
+}
+both!(a_committed_launch_cannot_be_retargeted);
+
 async fn a_revoked_gate_prevents_replayed_launch(backend: Backend) {
     launch(backend, false, true).await;
 }
@@ -157,13 +260,13 @@ async fn team_sweeps_coalesce_without_losing_a_wake_up() {
     let root = h
         .a()
         .engine
-        .start_task(
-            &"team".into(),
-            "lead".into(),
+        .start_task(stonetread_engine::TaskRequest::new(
+            "team",
+            "lead",
             &person("sam"),
             "request",
             "Start.",
-        )
+        ))
         .await
         .unwrap();
     first.entered().await;
@@ -192,20 +295,20 @@ async fn a_stalled_team_worker_cannot_admit_after_shutdown() {
     for immediate in [false, true] {
         let h = Setup::new(1)
             .agents(launch_parts(&ScriptedProvider::new()))
-            .settings(|s| s.shutdown_timeout = Duration::from_millis(50))
+            .settings(|s| s.worker.shutdown_timeout = Duration::from_millis(50))
             .memory()
             .await;
         let held = h.a().store.hold_next("run");
         let task = h
             .a()
             .engine
-            .start_task(
-                &"team".into(),
-                "lead".into(),
+            .start_task(stonetread_engine::TaskRequest::new(
+                "team",
+                "lead",
                 &person("sam"),
                 "request",
                 "Start.",
-            )
+            ))
             .await
             .unwrap();
         held.entered().await;
@@ -231,8 +334,8 @@ async fn shutdown_hands_over_a_team_start_with_an_outstanding_reply(backend: Bac
         let Some(h) = Setup::new(2)
             .agents(launch_parts(&model))
             .settings(|s| {
-                s.shutdown_timeout = Duration::from_millis(50);
-                s.max_attempts = 1;
+                s.worker.shutdown_timeout = Duration::from_millis(50);
+                s.worker.max_attempts = 1;
             })
             .on(backend)
             .await
@@ -247,7 +350,13 @@ async fn shutdown_hands_over_a_team_start_with_an_outstanding_reply(backend: Bac
         let task = h
             .a()
             .engine
-            .start_task(&thread, "lead".into(), &person("sam"), "request", "Start.")
+            .start_task(stonetread_engine::TaskRequest::new(
+                &thread,
+                "lead",
+                &person("sam"),
+                "request",
+                "Start.",
+            ))
             .await
             .unwrap();
         held.entered().await;
@@ -295,11 +404,16 @@ async fn stale_admission_reloads_the_team_without_a_sweep(backend: Backend) {
         return;
     };
     let admission = h.a().store.hold_next("run");
-    let thread = "team".into();
     let root = h
         .a()
         .engine
-        .start_task(&thread, "lead".into(), &person("sam"), "request", "Start.")
+        .start_task(stonetread_engine::TaskRequest::new(
+            "team",
+            "lead",
+            &person("sam"),
+            "request",
+            "Start.",
+        ))
         .await
         .unwrap();
     admission.entered().await;
@@ -349,7 +463,13 @@ async fn private_spawn_recovers_its_original_child(backend: Backend) {
     let root = h
         .a()
         .engine
-        .start_task(&thread, "lead".into(), &person("sam"), "request", "Start.")
+        .start_task(stonetread_engine::TaskRequest::new(
+            &thread,
+            "lead",
+            &person("sam"),
+            "request",
+            "Start.",
+        ))
         .await
         .unwrap();
     paused.entered().await;
@@ -433,7 +553,13 @@ async fn a_stale_worker_cannot_spawn_after_a_revoked_gate(backend: Backend) {
     let root = h
         .a()
         .engine
-        .start_task(&thread, "lead".into(), &person("sam"), "request", "Start.")
+        .start_task(stonetread_engine::TaskRequest::new(
+            &thread,
+            "lead",
+            &person("sam"),
+            "request",
+            "Start.",
+        ))
         .await
         .unwrap();
     tokio::time::timeout(Duration::from_secs(15), paused.entered())
@@ -510,7 +636,7 @@ async fn takeover_rejects_a_different_background_lead() {
     resolver.set(vec![chat("other")]);
     h.advance(PAST_LEASE);
     h.b().tick_sweep().await;
-    let run = h.b().engine.run_handle(&handle.run_ref()).await.unwrap();
+    let run = h.b().engine.run_handle(&handle.run_ref());
     let result = tokio::time::timeout(PATIENCE, run.wait())
         .await
         .unwrap()

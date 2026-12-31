@@ -1,6 +1,5 @@
 //! Observe only the turn reserved for one private input.
 use super::{TaskHandle, TaskInputKey, TaskInputReceipt, TaskInputStatus, root_of};
-use crate::visibility;
 use serde::{Deserialize, Serialize};
 use stonetread_core::{
     Author, ExecutionScope, MessageQuery, Result, Role, RunId, RunRef, RunStatus,
@@ -34,8 +33,8 @@ impl TaskHandle {
         by: &Author,
         key: TaskInputKey,
     ) -> Result<Option<TaskInputObservation>> {
-        let store = self.inner.store.as_ref();
-        visibility::ensure_thread(store, &self.thread).await?;
+        let store = &self.inner.reads();
+        store.ensure_thread(&self.thread).await?;
         let Some(receipt) = self.input_receipt(by, key).await? else {
             return Ok(None);
         };
@@ -44,7 +43,7 @@ impl TaskHandle {
             _ => (None, false),
         };
         // Deletion can race the private journal and message reads.
-        visibility::ensure_thread(store, &self.thread).await?;
+        store.ensure_thread(&self.thread).await?;
         Ok(Some(TaskInputObservation {
             receipt,
             run_status,
@@ -57,7 +56,7 @@ impl TaskHandle {
         by: &Author,
         run: &RunId,
     ) -> Result<(Option<RunStatus>, bool)> {
-        let store = self.inner.store.as_ref();
+        let store = &self.inner.reads();
         let Some(journal) = store.task_journal(&self.thread, &self.id, by).await? else {
             return Ok((None, false));
         };

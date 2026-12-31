@@ -1,27 +1,28 @@
 //! Reconstruct only the response that the caller needs after an already committed
 //! write (core W2). The writer bounds each recovery once and never replays it as a write.
 
+use crate::body::StoreReads;
 use stonetread_core::{
     Error, EventRange, Fence, MessageId, MessageQuery, ModelCallPurpose, Prepared, QuestionQuery,
-    Result, RunFinished, RunQuery, RunRecord, RunRef, RunStatus, StepInput, Store, StoredMessage,
+    Result, RunFinished, RunQuery, RunRecord, RunRef, RunStatus, StepInput, StoredMessage,
     ToolCallId, ToolCallQuery, ToolCallRecord, ToolCallStarted, ToolCallStatus,
 };
 
-async fn record(store: &dyn Store, run: &RunRef) -> Result<RunRecord> {
+async fn record(store: &StoreReads, run: &RunRef) -> Result<RunRecord> {
     store
         .run(run)
         .await?
         .ok_or_else(|| Error::run_not_found(&run.scope, &run.run_id))
 }
 
-async fn messages(store: &dyn Store, run: &RunRef) -> Result<Vec<StoredMessage>> {
+async fn messages(store: &StoreReads, run: &RunRef) -> Result<Vec<StoredMessage>> {
     store
         .messages(&MessageQuery::new(&run.scope).run(run.run_id.clone()))
         .await
 }
 
 async fn calls(
-    store: &dyn Store,
+    store: &StoreReads,
     run: &RunRef,
     ids: Vec<ToolCallId>,
 ) -> Result<Vec<ToolCallRecord>> {
@@ -32,7 +33,7 @@ async fn calls(
 
 /// The original hidden message IDs, filtered by what was actually stored.
 pub(super) async fn prepared(
-    store: &dyn Store,
+    store: &StoreReads,
     run: &RunRef,
     hidden: Vec<MessageId>,
 ) -> Result<Prepared> {
@@ -57,7 +58,7 @@ pub(super) async fn prepared(
 
 /// Only the input boundary and the reserved row can be reconstructed.
 pub(super) async fn step_input(
-    store: &dyn Store,
+    store: &StoreReads,
     run: &RunRef,
     fence: Fence,
     step: u32,
@@ -74,7 +75,7 @@ pub(super) async fn step_input(
 
 #[cfg(feature = "testing")]
 pub(super) async fn step_written(
-    store: &dyn Store,
+    store: &StoreReads,
     run: &RunRef,
     ids: Vec<MessageId>,
 ) -> Result<stonetread_core::StepWritten> {
@@ -92,7 +93,7 @@ pub(super) async fn step_written(
 /// Report current statuses in request order. The rows cannot tell which earlier
 /// state changed in this particular write (core S2–S6).
 pub(super) async fn started(
-    store: &dyn Store,
+    store: &StoreReads,
     run: &RunRef,
     ids: Vec<ToolCallId>,
 ) -> Result<Vec<ToolCallStarted>> {
@@ -110,7 +111,7 @@ pub(super) async fn started(
 }
 
 pub(super) async fn updated(
-    store: &dyn Store,
+    store: &StoreReads,
     run: &RunRef,
     wanted: Vec<(ToolCallId, ToolCallStatus)>,
 ) -> Result<Vec<bool>> {
@@ -128,7 +129,7 @@ pub(super) async fn updated(
 
 /// An open call in the same attempt, for the same purpose and step.
 pub(super) async fn model_call(
-    store: &dyn Store,
+    store: &StoreReads,
     run: &RunRef,
     fence: Fence,
     purpose: ModelCallPurpose,
@@ -149,7 +150,7 @@ pub(super) async fn model_call(
         .ok_or_else(|| Error::store("the model call row just written is not there"))
 }
 
-pub(super) async fn finished(store: &dyn Store, run: &RunRef) -> Result<RunFinished> {
+pub(super) async fn finished(store: &StoreReads, run: &RunRef) -> Result<RunFinished> {
     let record = record(store, run).await?;
     let queued = store
         .runs(

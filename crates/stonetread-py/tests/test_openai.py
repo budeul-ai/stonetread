@@ -72,7 +72,7 @@ def test_openai_room_tool_round_trip(monkeypatch: pytest.MonkeyPatch, room: str)
 async def test_responses_provider_streams_text_and_usage(
     monkeypatch: pytest.MonkeyPatch, configured: str, usage_case: str,
 ) -> None:
-    from stonetread import Agent, MemoryStore, Message, OpenAiCompatible, Runtime, openai_responses
+    from stonetread import Agent, MemoryStore, Message, OpenAiCompatible, Runtime, openai_responses, WorkerSettings
 
     requests: list[dict[str, Any]] = []
 
@@ -124,7 +124,7 @@ async def test_responses_provider_streams_text_and_usage(
         try:
             async with Runtime(
                 store=MemoryStore(), model_providers=[provider], agents=[Agent("a", model=model)],
-                flush_interval=0.001, handle_signals=False,
+                worker=WorkerSettings(flush_interval=0.001), handle_signals=False,
             ) as runtime:
                 run = await runtime.run("thread", "a", messages=[Message.user("수도는?")])
                 result = await run.wait()

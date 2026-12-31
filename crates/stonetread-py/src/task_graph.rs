@@ -1,13 +1,16 @@
 //! Python records supply observations. Dependency and admission rules stay in the SDK.
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyString, PyTuple};
-use stonetread::{TaskGraph, TaskNode, TaskObservation, TaskPlan, TaskStatus};
+use stonetread::{
+    TaskStatus,
+    task::{TaskGraph, TaskNode, TaskObservation, TaskPlan},
+};
 
 use crate::convert::{self, Record};
 use crate::errors;
 
 /// A pure dependency plan for independent root tasks. Does not submit or cancel work.
-#[pyclass(frozen, module = "stonetread", name = "TaskGraph")]
+#[pyclass(frozen, module = "stonetread.task", name = "TaskGraph")]
 pub(crate) struct PyTaskGraph {
     graph: TaskGraph,
 }

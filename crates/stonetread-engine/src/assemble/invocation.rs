@@ -41,10 +41,15 @@ pub(super) async fn prepare(
         || request
             .expected_binding()
             .is_some_and(|v| agent.definition_revision() != Some(v))
-        || agent.is_skill_candidate(
-            request.tool(),
-            split_toolset_tool(request.tool()).map(|(set, _)| set),
-        )
+        || agent.is_skill_candidate(request.tool(), None)
+        || split_toolset_tool(request.tool())
+            .is_some_and(|(set, _)| agent.is_skill_candidate(request.tool(), Some(set)))
+        || !agent.is_default_member(request.tool())
+            && agent.skill_toolsets().iter().any(|binding| {
+                binding.tool_names().any(|t| t == request.tool())
+                    || split_toolset_tool(request.tool())
+                        .is_some_and(|(set, _)| binding.toolset_names().any(|name| name == set))
+            })
     {
         return Err(invalid());
     }

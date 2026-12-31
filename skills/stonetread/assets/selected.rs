@@ -1,7 +1,6 @@
 //! One published role, with and without a skill. No network or database.
 use serde_json::json;
-use stonetread::prelude::*;
-use stonetread::testing::ScriptedProvider;
+use stonetread::{prelude::*, testing::ScriptedProvider};
 
 /// Count this week's scheduled deliveries.
 #[tool(open)]
@@ -18,7 +17,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .build();
     let catalog = AgentCatalog::builder()
         .model("local", "scripted", "desk")
-        .skill_tool(delivery_count)
+        .tool(delivery_count)
+        .skill_only("delivery_count")
         .skill(skill)
         .build()?;
     let store = MemoryStore::new();
@@ -39,27 +39,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "key: desk\nmodel: local\ninstructions: Help with deliveries.\nskills: [weekly]",
     )?;
     definitions
-        .create(runtime.check_agent(role).await?, &Author::user("editor"))
+        .create(
+            runtime.validator()?.check(role).await?,
+            &Author::user("editor"),
+        )
         .await?;
 
     let by = Author::user("sam");
     let room = ThreadId::from("desk");
     let hello = runtime
-        .start_task(&room, "desk", &by, "hello", "Hello")
+        .start_task(TaskRequest::new(&room, "desk", &by, "hello", "Hello"))
         .await?;
     assert_eq!(hello.wait().await?.status, TaskStatus::Completed);
-    let submit = || {
-        runtime.start_task_for_message(
-            &room,
-            "desk",
-            &by,
-            Message::user("Weekly count").id("week-4"),
-            TaskOptions::new().skill("weekly"),
-        )
-    };
-    let report = submit().await?;
+    let question = Message::user("Weekly count").id("week-4");
+    let request = TaskRequest::for_message(&room, "desk", &by, question).skill("weekly");
+    let report = runtime.start_task(request.clone()).await?;
     assert_eq!(report.wait().await?.status, TaskStatus::Completed);
-    assert_eq!(submit().await?.id(), report.id());
+    assert_eq!(runtime.start_task(request).await?.id(), report.id());
 
     let requests = model.requests();
     assert!(!requests[0].tool_names().contains(&"delivery_count"));

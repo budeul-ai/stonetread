@@ -36,6 +36,10 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use stonetread::agui::{self, RunAgentInput};
 use stonetread::prelude::*;
+use stonetread::{
+    ErrorCode, Outcome, PendingQuestion, Remember, RunStatus, ToolCall, agui::Received,
+    agui::Subscribe, shutdown_signal, store::MysqlStore,
+};
 
 #[rustfmt::skip] // added: the page's lines stay as written
 #[derive(Clone)]
@@ -55,7 +59,7 @@ struct After {
 /// 승인은 기본으로 물은 run을 시킨 사람이나 toolset 계정의 주인이 한다.
 #[rustfmt::skip] // added: the page's lines stay as written
 async fn receive(app: &App, thread: &ThreadId, request: &RunAgentInput, me: &User) -> Result<Received, ApiError> {
-    match app.runtime.receive(thread, request, &me.author()).await {
+    match agui::receive(&app.runtime, thread, request, &me.author()).await {
         Ok(received) => Ok(received),
         Err(e) if matches!(e.code(), ErrorCode::AnswerNotAllowed) => {
             Err(ApiError::Forbidden("이 질문에 답할 수 없습니다"))
@@ -100,7 +104,7 @@ async fn run(
         Some(seq) => Subscribe::after(seq),
         None => Subscribe::join(),
     };
-    Ok(agui::sse(app.runtime.subscribe(&thread, at.until_idle()).await?))
+    Ok(agui::sse(agui::subscribe(&app.runtime, &thread, at.until_idle()).await?))
 }
 
 /// run이 도는 중에 사람이 보낸 메시지와 질문의 답을 받는다. SSE는 없다.
@@ -142,7 +146,7 @@ async fn events(
         None => Subscribe::join(),          // 처음 붙는다
     };
     // until_idle을 붙이지 않는다. 열어 두어야 다른 화면이 나중에 시작한 run도 받는다.
-    Ok(agui::sse(app.runtime.subscribe(&thread, at).await?))
+    Ok(agui::sse(agui::subscribe(&app.runtime, &thread, at).await?))
 }
 
 /// 화면을 처음 열 때 읽는 것.
@@ -153,7 +157,7 @@ async fn history(
     Path(thread): Path<ThreadId>,
 ) -> Result<Json<agui::ThreadSnapshot>, ApiError> {
     app.db.require_member(&thread, &me).await?;
-    Ok(Json(app.runtime.snapshot(&thread).await?))
+    Ok(Json(agui::snapshot(&app.runtime, &thread).await?))
 }
 
 #[rustfmt::skip] // added: the page's lines stay as written
@@ -172,9 +176,8 @@ async fn run_status(
 ) -> Result<Json<RunStatus>, ApiError> {
     app.db.require_member(&thread, &me).await?;
     // 이 프로세스가 시작하지 않은 run도 store에서 읽는다. 없는 run은 RUN_NOT_FOUND(404)다.
-    let run = app.runtime.run_handle(&RunRef::new(thread, run_id)).await?;
-    // run.status는 방금 조회한 상태다. 완료 결과는 run.wait()로 받는다.
-    Ok(Json(run.status))
+    let run = app.runtime.run_handle(&RunRef::new(thread, run_id));
+    Ok(Json(run.current_status().await?))
 }
 
 #[rustfmt::skip] // added: the page's lines stay as written
@@ -239,6 +242,7 @@ mod one_agent {
     use axum::Router;
     use stonetread::agui;
     use stonetread::prelude::*;
+    use stonetread::{shutdown_signal, store::MysqlStore};
 
     #[derive(Clone)]
     struct App {
@@ -260,11 +264,11 @@ mod one_agent {
         agui::Input(request): agui::Input,
     ) -> Result<agui::Sse, ApiError> {
         app.db.require_member(&thread, &me).await?;
-        let events = app.runtime.respond(&thread, "assistant", &request, &me.author(), q.after).await?;
+        let events = agui::respond(&app.runtime, &thread, "assistant", &request, &me.author(), q.after).await?;
         Ok(agui::sse(events))
     }
 
-    /// run이 도는 중에 온 메시지와 답을 받는다. 스트림을 주지 않으므로 respond가 아니라 둘을 부른다.
+    /// 열린 구독을 유지하고 메시지와 응답 예약을 함께 저장한다.
     async fn post_message(
         State(app): State<App>,
         me: User,
@@ -272,14 +276,7 @@ mod one_agent {
         agui::Input(request): agui::Input,
     ) -> Result<StatusCode, ApiError> {
         app.db.require_member(&thread, &me).await?;
-        let received = app.runtime.receive(&thread, &request, &me.author()).await?;
-        if !received.messages.is_empty() {
-            app.runtime
-                .run(RunRequest::new(&thread, "assistant")
-                    .client_tools(received.client_tools)
-                    .requested_by(me.author()))
-                .await?;
-        }
+        agui::accept(&app.runtime, &thread, "assistant", &request, &me.author()).await?;
         Ok(StatusCode::ACCEPTED)
     }
 
@@ -373,7 +370,7 @@ mod client_tools {
             Some(seq) => Subscribe::after(seq),
             None => Subscribe::join(),
         };
-        Ok(agui::sse(app.runtime.subscribe(&thread, at.until_idle()).await?))
+        Ok(agui::sse(agui::subscribe(&app.runtime, &thread, at.until_idle()).await?))
     }
 }
 
@@ -566,8 +563,11 @@ async fn the_runtime(
                 }
             }
         })
-        .flush_interval(Duration::from_millis(2))
-        .shutdown_timeout(shutdown_timeout)
+        .worker(stonetread::WorkerSettings {
+            flush_interval: Duration::from_millis(2),
+            shutdown_timeout,
+            ..stonetread::WorkerSettings::default()
+        })
         .build()
         .await
         .unwrap()
@@ -1064,9 +1064,7 @@ async fn a_resume_answer_by_someone_who_may_not_is_403_and_stores_nothing() {
         before
     );
     assert_eq!(
-        server
-            .runtime
-            .snapshot(&t2)
+        agui::snapshot(&server.runtime, &t2)
             .await
             .unwrap()
             .pending_questions
@@ -1097,9 +1095,7 @@ async fn remember_on_a_question_that_offered_none_is_400() {
         .unwrap();
     assert_eq!(refused.status(), 400);
     assert_eq!(
-        server
-            .runtime
-            .snapshot(&ThreadId::from("t1"))
+        agui::snapshot(&server.runtime, &ThreadId::from("t1"))
             .await
             .unwrap()
             .pending_questions
@@ -1281,7 +1277,7 @@ async fn post_stop_cancels_the_running_and_queued_runs() {
         .run(RunRequest::new(&t2, "instance:search").requested_by("user:1"))
         .await
         .unwrap();
-    assert_eq!(queued.status, RunStatus::Queued);
+    assert_eq!(queued.status, Some(RunStatus::Queued));
 
     let stopped = server
         .post("/threads/t2/stop", "user:1", &json!({}))
@@ -1996,9 +1992,7 @@ async fn the_one_agent_handler_answers_403_to_an_answer_that_is_not_allowed() {
         .unwrap();
     frames(asked).await;
     let t2 = ThreadId::from("t2");
-    let pending = server
-        .runtime
-        .snapshot(&t2)
+    let pending = agui::snapshot(&server.runtime, &t2)
         .await
         .unwrap()
         .pending_questions;
@@ -2031,16 +2025,15 @@ async fn the_one_agent_messages_handler_stores_and_starts_a_run() {
     let _turn = support::server_turn().await;
     let server =
         Server::start(ScriptedProvider::new().script("one", [Reply::text("받았습니다")])).await;
-    let accepted = server
-        .post(
-            "/one/threads/t1/messages",
-            "user:1",
-            &body("t1", json!([user_message("u1", "안녕")]), json!([])),
-        )
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(accepted.status(), 202);
+    let input = body("t1", json!([user_message("u1", "안녕")]), json!([]));
+    for _ in 0..2 {
+        let accepted = server
+            .post("/one/threads/t1/messages", "user:1", &input)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(accepted.status(), 202);
+    }
     let t1 = ThreadId::from("t1");
     support::wait_idle(&server.store, &t1).await;
     let runs = support::runs(&server.store, &t1).await;

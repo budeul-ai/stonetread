@@ -1,8 +1,6 @@
 //! A visitor desk keeps a route card and its map in a single published record.
 use serde_json::json;
-use stonetread::SkillFile;
-use stonetread::prelude::*;
-use stonetread::testing::ScriptedProvider;
+use stonetread::{SkillFile, prelude::*, testing::ScriptedProvider};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -32,10 +30,7 @@ async fn main() -> anyhow::Result<()> {
         .build()
         .await?;
     let run = runtime
-        .run(
-            RunRequest::new("visit", "desk")
-                .message(Message::user("호수 산책로는 어디서 출발하나요?")),
-        )
+        .run(RunRequest::new("visit", "desk").message("호수 산책로는 어디서 출발하나요?"))
         .await?;
     let result = run.wait().await?;
     model.assert_done();

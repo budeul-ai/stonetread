@@ -5,17 +5,22 @@ mod support;
 
 use serde_json::{Value, json};
 use std::time::Duration;
+use stonetread::agui;
 use stonetread::prelude::*;
 use stonetread::testing::{Pause, Reply, ScriptedProvider};
-use stonetread::{ClockOffset, Frame};
+use stonetread::{ClockOffset, agui::Frame};
+use stonetread::{ErrorCode, ExecutionScope, TaskStatus, agui::Subscribe, agui::Subscription};
 use stonetread_store::testing::TestDatabase;
 use tokio::time::timeout;
 
 async fn host(store: impl stonetread::IntoStore, provider: &ScriptedProvider) -> Runtime {
     Runtime::builder()
         .store(store)
-        .shutdown_timeout(Duration::from_millis(100))
-        .flush_interval(Duration::from_millis(3))
+        .worker(stonetread::WorkerSettings {
+            shutdown_timeout: Duration::from_millis(100),
+            flush_interval: Duration::from_millis(3),
+            ..stonetread::WorkerSettings::default()
+        })
         .model_provider(provider.clone())
         .agent(
             Agent::builder("lead")
@@ -59,18 +64,13 @@ async fn collect(mut stream: Subscription) -> Vec<Frame> {
 
 async fn assert_private(other: &Runtime, thread: &ThreadId, task: &str, owner: &Author) {
     let at = Subscribe::beginning();
-    let unknown = other
-        .subscribe_task(thread, "missing", owner, at)
+    let unknown = agui::subscribe_task(other, thread, "missing", owner, at)
         .await
         .unwrap_err();
     assert_eq!(unknown.code(), ErrorCode::InvalidArgument);
     for wrong in [
-        other
-            .subscribe_task(thread, task, &Author::user("pat"), at)
-            .await,
-        other
-            .subscribe_task(&ThreadId::generate(), task, owner, at)
-            .await,
+        agui::subscribe_task(other, thread, task, &Author::user("pat"), at).await,
+        agui::subscribe_task(other, &ThreadId::generate(), task, owner, at).await,
     ] {
         assert_eq!(wrong.unwrap_err().to_string(), unknown.to_string());
     }
@@ -92,14 +92,13 @@ async fn resume(writer: impl stonetread::IntoStore, reader: impl stonetread::Int
     let thread = ThreadId::generate();
     let owner = Author::user("sam");
     let task = rt
-        .start_task(&thread, "lead", &owner, "one", "Review.")
+        .start_task(TaskRequest::new(&thread, "lead", &owner, "one", "Review."))
         .await
         .unwrap();
     hold.entered().await;
     let at = Subscribe::beginning();
     assert_private(&other, &thread, task.id(), &owner).await;
-    let mut first = other
-        .subscribe_task(&thread, task.id(), &owner, at)
+    let mut first = agui::subscribe_task(&other, &thread, task.id(), &owner, at)
         .await
         .unwrap();
     assert_eq!(first.thread_id(), &thread);
@@ -110,20 +109,21 @@ async fn resume(writer: impl stonetread::IntoStore, reader: impl stonetread::Int
     assert_eq!(text(&seen), "Dr");
     drop(first);
     let last = seen.last().unwrap().seq.unwrap();
-    let next = other
-        .subscribe_task(
-            &thread,
-            task.id(),
-            &owner,
-            Subscribe::after(last).until_idle(),
-        )
-        .await
-        .unwrap();
-    let observers = futures::future::try_join_all(
-        (0..4).map(|_| other.subscribe_task(&thread, task.id(), &owner, Subscribe::beginning())),
+    let next = agui::subscribe_task(
+        &other,
+        &thread,
+        task.id(),
+        &owner,
+        Subscribe::after(last).until_idle(),
     )
     .await
     .unwrap();
+    let observers =
+        futures::future::try_join_all((0..4).map(|_| {
+            agui::subscribe_task(&other, &thread, task.id(), &owner, Subscribe::beginning())
+        }))
+        .await
+        .unwrap();
     task.steer(&owner, "request", "Revise.").await.unwrap();
     hold.release();
     let (remaining, copies) = tokio::join!(
@@ -136,35 +136,30 @@ async fn resume(writer: impl stonetread::IntoStore, reader: impl stonetread::Int
     }
     assert_eq!(text(&seen), "DraftRevised");
     assert_eq!(task.wait().await.unwrap().status, TaskStatus::Completed);
-    assert_eq!(
-        rt.task_usage(&thread, task.id(), &owner)
-            .await
-            .unwrap()
-            .run_ids
-            .len(),
-        2
-    );
+    assert_eq!(task.usage(&owner).await.unwrap().run_ids.len(), 2);
     assert!(
         seen.windows(2)
             .all(|f| f[0].seq.unwrap() + 1 == f[1].seq.unwrap())
     );
-    let replay = rt
-        .subscribe_task(&thread, task.id(), &owner, Subscribe::join())
+    let replay = agui::subscribe_task(&rt, &thread, task.id(), &owner, Subscribe::join())
         .await
         .unwrap();
     assert_eq!(collect(replay).await, seen);
     let end = Subscribe::after(seen.last().unwrap().seq.unwrap());
-    let empty = rt
-        .subscribe_task(&thread, task.id(), &owner, end)
+    let empty = agui::subscribe_task(&rt, &thread, task.id(), &owner, end)
         .await
         .unwrap();
     assert_eq!(collect(empty).await, Vec::<Frame>::new());
-    let future = rt
-        .subscribe_task(&thread, task.id(), &owner, Subscribe::after(u64::MAX))
+    let future = agui::subscribe_task(&rt, &thread, task.id(), &owner, Subscribe::after(u64::MAX))
         .await
         .unwrap_err();
     assert_eq!(future.code(), ErrorCode::InvalidArgument);
-    let public = collect(rt.subscribe(&thread, at.until_idle()).await.unwrap()).await;
+    let public = collect(
+        agui::subscribe(&rt, &thread, at.until_idle())
+            .await
+            .unwrap(),
+    )
+    .await;
     assert_eq!(text(&public), "");
     assert!(public.iter().any(|f| event(f)["name"] == "stonetread.task"));
     other.shutdown().await;
@@ -228,7 +223,7 @@ async fn reused(store: impl stonetread::IntoStore) {
     let thread = ThreadId::generate();
     let owner = Author::user("sam");
     let task = rt
-        .start_task(&thread, "lead", &owner, "one", "Review.")
+        .start_task(TaskRequest::new(&thread, "lead", &owner, "one", "Review."))
         .await
         .unwrap();
     paused.entered().await;
@@ -243,15 +238,15 @@ async fn reused(store: impl stonetread::IntoStore) {
         .into_iter()
         .find(|t| t.parent_id.is_some())
         .unwrap();
-    let mut waiting = rt
-        .subscribe_task(
-            &thread,
-            task.id(),
-            &owner,
-            Subscribe::beginning().until_idle(),
-        )
-        .await
-        .unwrap();
+    let mut waiting = agui::subscribe_task(
+        &rt,
+        &thread,
+        task.id(),
+        &owner,
+        Subscribe::beginning().until_idle(),
+    )
+    .await
+    .unwrap();
     let mut events = Vec::new();
     while let Ok(frame) = timeout(Duration::from_millis(80), waiting.next()).await {
         events.push(frame.unwrap().unwrap());
@@ -280,8 +275,7 @@ async fn reused(store: impl stonetread::IntoStore) {
         .find(|t| t.id != child.id && t.instance_id == child.instance_id)
         .unwrap();
     for (id, expected) in [(&child.id, "First"), (&again.id, "Second")] {
-        let private = rt
-            .subscribe_task(&thread, id, &owner, Subscribe::beginning())
+        let private = agui::subscribe_task(&rt, &thread, id, &owner, Subscribe::beginning())
             .await
             .unwrap();
         let rows = collect(private).await;
@@ -317,8 +311,14 @@ async fn stopped(store: impl stonetread::IntoStore, clock: ClockOffset) {
     let rt = Runtime::builder()
         .store(store)
         .clock(clock.clone())
-        .subagent_timeout(Duration::from_secs(5))
-        .flush_interval(Duration::from_millis(3))
+        .worker(stonetread::WorkerSettings {
+            flush_interval: Duration::from_millis(3),
+            ..stonetread::WorkerSettings::default()
+        })
+        .limits(stonetread::ExecutionLimits {
+            subagent_timeout: Duration::from_secs(5),
+            ..stonetread::ExecutionLimits::default()
+        })
         .model_provider(model.clone())
         .agent(
             Agent::builder("lead")
@@ -350,13 +350,13 @@ async fn stopped(store: impl stonetread::IntoStore, clock: ClockOffset) {
             );
         }
         let task = rt
-            .start_task(&thread, "lead", &owner, key, "Review")
+            .start_task(TaskRequest::new(&thread, "lead", &owner, key, "Review"))
             .await
             .unwrap();
-        let mut live = rt
-            .subscribe_task(&thread, task.id(), &owner, Subscribe::beginning())
-            .await
-            .unwrap();
+        let mut live =
+            agui::subscribe_task(&rt, &thread, task.id(), &owner, Subscribe::beginning())
+                .await
+                .unwrap();
         let mut seen = Vec::new();
         if status != TaskStatus::Failed {
             hold.entered().await;
@@ -373,8 +373,7 @@ async fn stopped(store: impl stonetread::IntoStore, clock: ClockOffset) {
         }
         seen.extend(collect(live).await);
         assert_eq!(task.snapshot().await.unwrap().status, status);
-        let replay = rt
-            .subscribe_task(&thread, task.id(), &owner, Subscribe::beginning())
+        let replay = agui::subscribe_task(&rt, &thread, task.id(), &owner, Subscribe::beginning())
             .await
             .unwrap();
         assert_eq!(collect(replay).await, seen);
@@ -419,12 +418,11 @@ async fn deletion_or_shutdown_closes_a_waiting_reader() {
         let thread = ThreadId::generate();
         let by = Author::user("sam");
         let task = rt
-            .start_task(&thread, "lead", &by, "request", "Review")
+            .start_task(TaskRequest::new(&thread, "lead", &by, "request", "Review"))
             .await
             .unwrap();
         hold.entered().await;
-        let mut stream = rt
-            .subscribe_task(&thread, task.id(), &by, Subscribe::beginning())
+        let mut stream = agui::subscribe_task(&rt, &thread, task.id(), &by, Subscribe::beginning())
             .await
             .unwrap();
         while let Ok(frame) = timeout(Duration::from_millis(60), stream.next()).await {
@@ -443,7 +441,7 @@ async fn deletion_or_shutdown_closes_a_waiting_reader() {
         assert_eq!(closed["name"], "stonetread.closing");
         assert_eq!(closed["value"]["reason"], reason);
         assert_eq!(
-            rt.subscribe_task(&thread, task.id(), &by, Subscribe::join())
+            agui::subscribe_task(&rt, &thread, task.id(), &by, Subscribe::join())
                 .await
                 .unwrap_err()
                 .code(),
@@ -464,13 +462,12 @@ async fn a_pruned_cursor_fails_instead_of_jumping_over_missing_events() {
     let thread = ThreadId::generate();
     let by = Author::user("sam");
     let task = rt
-        .start_task(&thread, "lead", &by, "one", "Check")
+        .start_task(TaskRequest::new(&thread, "lead", &by, "one", "Check"))
         .await
         .unwrap();
     let done = task.wait().await.unwrap();
     let scope = ExecutionScope::standalone(&RunId::from(done.instance_id));
-    let mut slow = rt
-        .subscribe_task(&thread, task.id(), &by, Subscribe::after(0))
+    let mut slow = agui::subscribe_task(&rt, &thread, task.id(), &by, Subscribe::after(0))
         .await
         .unwrap();
     clock.advance(Duration::from_secs(1));
@@ -482,27 +479,26 @@ async fn a_pruned_cursor_fails_instead_of_jumping_over_missing_events() {
     );
     assert!(slow.next().await.is_none());
     assert_eq!(
-        rt.subscribe_task(&thread, task.id(), &by, Subscribe::after(0))
+        agui::subscribe_task(&rt, &thread, task.id(), &by, Subscribe::after(0))
             .await
             .unwrap_err()
             .code(),
         ErrorCode::InvalidArgument
     );
-    let replay = rt
-        .subscribe_task(&thread, task.id(), &by, Subscribe::beginning())
+    let replay = agui::subscribe_task(&rt, &thread, task.id(), &by, Subscribe::beginning())
         .await
         .unwrap();
     let frames = collect(replay).await;
     assert_eq!(frames[0].seq, Some(pruned.pruned_through + 1));
-    let resumed = rt
-        .subscribe_task(
-            &thread,
-            task.id(),
-            &by,
-            Subscribe::after(pruned.pruned_through),
-        )
-        .await
-        .unwrap();
+    let resumed = agui::subscribe_task(
+        &rt,
+        &thread,
+        task.id(),
+        &by,
+        Subscribe::after(pruned.pruned_through),
+    )
+    .await
+    .unwrap();
     assert_eq!(collect(resumed).await, frames);
     rt.shutdown().await;
     model.assert_done();
@@ -537,7 +533,7 @@ async fn observation_does_not_share_context_or_authorize_an_action() {
         .then_text("Second private result.");
     let rt = Runtime::builder()
         .store(store.clone())
-        .flush_interval(Duration::from_millis(2))
+        .worker(crate::support::test_worker())
         .agent(
             Agent::builder("reviewer")
                 .model("scripted")
@@ -553,17 +549,35 @@ async fn observation_does_not_share_context_or_authorize_an_action() {
     let thread = ThreadId::generate();
     let by = Author::user("sam");
     let first = rt
-        .start_task(&thread, "reviewer", &by, "a", "First private draft.")
+        .start_task(TaskRequest::new(
+            &thread,
+            "reviewer",
+            &by,
+            "a",
+            "First private draft.",
+        ))
         .await
         .unwrap();
     let old = first.wait().await.unwrap();
     let again = rt
-        .start_task(&thread, "reviewer", &by, "a", "First private draft.")
+        .start_task(TaskRequest::new(
+            &thread,
+            "reviewer",
+            &by,
+            "a",
+            "First private draft.",
+        ))
         .await
         .unwrap();
     assert_eq!(first.id(), again.id());
     let second = rt
-        .start_task(&thread, "reviewer", &by, "b", "Second draft.")
+        .start_task(TaskRequest::new(
+            &thread,
+            "reviewer",
+            &by,
+            "b",
+            "Second draft.",
+        ))
         .await
         .unwrap();
     let current = second.wait().await.unwrap();
@@ -575,8 +589,7 @@ async fn observation_does_not_share_context_or_authorize_an_action() {
             .all(|m| !m.text().contains("First private"))
     );
     for job in [first, again] {
-        let stream = rt
-            .subscribe_task(&thread, job.id(), &by, Subscribe::beginning())
+        let stream = agui::subscribe_task(&rt, &thread, job.id(), &by, Subscribe::beginning())
             .await
             .unwrap();
         let frames = collect(stream).await;

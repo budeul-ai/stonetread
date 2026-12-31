@@ -1,5 +1,4 @@
-use stonetread::prelude::*;
-use stonetread::testing::ScriptedProvider;
+use stonetread::{prelude::*, testing::ScriptedProvider};
 
 #[tokio::main]
 async fn main() -> stonetread::Result<()> {
@@ -14,9 +13,9 @@ async fn main() -> stonetread::Result<()> {
     let revision_id = "minutes-42-v1";
     let request = RunRequest::threadless("writer")
         .run_id(revision_id)
-        .message(Message::user("회의 원문: 금요일에 배포한다."));
+        .message("회의 원문: 금요일에 배포한다.");
     runtime.run(request.clone()).await?;
-    let reopened = runtime.run_handle(&RunRef::threadless(revision_id)).await?;
+    let reopened = runtime.run_handle(&RunRef::threadless(revision_id));
     let result = reopened.wait().await?;
     assert_eq!(result.outcome, Outcome::Succeeded);
     println!("{revision_id} → {}", result.text());

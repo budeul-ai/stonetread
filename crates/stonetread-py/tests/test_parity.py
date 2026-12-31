@@ -13,7 +13,8 @@ TESTS = Path(__file__).resolve().parent
 ROOT = TESTS.parent.parent.parent
 INVENTORY = tomllib.loads((TESTS / "parity.toml").read_text(encoding="utf-8"))
 TWIN_FILES = [
-    "test_run_text.py", "test_runtime.py", "test_hooks.py", "test_observer.py", "test_tool_decorator.py",
+    "test_background.py",
+    "test_execution_policy.py", "test_run_text.py", "test_run_progress.py", "test_runtime.py", "test_hooks.py", "test_observer.py", "test_tool_decorator.py",
     "test_testing_helpers.py", "test_dispatch.py", "test_external_intake.py",
     "test_subagents.py", "test_task_graph.py", "test_delegated_approvals.py", "test_skill_toolset.py", "test_definitions.py", "test_gemini.py",
 ]

@@ -8,7 +8,7 @@ import sys
 from collections.abc import Awaitable, Callable
 from time import perf_counter_ns, process_time_ns
 
-from stonetread import Agent, MemoryStore, Message, Runtime, _native
+from stonetread import Agent, MemoryStore, Message, Runtime, WorkerSettings, _native
 from stonetread.testing import ScriptedProvider, Text
 
 
@@ -36,7 +36,7 @@ async def main() -> None:
     model = ScriptedProvider([Text("done")] * (1 + samples + warmup))
     async with Runtime(
         store=MemoryStore(), model_providers=[model], agents=[Agent("a", model="scripted")],
-        handle_signals=False, flush_interval=0.001,
+        handle_signals=False, worker=WorkerSettings(flush_interval=0.001),
     ) as runtime:
         run = await runtime.run("status", "a", messages=[Message.user("hi")])
         initial = await run.wait()

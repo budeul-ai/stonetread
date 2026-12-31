@@ -1,4 +1,5 @@
 use super::*;
+use stonetread::Outcome;
 use stonetread::{ErrorCode, RunRef};
 
 const RETURN: &str = "register__receive";
@@ -151,7 +152,7 @@ async fn restart_rejects_every_resend_and_accepts_one_host_read() -> Result<()> 
                 refused.err().context("resend allowed")?.code(),
                 ErrorCode::InvalidArgument
             );
-            assert!(next.answer_run(&run, [answer], by).await.is_err());
+            assert!(next.run_handle(&run).answer([answer], by).await.is_err());
         }
     }
     assert_eq!(app.question(&task, QuestionKind::Retry).await?, *question);
@@ -202,13 +203,9 @@ async fn only_the_marked_one_time_owner_approval_can_wait() -> Result<()> {
         app.model.queue(Reply::call(tool, json!({"loan":PRIVATE})));
         app.model.queue(Reply::text("Not verified"));
         let task = rt
-            .start_task_with(
-                &app.thread,
-                "desk",
-                owner,
-                key,
-                "Return",
-                TaskOptions::new().reuse_thread_grants(true),
+            .start_task(
+                stonetread::TaskRequest::new(&app.thread, "desk", owner, key, "Return")
+                    .reuse_thread_grants(true),
             )
             .await?;
         if !matches!(key, "grant" | "open") {
@@ -244,7 +241,13 @@ async fn the_approval_cannot_outlive_a_changed_host_policy() -> Result<()> {
         .queue(Reply::call("register__changed", json!({"loan":PRIVATE})));
     app.model.queue(Reply::text("Check the updated policy."));
     let task = rt
-        .start_task(&app.thread, "desk", &app.owner, "old", "Return")
+        .start_task(stonetread::TaskRequest::new(
+            &app.thread,
+            "desk",
+            &app.owner,
+            "old",
+            "Return",
+        ))
         .await?;
     let q = app.question(&task, QuestionKind::Approval).await?;
     rt.answer(&app.thread, [Answer::approve(&q.id)], &app.owner)
@@ -312,7 +315,13 @@ async fn only_the_approved_child_can_accept_the_host_read_after_restart() -> Res
         .queue(Reply::call(RETURN, json!({"loan":PRIVATE})));
     app.model.queue(Reply::text(FINAL));
     let root = rt
-        .start_task(&app.thread, "lead", &app.owner, "child", "Check the desk")
+        .start_task(stonetread::TaskRequest::new(
+            &app.thread,
+            "lead",
+            &app.owner,
+            "child",
+            "Check the desk",
+        ))
         .await?;
     let q = timeout(WAIT, root.wait_for_questions(&app.owner))
         .await??
@@ -387,7 +396,13 @@ async fn a_worker_lost_during_delivery_leaves_the_same_call_for_verification() -
     app.model
         .queue(Reply::call("register__hold", json!({"loan":PRIVATE})));
     let task = old
-        .start_task(&app.thread, "desk", owner, "handoff", "Return")
+        .start_task(stonetread::TaskRequest::new(
+            &app.thread,
+            "desk",
+            owner,
+            "handoff",
+            "Return",
+        ))
         .await?;
     let approval = app.question(&task, QuestionKind::Approval).await?;
     old.answer(&app.thread, [Answer::approve(&approval.id)], owner)

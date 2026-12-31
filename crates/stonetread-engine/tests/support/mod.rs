@@ -313,11 +313,15 @@ impl Harness {
         };
         let store = Arc::new(TestStore::new(inner));
         let mut settings = EngineSettings {
-            worker_name: name.clone(),
+            worker: stonetread_engine::WorkerSettings {
+                name: name.clone(),
+                ..stonetread_engine::WorkerSettings::default()
+            },
+
             ..EngineSettings::default()
         };
         if self.setup.auto {
-            settings.flush_interval = Duration::from_millis(2);
+            settings.worker.flush_interval = Duration::from_millis(2);
             settings.sweep_interval = Duration::from_millis(10);
         }
         for change in &self.setup.settings {

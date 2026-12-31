@@ -3,7 +3,8 @@
 import pytest
 
 import stonetread
-from stonetread import Frame, Runtime
+from stonetread import Runtime, WorkerSettings, agui
+from stonetread.agui import Frame
 from stonetread.testing import Call, ScriptedProvider, Text
 
 import asyncio
@@ -48,7 +49,7 @@ if __name__ == "__main__":
 
 
 async def quickstart_block_2(runtime: Runtime, thread: str) -> None:
-    frames = await runtime.subscribe(thread, beginning=True, until_idle=True).open()
+    frames = await agui.subscribe(runtime, thread, beginning=True, until_idle=True).open()
     await runtime.run(thread, "assistant", messages=[Message.user("서울 날씨 어때?")])
 
     async for frame in frames:
@@ -63,11 +64,12 @@ async def quickstart_block_2(runtime: Runtime, thread: str) -> None:
 
 
 from fastapi.responses import StreamingResponse
-from stonetread import Runtime, SSE_HEADERS
+from stonetread import Runtime
+from stonetread.agui import SSE_HEADERS
 
 
 async def sse_reply(runtime: Runtime, thread: str, body: bytes, user: str) -> StreamingResponse:
-    events = await runtime.respond(thread, "assistant", body, by=user)
+    events = await agui.respond(runtime, thread, "assistant", body, by=user)
     return StreamingResponse(events.as_sse(), media_type="text/event-stream", headers=SSE_HEADERS)
 
 
@@ -86,7 +88,7 @@ def quickstart_runtime(model: ScriptedProvider) -> Runtime:
         model="scripted",
         tools=[weather],
     )
-    return Runtime(store=MemoryStore(), model_providers=[model], agents=[agent], flush_interval=0.001)
+    return Runtime(store=MemoryStore(), model_providers=[model], agents=[agent], worker=WorkerSettings(flush_interval=0.001))
 
 
 @pytest.mark.asyncio
@@ -129,7 +131,7 @@ async def test_the_streamed_frames_of_the_page_print_text_and_the_tool(capsys: p
 async def test_a_subscription_from_the_beginning_ends_when_the_thread_is_idle() -> None:
     model = scripted()
     async with quickstart_runtime(model) as runtime:
-        frames = runtime.subscribe("t-1", beginning=True, until_idle=True)
+        frames = agui.subscribe(runtime, "t-1", beginning=True, until_idle=True)
         run = await runtime.run("t-1", "assistant", messages=[Message.user("서울 날씨 어때?")])
 
         async def collect() -> list[Frame]:

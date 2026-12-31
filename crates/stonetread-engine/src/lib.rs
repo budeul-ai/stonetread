@@ -8,7 +8,7 @@
 //! (runtime.md "run lifecycle"). What a run does once it is owned here is the agent loop (the
 //! `testing` feature lets the lifecycle's tests put a scripted body in its place).
 //!
-//! The engine writes; the output part and the facade read through [`Engine::store`].
+//! The engine owns the writer. Callers retain their own authorized handles to the store.
 
 mod assemble;
 mod body;
@@ -47,8 +47,9 @@ mod summarizer;
 mod takeover;
 mod team;
 pub use team::{
-    FinishedTask, RetryAccess, TaskEvent, TaskHandle, TaskInputKey, TaskInputObservation,
-    TaskInputReceipt, TaskInputStatus, TaskLeadPolicyFn, TaskNotice, TaskObserverFn, TaskOptions,
+    BackgroundAction, BackgroundDecision, BackgroundRequest, BackgroundTaskPolicyFn, FinishedTask,
+    RetryAccess, TaskEvent, TaskHandle, TaskInputKey, TaskInputObservation, TaskInputReceipt,
+    TaskInputStatus, TaskLeadPolicyFn, TaskNotice, TaskObserverFn, TaskOrigin, TaskRequest,
     TaskSnapshot, TaskStatus, TaskToolOutcome, ToolOutcomeReason, WaitingTask,
 };
 #[cfg(feature = "testing")]
@@ -72,7 +73,7 @@ pub use engine::{Engine, EngineBuilder};
 pub use handle::{RunHandle, RunProgress};
 pub use input::{AcceptedMessage, ExternalMessage, Incoming, Received};
 pub use run_loop::current_run_data;
-pub use settings::EngineSettings;
+pub use settings::{EngineSettings, ExecutionLimits, WorkerSettings};
 pub use status::WorkerStatus;
 #[cfg(feature = "testing")]
 pub use testing::TestControl;

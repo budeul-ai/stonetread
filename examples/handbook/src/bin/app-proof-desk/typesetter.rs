@@ -5,7 +5,8 @@ use std::time::Duration;
 
 use anyhow::{Context, ensure};
 use serde::{Deserialize, Serialize};
-use stonetread::{ClockOffset, prelude::*};
+use stonetread::ClockOffset;
+use stonetread::jobs::{JobContext, JobError, JobResult, JobState, Jobs, MemoryJobs, job};
 use tokio::sync::Notify;
 
 #[derive(Serialize, Deserialize)]

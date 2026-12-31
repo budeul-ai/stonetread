@@ -1,6 +1,4 @@
-use stonetread::RunSummaryQuery;
-use stonetread::prelude::*;
-use stonetread::testing::ScriptedProvider;
+use stonetread::{RunSummaryQuery, prelude::*, testing::ScriptedProvider};
 
 #[tokio::main]
 async fn main() -> stonetread::Result<()> {
@@ -18,7 +16,7 @@ async fn main() -> stonetread::Result<()> {
         ("meeting-41", "예산 결정은?"),
         ("meeting-42", "배포 결정은?"),
     ] {
-        let request = RunRequest::new(thread, "writer").message(Message::user(question));
+        let request = RunRequest::new(thread, "writer").message(question);
         let result = runtime.run(request).await?.wait().await?;
         assert_eq!(result.outcome, Outcome::Succeeded);
     }
@@ -53,8 +51,7 @@ async fn latest_decision_skips_a_deleted_meeting_before_purge() -> stonetread::R
     let archived = ThreadId::from("meeting-41");
     let removed = ThreadId::from("meeting-42");
     for thread in [&archived, &removed] {
-        let request =
-            RunRequest::new(thread, "writer").message(Message::user("무엇을 결정했나요?"));
+        let request = RunRequest::new(thread, "writer").message("무엇을 결정했나요?");
         assert_eq!(
             runtime.run(request).await?.wait().await?.outcome,
             Outcome::Succeeded
@@ -69,7 +66,7 @@ async fn latest_decision_skips_a_deleted_meeting_before_purge() -> stonetread::R
     // 실제 앱에서는 Runtime::delete_thread가 표시와 정리를 연이어 수행한다.
     // 여기서는 두 단계 사이에 프로세스가 종료된 상황을 만든다.
     store
-        .delete_thread(&ExecutionScope::from(&removed), &|_| vec![])
+        .delete_thread(&stonetread::ExecutionScope::from(&removed), &|_| vec![])
         .await?;
     let visible = runtime.run_summaries(latest.clone()).await?;
     assert_eq!(visible.len(), 1);

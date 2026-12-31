@@ -3,6 +3,8 @@
 use serde_json::json;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use stonetread::agui;
+use stonetread::dispatch::{DispatchPlan, DispatchStatus, StepStatus};
 use stonetread::{
     Store,
     model::ModelError,
@@ -54,7 +56,10 @@ async fn check(store: Arc<dyn Store>) -> stonetread::Result<()> {
     let rt = Runtime::builder()
         .store(store.clone())
         .model_provider(model.clone())
-        .flush_interval(Duration::from_millis(2))
+        .worker(stonetread::WorkerSettings {
+            flush_interval: Duration::from_millis(2),
+            ..stonetread::WorkerSettings::default()
+        })
         .agent(
             Agent::builder("assistant")
                 .model("scripted:a")
@@ -77,7 +82,7 @@ async fn check(store: Arc<dyn Store>) -> stonetread::Result<()> {
         .await?;
     let paused = job.wait().await?;
     assert_eq!(paused.status, DispatchStatus::WaitingInput);
-    let pending = rt.snapshot(&thread).await?.pending_questions;
+    let pending = agui::snapshot(&rt, &thread).await?.pending_questions;
     let ask = pending.iter().find(|q| !q.blocking).unwrap();
     let approval = pending.iter().find(|q| q.blocking).unwrap();
     // Keep both answers queued until the other agent releases the thread.

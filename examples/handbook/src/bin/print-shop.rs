@@ -1,12 +1,11 @@
 //! A print shop has one flatbed scanner and an independent label printer.
 //! Scripted workers simulate both devices. No credentials or hardware are needed.
-use std::time::Duration;
-use stonetread::prelude::*;
-use stonetread::testing::{Pause, Reply, ScriptedProvider};
-
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use stonetread::testing::observers_delivered;
+use std::time::Duration;
+use stonetread::task::{TaskAction, TaskGraph, TaskNode, TaskObservation, TaskPlan};
+use stonetread::testing::{Pause, Reply, ScriptedProvider, observers_delivered};
+use stonetread::{FinishedTask, ObserverError, TaskObserver, prelude::*};
 
 #[derive(Clone, Default)]
 struct Receipts(Arc<Mutex<HashMap<(ThreadId, String), TaskStatus>>>);
@@ -57,7 +56,10 @@ async fn process_order() -> anyhow::Result<()> {
         .task_observer("receipts", receipts.clone())
         .store(MemoryStore::new())
         .model_provider(model.clone())
-        .max_concurrent_runs(2)
+        .worker(WorkerSettings {
+            max_concurrent_runs: 2,
+            ..WorkerSettings::default()
+        })
         .agent(
             Agent::builder("shop")
                 .model("scripted")
@@ -72,18 +74,13 @@ async fn process_order() -> anyhow::Result<()> {
     // and stable request IDs atomically against the observed order revision.
     state[0].1 = TaskObservation::reserved();
     state[2].1 = TaskObservation::reserved();
+    let order = |id, text| TaskRequest::new(&thread, "shop", &owner, id, text);
     let map = runtime
-        .start_task(&thread, "shop", &owner, "order-7-map", "Scan the map.")
+        .start_task(order("order-7-map", "Scan the map."))
         .await?;
     pause.entered().await;
     let labels = runtime
-        .start_task(
-            &thread,
-            "shop",
-            &owner,
-            "order-7-labels",
-            "Print the labels.",
-        )
+        .start_task(order("order-7-labels", "Print the labels."))
         .await?;
     let printed = labels.wait().await?;
     assert_eq!(printed.status, TaskStatus::Completed);
@@ -108,7 +105,7 @@ async fn process_order() -> anyhow::Result<()> {
     assert_eq!(actions(&next), [Settled, Start, Settled, Settled]);
     state[1].1 = TaskObservation::reserved();
     let photo = runtime
-        .start_task(&thread, "shop", &owner, "order-7-photo", "Scan the photo.")
+        .start_task(order("order-7-photo", "Scan the photo."))
         .await?;
     let scanned = photo.wait().await?;
     assert_eq!(scanned.status, TaskStatus::Completed);

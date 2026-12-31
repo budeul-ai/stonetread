@@ -7,9 +7,18 @@ from datetime import timedelta
 import pytest
 
 from stonetread import (
-    Agent, Author, Collaboration, InvalidArgumentError, InvalidIdError, MemoryStore, Message,
-    MysqlStore, Runtime, Subagent, TaskHandle, ThreadDeletedError,
+    WorkerSettings,
+    Agent,
+    Author,
+    Collaboration,
+    MemoryStore,
+    Message,
+    Runtime,
+    Subagent,
+    TaskHandle,
 )
+from stonetread.errors import InvalidArgumentError, InvalidIdError, ThreadDeletedError
+from stonetread.store import MysqlStore
 from stonetread.testing import Call, Pause, Reply, ScriptedProvider, Text
 from support.wait import wait_until
 
@@ -33,7 +42,7 @@ async def test_subtree_limits_apply_to_both_entry_points() -> None:
         limits = {"desk": Collaboration(max_tasks=1, max_depth=1, max_steps=1)}
         first = await rt.start_task("a", "lead", "First", by=OWNER, request_id="one", subtree_limits=limits)
         assert (await first.wait()).status == "completed"
-        second = await rt.start_task_for_message(
+        second = await rt.start_task(
             "b", "lead", Message.user("Second", id="two"), by=OWNER, subtree_limits=limits,
         )
         assert (await second.wait()).status == "completed"
@@ -51,8 +60,7 @@ async def test_subtree_limits_apply_to_both_entry_points() -> None:
 
 def host(store: MemoryStore | MysqlStore, model: ScriptedProvider) -> Runtime:
     agent = Agent("lead", model="scripted", collaboration=Collaboration())
-    return Runtime(store=store, agents=[agent], model_providers=[model], max_concurrent_runs=2,
-                   flush_interval=0.002)
+    return Runtime(store=store, agents=[agent], model_providers=[model], worker=WorkerSettings(max_concurrent_runs=2, flush_interval=0.002))
 
 
 async def lookup_by_request(store: MemoryStore | MysqlStore) -> None:
@@ -75,7 +83,7 @@ async def lookup_by_request(store: MemoryStore | MysqlStore) -> None:
 
         await wait_until(waiting, timeout=10)
         question = Message.user("File this note", id="note-2", author=OWNER)
-        answered = await rt.start_task_for_message("room", "lead", question, by=OWNER)
+        answered = await rt.start_task("room", "lead", question, by=OWNER)
         assert (await answered.wait()).result == "Filed"
         published = await rt.stored_messages("room")
 
@@ -132,10 +140,10 @@ async def test_task_timeout_is_optional_and_bound_to_the_original_request() -> N
         with pytest.raises(InvalidArgumentError):
             await rt.start_task("t", "lead", "Read", by=OWNER, request_id="r")
         q = Message.user("Review", id="q", author=OWNER)
-        second = await rt.start_task_for_message("t", "lead", q, by=OWNER, task_timeout=900.5)
+        second = await rt.start_task("t", "lead", q, by=OWNER, task_timeout=900.5)
         assert (await second.wait()).result == "Second"
         with pytest.raises(InvalidArgumentError):
-            await rt.start_task_for_message("t", "lead", q, by=OWNER, task_timeout=901)
+            await rt.start_task("t", "lead", q, by=OWNER, task_timeout=901)
     model.assert_done()
 
 
@@ -188,7 +196,7 @@ async def parallel(store: MemoryStore | MysqlStore) -> None:
             await restored.start_task(thread, "lead", "Private A", by=OWNER, request_id="a")
         assert await again.publish_result(by=OWNER) == a.result_message_id
         assert len(await restored.stored_messages(thread)) == 6
-        assert len((await restored.task_usage(thread, again.id, by=OWNER)).run_ids) == 2
+        assert len((await again.usage(by=OWNER)).run_ids) == 2
     model.assert_done()
 
 
@@ -281,7 +289,8 @@ async def test_unsuccessful_task_never_admits_dependent_input() -> None:
 
 @pytest.mark.asyncio
 async def test_tool_uses_verified_source_and_cancelling_a_wait_cannot_launch_a_run() -> None:
-    from stonetread import TaskSource, ToolContext, tool
+    from stonetread import ToolContext, tool
+    from stonetread.task import TaskSource
     from stonetread.testing import Call
 
     seen: list[TaskSource | None] = []
@@ -318,8 +327,20 @@ async def test_public_question_retry_never_duplicates_the_message_or_exposes_a_p
     async with asyncio.timeout(20), host(MemoryStore(), model) as rt:
         question = Message.user("Question", author=owner, id="question")
 
+        with pytest.raises(TypeError, match="request_id"):
+            await rt.start_task("room", "lead", "Missing ID", by=owner)  # type: ignore[call-overload]
+        with pytest.raises(TypeError, match="request_id"):
+            await rt.start_task("room", "lead", question, by=owner, request_id="other")  # type: ignore[call-overload]
+        with pytest.raises(TypeError, match="reply_to"):
+            await rt.start_task("room", "lead", question, by=owner, reply_to=1)  # type: ignore[call-overload]
+
+        with pytest.raises(TypeError, match="publish_results"):
+            await rt.start_task("room", "lead", question, by=owner, publish_results=True)  # type: ignore[call-overload]
+        assert not await rt.tasks("room")
+        assert not await rt.stored_messages("room")
+
         async def submit() -> str:
-            task = await rt.start_task_for_message(
+            task = await rt.start_task(
                 "room", "lead", question, by=owner, inherit_context=True, publish_result=True,
             )
             return task.id
@@ -330,9 +351,9 @@ async def test_public_question_retry_never_duplicates_the_message_or_exposes_a_p
         assert task.result == "Public answer"
         assert await submit() == one
         with pytest.raises(InvalidArgumentError):
-            await rt.start_task_for_message("room", "lead", question, by="user:other")
+            await rt.start_task("room", "lead", question, by="user:other")
         with pytest.raises(InvalidArgumentError):
-            await rt.start_task_for_message("room", "lead", replace(question, content="Other"),
+            await rt.start_task("room", "lead", replace(question, content="Other"),
                                             by=owner, inherit_context=True, publish_result=True)
         with pytest.raises(InvalidArgumentError):
             await rt.start_task("room", "lead", "Question", by=owner, request_id="question",

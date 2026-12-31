@@ -27,6 +27,16 @@ jobs:
           set -eo pipefail
           version=$(python3 scripts/release/verify.py manifest)
           ref="refs/tags/v${version%.*}.0"
+          # The 0.4.5 release deliberately changes both public APIs. Tag
+          # builds must check the transition too. Later commits (including
+          # PRs without a version bump) use the strict new patch baseline.
+          if [[ $version == 0.4.* && ${version##*.} -ge 5 ]]; then
+            ref=refs/tags/v0.4.5
+            if [[ $version == 0.4.5 ]] && { ! git rev-parse --verify --quiet "$ref^{commit}" || [[ "$(git rev-parse HEAD)" == "$(git rev-parse "$ref^{commit}")" ]]; }; then
+              ref=refs/tags/v0.4.4
+            fi
+            git rev-parse --verify "$ref^{commit}"
+          fi
           # Until the first tag in a series, check against the base of this change.
           if ! git rev-parse --verify --quiet "$ref^{commit}"; then
             if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
@@ -41,6 +51,8 @@ jobs:
             echo 'TRANSITION_03=true' >> "$GITHUB_ENV"
           elif [[ $base_version == 0.3.* && $version == 0.4.0 ]]; then
             echo 'TRANSITION_04=true' >> "$GITHUB_ENV"
+          elif [[ $base_version == 0.4.4 && $version == 0.4.5 ]]; then
+            echo 'TRANSITION_045=true' >> "$GITHUB_ENV"
           fi
           mkdir "$RUNNER_TEMP/baseline"
           git archive "$ref" | tar -x -C "$RUNNER_TEMP/baseline"
@@ -58,6 +70,12 @@ jobs:
         run: |
           args=(--all-features --baseline-root "$RUNNER_TEMP/baseline")
           exclude=(--exclude stonetread-py)
+          if [[ ${TRANSITION_045:-} == true ]]; then
+            # Keep patch-level diagnostics on all eight crates. Every changed
+            # path must match the reviewed migration inventory exactly.
+            python3 scripts/review_api.py "$RUNNER_TEMP/baseline"
+            exit
+          fi
           # The 0.3 transition changes the public approval records and response API.
           # Keep patch checks for every other crate and all subsequent 0.3 changes.
           if [[ ${TRANSITION_03:-} == true ]]; then

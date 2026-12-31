@@ -42,7 +42,7 @@ pub struct Engine {
 impl std::fmt::Debug for Engine {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Engine")
-            .field("worker_name", &self.inner.settings.worker_name)
+            .field("worker_name", &self.inner.settings.worker.name)
             .finish_non_exhaustive()
     }
 }
@@ -125,7 +125,10 @@ impl Inner {
         let (done, over) = oneshot::channel();
         if self
             .writer
-            .send(Command::Cycle(self.settings.flush_interval, Some(done)))
+            .send(Command::Cycle(
+                self.settings.worker.flush_interval,
+                Some(done),
+            ))
             .is_ok()
         {
             let _ = over.await;
@@ -152,11 +155,19 @@ pub struct EngineBuilder {
     settings: EngineSettings,
     body: Option<Arc<dyn RunBody>>,
     manual: bool,
-    providers: Vec<Arc<dyn ModelProvider>>,
-    agents: Vec<Agent>,
     task_leads: Vec<(stonetread_core::AgentKey, stonetread_core::Collaboration)>,
     task_lead_policy: Option<Arc<crate::TaskLeadPolicyFn>>,
+    background_task_policy: Option<Arc<crate::BackgroundTaskPolicyFn>>,
+    agent_loop: AgentLoop,
+}
+
+/// Registrations consumed together when building the default run body.
+#[derive(Default)]
+struct AgentLoop {
+    providers: Vec<Arc<dyn ModelProvider>>,
+    agents: Vec<Agent>,
     resolver: Option<Arc<dyn AgentResolver>>,
+    agent_policy: Option<Arc<stonetread_core::agent::AgentPolicyFn>>,
     tool_only_resolver: bool,
     gate: Option<Arc<AppGateFn>>,
     data: DataMap,
@@ -248,14 +259,14 @@ impl EngineBuilder {
 
     /// A model provider. May be called several times; the first is the default (api.md "모델").
     pub fn model_provider(mut self, provider: Arc<dyn ModelProvider>) -> Self {
-        self.providers.push(provider);
+        self.agent_loop.providers.push(provider);
         self
     }
 
     /// A fixed agent, found by its key; used before the resolver. Two with one key:
     /// `start` refuses with `INVALID_ARGUMENT`.
     pub fn agent(mut self, agent: Agent) -> Self {
-        self.agents.push(agent);
+        self.agent_loop.agents.push(agent);
         self
     }
 
@@ -276,69 +287,141 @@ impl EngineBuilder {
         self
     }
 
+    /// Bind foreground commands to the authenticated host's decisions.
+    pub fn background_task_policy(
+        mut self,
+        policy: Option<Arc<crate::BackgroundTaskPolicyFn>>,
+    ) -> Self {
+        self.background_task_policy = policy;
+        self
+    }
+
     /// Puts an agent together for each run whose key has no fixed agent.
     pub fn agent_resolver(mut self, resolver: Arc<dyn AgentResolver>) -> Self {
-        self.tool_only_resolver = false;
-        self.resolver = Some(resolver);
+        self.agent_loop.tool_only_resolver = false;
+        self.agent_loop.resolver = Some(resolver);
         self
     }
 
     /// Resolve only explicit host invocations, returning a tool-only agent.
     pub fn tool_only_resolver(mut self, resolver: Arc<dyn AgentResolver>) -> Self {
-        self.tool_only_resolver = true;
-        self.resolver = Some(resolver);
+        self.agent_loop.tool_only_resolver = true;
+        self.agent_loop.resolver = Some(resolver);
+        self
+    }
+
+    /// Apply the host's resource check to every agent resolution.
+    #[doc(hidden)]
+    pub fn agent_policy(
+        mut self,
+        policy: Option<Arc<stonetread_core::agent::AgentPolicyFn>>,
+    ) -> Self {
+        self.agent_loop.agent_policy = policy;
         self
     }
 
     /// The application's gate (api.md `.gate(f)`).
     pub fn gate(mut self, gate: Arc<AppGateFn>) -> Self {
-        self.gate = Some(gate);
+        self.agent_loop.gate = Some(gate);
         self
     }
 
     /// What tools read with `cx.data::<T>()`.
     pub fn data(mut self, data: DataMap) -> Self {
-        self.data = data;
+        self.agent_loop.data = data;
         self
     }
 
     /// The context policy of an agent without its own. Default: `ContextPolicy::default()`.
     pub fn context_policy(mut self, policy: ContextPolicy) -> Self {
-        self.policy = policy;
+        self.agent_loop.policy = policy;
         self
     }
 
     /// The output speed when neither the run, the agent nor the model gives one. Default:
     /// unlimited.
     pub fn output_speed(mut self, speed: OutputSpeed) -> Self {
-        self.speed = speed;
+        self.agent_loop.speed = speed;
         self
     }
 
     /// How long a stop waits for a running tool (2 s), shortened for tests.
     #[cfg(feature = "testing")]
     pub fn cancel_grace(mut self, grace: Duration) -> Self {
-        self.cancel_grace = grace;
+        self.agent_loop.cancel_grace = grace;
         self
+    }
+
+    /// Shared with the facade's workerless definition validator.
+    #[doc(hidden)]
+    pub fn validate_static_agents<'a>(
+        agents: impl IntoIterator<Item = &'a Agent>,
+        models: &ModelRegistry,
+        data: &DataMap,
+        require_declared_permissions: bool,
+        policy: &ContextPolicy,
+    ) -> Result<()> {
+        policy.validate()?;
+        let check_summary =
+            |policy: &stonetread_core::ContextPolicy| -> stonetread_core::Result<()> {
+                if let stonetread_core::Compaction::Auto {
+                    summary_model: Some(name),
+                    ..
+                } = &policy.compaction
+                {
+                    models
+                        .resolve(name)
+                        .map_err(|e| Error::invalid_argument(e.to_string()))?
+                        .spec
+                        .validate()?;
+                }
+                Ok(())
+            };
+        check_summary(policy)?;
+        for agent in agents {
+            crate::assemble::check_tools(agent, data, None, require_declared_permissions)
+                .map_err(Error::invalid_argument)?;
+            if agent.is_tool_only() {
+                continue;
+            }
+            if let Some(policy) = agent.context_policy() {
+                check_summary(policy)?;
+            }
+            {
+                let selected = models
+                    .resolve(agent.model())
+                    .map_err(|e| Error::invalid_argument(e.to_string()))?;
+                selected.spec.validate().map_err(|error| {
+                    Error::invalid_argument(format!(
+                        "the model `{}` of agent `{}`: {}",
+                        agent.model(),
+                        agent.key(),
+                        error.message()
+                    ))
+                })?;
+            }
+        }
+        Ok(())
     }
 
     /// The agent loop, when no body was given.
     fn agent_loop(
-        providers: Vec<Arc<dyn ModelProvider>>,
-        agents: Vec<Agent>,
-        resolver: Option<Arc<dyn AgentResolver>>,
-        tool_only_resolver: bool,
+        config: AgentLoop,
         require_declared_permissions: bool,
-        parts: (
-            Option<Arc<AppGateFn>>,
-            QuestionVisibility,
-            DataMap,
-            ContextPolicy,
-            OutputSpeed,
-            Duration,
-        ),
+        visibility: QuestionVisibility,
     ) -> Result<Arc<dyn RunBody>> {
-        let (gate, visibility, data, policy, speed, cancel_grace) = parts;
+        let AgentLoop {
+            providers,
+            agents,
+            resolver,
+            agent_policy,
+            tool_only_resolver,
+            gate,
+            data,
+            policy,
+            speed,
+            cancel_grace,
+        } = config;
         if providers.is_empty()
             && (!agents.iter().all(Agent::is_tool_only)
                 || resolver.is_some() && !tool_only_resolver
@@ -353,9 +436,6 @@ impl EngineBuilder {
                 "the agent loop needs an agent or an agent resolver",
             ));
         }
-        // The compaction, the run summary and the tool result limit of the engine-wide policy
-        // (an agent's own is checked by `Agent::build`).
-        policy.validate()?;
         speed.validate()?;
         let mut fixed = HashMap::new();
         for agent in agents {
@@ -373,50 +453,19 @@ impl EngineBuilder {
         let models = providers
             .into_iter()
             .fold(ModelRegistry::new(), ModelRegistry::provider);
-        // Validate fixed providers before starting workers, including compaction.
-        let check_summary =
-            |policy: &stonetread_core::ContextPolicy| -> stonetread_core::Result<()> {
-                if let stonetread_core::Compaction::Auto {
-                    summary_model: Some(name),
-                    ..
-                } = &policy.compaction
-                {
-                    models
-                        .resolve(name)
-                        .map_err(|e| Error::invalid_argument(e.to_string()))?
-                        .spec
-                        .validate()?;
-                }
-                Ok(())
-            };
-        check_summary(&policy)?;
-        for (key, agent) in &fixed {
-            crate::assemble::check_tools(agent, &data, None, require_declared_permissions)
-                .map_err(Error::invalid_argument)?;
-            if agent.is_tool_only() {
-                continue;
-            }
-            if let Some(policy) = agent.context_policy() {
-                check_summary(policy)?;
-            }
-            {
-                let selected = models
-                    .resolve(agent.model())
-                    .map_err(|e| Error::invalid_argument(e.to_string()))?;
-                selected.spec.validate().map_err(|error| {
-                    Error::invalid_argument(format!(
-                        "the model `{}` of agent `{key}`: {}",
-                        agent.model(),
-                        error.message()
-                    ))
-                })?;
-            }
-        }
+        Self::validate_static_agents(
+            fixed.values(),
+            &models,
+            &data,
+            require_declared_permissions,
+            &policy,
+        )?;
         Ok(Arc::new(RunLoop {
             parts: Arc::new(LoopParts {
                 models,
                 agents: fixed,
                 resolver,
+                agent_policy,
                 tool_only_resolver,
                 gate,
                 visibility,
@@ -451,7 +500,7 @@ impl EngineBuilder {
             ));
         }
         if (!self.task_leads.is_empty() || self.task_lead_policy.is_some())
-            && self.resolver.is_none()
+            && self.agent_loop.resolver.is_none()
         {
             return Err(Error::invalid_argument(
                 "task_lead and task_lead_policy require an agent source or resolver",
@@ -483,33 +532,30 @@ impl EngineBuilder {
         let settings = Arc::new(self.settings);
         let visibility = QuestionVisibility {
             check: self.may_view_question,
-            hook_timeout: settings.hook_timeout,
+            hook_timeout: settings.limits.hook_timeout,
         };
-        let collaborators =
-            crate::team::Leads::new(&self.agents, self.task_leads, self.task_lead_policy)?;
+        let collaborators = crate::team::Leads::new(
+            &self.agent_loop.agents,
+            self.task_leads,
+            self.task_lead_policy,
+            self.background_task_policy,
+        )?;
         let body = match self.body {
             Some(body) => body,
             None => Self::agent_loop(
-                self.providers,
-                self.agents,
-                self.resolver,
-                self.tool_only_resolver,
+                self.agent_loop,
                 settings.require_declared_permissions,
-                (
-                    self.gate,
-                    visibility.clone(),
-                    self.data,
-                    self.policy,
-                    self.speed,
-                    self.cancel_grace,
-                ),
+                visibility.clone(),
             )?,
         };
         settings.validate()?;
 
         let clock = LocalClock::new(self.clock);
         let freeze = Freeze::default();
-        let health = Arc::new(Health::new(clock.clone(), settings.store_write_timeout));
+        let health = Arc::new(Health::new(
+            clock.clone(),
+            settings.worker.store_write_timeout,
+        ));
         let (writer_tx, writer_rx) = mpsc::unbounded_channel();
         let lease = Arc::new(Lease::new(
             store.clone(),
@@ -526,7 +572,7 @@ impl EngineBuilder {
             freeze.clone(),
             &settings,
         );
-        let writer = RunWriter::new(jobs.clone(), lease.clone(), settings.flush_interval);
+        let writer = RunWriter::new(jobs.clone(), lease.clone(), settings.worker.flush_interval);
         // The engine's own observer reaches the engine through a weak handle.
         let inner = Arc::new_cyclic(|engine| Inner {
             collaborators,
@@ -550,13 +596,13 @@ impl EngineBuilder {
                 health.clone(),
                 freeze.clone(),
                 clock.clone(),
-                settings.observer_retry_for,
+                settings.worker.observer_retry_for,
                 settings.retired_observers.clone(),
             ),
             jobs,
             sweeping: tokio::sync::Mutex::new(()),
             stop_sweep: CancellationToken::new(),
-            queue: RunQueue::new(settings.max_concurrent_runs),
+            queue: RunQueue::new(settings.worker.max_concurrent_runs),
             store,
             translator,
             settings,
@@ -672,7 +718,7 @@ fn check_observers<'a>(names: impl Iterator<Item = &'a str>) -> Result<()> {
 /// 기한은 다른 연결에서 뒤로 미룬다").
 async fn lease_loop(inner: Arc<Inner>) {
     let mut renew = tokio::time::interval(inner.settings.renew_every());
-    let mut cancels = tokio::time::interval(inner.settings.flush_interval);
+    let mut cancels = tokio::time::interval(inner.settings.worker.flush_interval);
     renew.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     cancels.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -736,31 +782,20 @@ impl Engine {
             settings: EngineSettings::default(),
             body: None,
             manual: false,
-            providers: Vec::new(),
-            agents: Vec::new(),
             task_leads: Vec::new(),
             task_lead_policy: None,
-            resolver: None,
-            tool_only_resolver: false,
-            gate: None,
-            data: DataMap::new(),
-            policy: ContextPolicy::default(),
-            speed: OutputSpeed::Unlimited,
-            cancel_grace: CANCEL_GRACE,
+            background_task_policy: None,
+            agent_loop: AgentLoop {
+                cancel_grace: CANCEL_GRACE,
+                ..AgentLoop::default()
+            },
         }
     }
 
-    /// The name written as `lease_owner` (api.md `worker_name`).
+    /// The name written as `lease_owner` (api.md `worker.name`).
     #[must_use]
     pub fn worker_name(&self) -> &str {
-        &self.inner.settings.worker_name
-    }
-
-    /// The store, for the reads the facade and the output part make. Writing goes through the
-    /// engine's methods only (overview.md "쓰는 것은 실행부 하나다").
-    #[must_use]
-    pub fn store(&self) -> &Arc<dyn Store> {
-        &self.inner.store
+        &self.inner.settings.worker.name
     }
 
     /// Whether this process accepts new run ownership.
@@ -774,7 +809,7 @@ impl Engine {
         use std::sync::atomic::Ordering::Relaxed;
         let inner = &self.inner;
         let undelivered = tokio::time::timeout(
-            inner.settings.store_write_timeout,
+            inner.settings.worker.store_write_timeout,
             inner.store.undelivered_observers(),
         )
         .await
@@ -1055,7 +1090,7 @@ impl Engine {
     /// Withdraw a pending approval when the host no longer permits the request.
     /// Supply a trusted snapshot of the exact question in the asking run.
     /// The operation never attributes an answer to a person.
-    pub async fn withdraw_approval(
+    pub(crate) async fn withdraw_approval(
         &self,
         run: &RunRef,
         expected: &stonetread_core::PendingQuestion,
@@ -1083,7 +1118,7 @@ impl Engine {
             .withdraw_approval(
                 run,
                 expected,
-                self.inner.settings.client_tool_timeout,
+                self.inner.settings.limits.client_tool_timeout,
                 &plan,
             )
             .await?;
@@ -1095,7 +1130,7 @@ impl Engine {
 
     /// Answers pending questions belonging to this exact run. Approval continuations
     /// stay in the original journal, with their own run IDs.
-    pub async fn answer_run(
+    pub(crate) async fn answer_run(
         &self,
         run: &RunRef,
         answers: Vec<Answer>,
@@ -1106,7 +1141,7 @@ impl Engine {
     }
 
     /// Submit keyed answers to this exact run, including a standalone run.
-    pub async fn answer_run_once(
+    pub(crate) async fn answer_run_once(
         &self,
         run: &RunRef,
         request_id: &str,
@@ -1120,7 +1155,7 @@ impl Engine {
 
     async fn check_answer_run(&self, run: &RunRef, answers: &[Answer], by: &Author) -> Result<()> {
         self.inner.open()?;
-        self.run_handle(run).await?;
+        crate::visibility::read_run(&self.inner.reads(), run).await?;
         validate_answers(answers)?;
         by.validate()?;
         let ids: Vec<_> = answers.iter().map(|a| a.question_id.clone()).collect();
@@ -1273,7 +1308,7 @@ impl Engine {
         Ok(queue::start_continued(&self.inner, outcome.continued).await)
     }
 
-    /// api.md `cancel(&run)`: one `Store::cancel`, with no read before it. The store follows a
+    /// `RunHandle::cancel`: one `Store::cancel`, with no read before it. The store follows a
     /// merged run to the run it was merged into and applies the stop to that run,
     /// to the run it continues and to every run that continues it (core X1).
     pub async fn cancel(&self, run: &RunRef) -> Result<()> {
@@ -1306,14 +1341,14 @@ impl Engine {
         stopped(&self.inner, outcome);
     }
 
-    /// A handle on a run this process may never have seen. Its `status` is
-    /// the status at that read; `wait()` and `current_status()` are the
-    /// usual ones. An unknown thread or run, or a purged thread, is `RUN_NOT_FOUND`. A read: it
-    /// works after shutdown too.
-    pub async fn run_handle(&self, run: &RunRef) -> Result<RunHandle> {
-        run.scope.validate()?;
-        run.run_id.validate()?;
-        let record = crate::visibility::read_run(&*self.inner.store, run).await?;
+    /// Reconnect without I/O. The selected operation verifies the stored identity.
+    #[must_use]
+    pub fn run_handle(&self, run: &RunRef) -> RunHandle {
+        RunHandle::attach(&self.inner, run)
+    }
+
+    pub(crate) async fn read_handle(&self, run: &RunRef) -> Result<RunHandle> {
+        let record = crate::visibility::read_run(&self.inner.reads(), run).await?;
         Ok(RunHandle::new(&self.inner, &record))
     }
 
@@ -1350,7 +1385,7 @@ impl Engine {
             return Ok(());
         }
         while self.inner.store.undelivered_observers().await? > 0 {
-            tokio::time::sleep(self.inner.settings.flush_interval).await;
+            tokio::time::sleep(self.inner.settings.worker.flush_interval).await;
         }
         Ok(())
     }
@@ -1366,7 +1401,7 @@ impl Engine {
                 // One deadline for everything.
                 let now = tokio::time::Instant::now();
                 let deadline = now
-                    .checked_add(inner.settings.shutdown_timeout)
+                    .checked_add(inner.settings.worker.shutdown_timeout)
                     .unwrap_or(now + Duration::from_hours(24));
                 // 1. No start or takeover begins; the sweep stops between two actions.
                 inner.queue.close();

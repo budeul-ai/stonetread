@@ -1,6 +1,10 @@
 //! Notifications follow the stored task, not a particular process or Run.
 use super::*;
+use stonetread::agui;
 use stonetread::testing::observers_delivered;
+use stonetread::{
+    ErrorCode, FinishedTask, ObserverError, TaskObserver, WaitingTask, callbacks::BoxFuture,
+};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 #[derive(Clone)]
@@ -75,7 +79,7 @@ async fn crash_before_ack(app: App) {
         .build()
         .await
         .unwrap();
-    let root = app.task(&rt, "one", TaskOptions::new()).await;
+    let root = rt.start_task(app.mail("one")).await.unwrap();
     let outcome = completed(&root).await;
     assert_eq!(notices.recv().await.unwrap(), outcome);
     assert_eq!(app.store.undelivered_observers().await.unwrap(), 1);
@@ -105,11 +109,18 @@ async fn crash_before_ack(app: App) {
     assert_eq!(received.recv().await.unwrap(), outcome);
     observers_delivered(&right).await.unwrap();
     assert_eq!(
-        app.task(&left, "one", TaskOptions::new()).await.id(),
+        left.start_task(app.mail("one")).await.unwrap().id(),
         root.id()
     );
     left.test_control().tick_sweep().await;
-    assert_eq!(left.snapshot(&app.thread).await.unwrap().messages.len(), 1);
+    assert_eq!(
+        agui::snapshot(&left, &app.thread)
+            .await
+            .unwrap()
+            .messages
+            .len(),
+        1
+    );
     left.shutdown().await;
     right.shutdown().await;
     assert!(received.try_recv().is_err());
@@ -125,7 +136,7 @@ async fn resume_wait_and_cancel(app: App) {
         .build()
         .await
         .unwrap();
-    let task = app.task(&rt, "wait", TaskOptions::new()).await;
+    let task = rt.start_task(app.mail("wait")).await.unwrap();
     let waiting = notices.recv().await.unwrap();
     assert_eq!(waiting.status, TaskStatus::WaitingInput);
     assert_eq!(waiting.id, task.id());
@@ -163,7 +174,7 @@ async fn retry_only_missing_observer(app: App) {
         .build()
         .await
         .unwrap();
-    let task = app.task(&rt, "first", TaskOptions::new()).await;
+    let task = rt.start_task(app.mail("first")).await.unwrap();
     let done = completed(&task).await;
     assert_eq!(first.recv().await.unwrap(), done);
     assert_eq!(second.recv().await.unwrap(), done);
@@ -202,29 +213,23 @@ async fn expired_before_first_run_and_failed_model(app: App) {
         .await
         .unwrap();
     // On the current-thread runtime the scheduler has yet to poll the reservation.
-    let expired = app
-        .task(
-            &rt,
-            "late",
-            TaskOptions::new().task_timeout(Duration::from_secs(5)),
-        )
-        .await;
+    let expired = rt
+        .start_task(app.mail("late").task_timeout(Duration::from_secs(5)))
+        .await
+        .unwrap();
     app.clock.advance(Duration::from_secs(10));
     let notice = notices.recv().await.unwrap();
     assert_eq!(notice.id, expired.id());
     assert_eq!(notice.status, TaskStatus::Expired);
     assert_eq!(
-        rt.task_usage(&app.thread, expired.id(), &app.user)
-            .await
-            .unwrap()
-            .run_ids,
+        expired.usage(&app.user).await.unwrap().run_ids,
         Vec::<RunId>::new()
     );
     app.script(
         "mail",
         [Reply::fails(ModelError::Other("provider error".into()))],
     );
-    let failed = app.task(&rt, "fail", TaskOptions::new()).await;
+    let failed = rt.start_task(app.mail("fail")).await.unwrap();
     let notice = notices.recv().await.unwrap();
     assert_eq!(notice.id, failed.id());
     assert_eq!(notice.status, TaskStatus::Failed);
@@ -260,7 +265,13 @@ async fn child_wait_does_not_finish_root(app: App) {
         .await
         .unwrap();
     let root = rt
-        .start_task(&app.thread, "lead", &app.user, "root", "Work")
+        .start_task(stonetread::TaskRequest::new(
+            &app.thread,
+            "lead",
+            &app.user,
+            "root",
+            "Work",
+        ))
         .await
         .unwrap();
     let waiting = notices.recv().await.unwrap();

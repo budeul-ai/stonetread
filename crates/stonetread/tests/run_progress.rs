@@ -9,6 +9,9 @@ use std::sync::{
 use std::time::Duration;
 use stonetread::testing::{Pause, Reply, ScriptedProvider};
 use stonetread::{ClockOffset, RuntimeBuilder, Usage, prelude::*};
+use stonetread::{
+    ErrorCode, FinishedRun, ObserverError, Outcome, RunObserver, RunStatus, callbacks::BoxFuture,
+};
 
 async fn resume(rt: &Runtime, request: RunRequest, by: &Author) -> anyhow::Result<()> {
     let first = rt
@@ -19,30 +22,30 @@ async fn resume(rt: &Runtime, request: RunRequest, by: &Author) -> anyhow::Resul
     let mut refs = vec![original.clone()];
     for n in 1..=2 {
         let question = handle.wait().await?.pending_questions.remove(0);
-        let progress = rt.run_progress(&original, by).await?;
-        assert_eq!(progress.current.status, RunStatus::Interrupted);
+        let progress = rt.run_handle(&original).progress(by).await?;
+        assert_eq!(progress.current.status, Some(RunStatus::Interrupted));
         assert_eq!(progress.current.run_id, handle.run_id);
         assert_eq!(progress.origin, original);
         assert_eq!(progress.usage, Usage::new(n * 5, n * 2));
-        handle = rt
-            .answer_run(&handle.run_ref(), [Answer::approve(question.id)], by)
-            .await?;
+        handle = handle.answer([Answer::approve(question.id)], by).await?;
         refs.push(handle.run_ref());
     }
     assert_eq!(handle.wait().await?.text(), "done");
     for at in refs {
+        let opened = rt.run_handle(&at);
         assert_eq!(
-            rt.run_progress(&at, &Author::user("other"))
+            opened
+                .progress(&Author::user("other"))
                 .await
                 .expect_err("private")
                 .code(),
             ErrorCode::RunNotFound
         );
-        let progress = rt.run_progress(&at, by).await?;
+        let progress = opened.progress(by).await?;
         assert_eq!(progress.origin, original);
         assert_eq!(progress.agent.as_str(), "desk");
         assert_eq!(progress.current.run_ref(), handle.run_ref());
-        assert_eq!(progress.current.status, RunStatus::Succeeded);
+        assert_eq!(progress.current.status, Some(RunStatus::Succeeded));
         assert_eq!(progress.usage, Usage::new(19, 7));
     }
     Ok(())
@@ -69,7 +72,7 @@ async fn chain(builder: RuntimeBuilder) -> anyhow::Result<()> {
                 .tool(support::approval_tool("reserve"))
                 .build()?,
         )
-        .flush_interval(Duration::from_millis(2))
+        .worker(crate::support::test_worker())
         .build()
         .await?;
     let by = Author::user("visitor");
@@ -88,18 +91,19 @@ async fn chain(builder: RuntimeBuilder) -> anyhow::Result<()> {
         )
         .await?;
     assert_eq!(stopped.wait().await?.pending_questions.len(), 1);
-    runtime.cancel(&stopped.run_ref()).await?;
-    let progress = runtime.run_progress(&stopped.run_ref(), &by).await?;
-    assert_eq!(progress.current.status, RunStatus::Cancelled);
+    stopped.cancel().await?;
+    let progress = stopped.progress(&by).await?;
+    assert_eq!(progress.current.status, Some(RunStatus::Cancelled));
     assert_eq!(
         progress.current.current_status().await?,
         RunStatus::Interrupted
     );
     assert_eq!(progress.usage, Usage::new(2, 3));
     runtime.delete_thread(&thread).await?;
-    assert!(runtime.run_progress(&stopped.run_ref(), &by).await.is_err());
+    assert!(stopped.progress(&by).await.is_err());
     let standalone = runtime
-        .run_progress(&RunRef::threadless("same"), &by)
+        .run_handle(&RunRef::threadless("same"))
+        .progress(&by)
         .await?;
     assert_eq!(standalone.usage, Usage::new(19, 7));
     model.assert_done();
@@ -151,14 +155,14 @@ async fn a_merged_alias_tracks_one_effective_request() -> anyhow::Result<()> {
     };
     let first = rt.run(req("first")).await?;
     tokio::time::timeout(Duration::from_secs(10), pause.entered()).await?;
-    let progress = rt.run_progress(&first.run_ref(), &by).await?;
-    assert_eq!(progress.current.status, RunStatus::Running);
+    let progress = first.progress(&by).await?;
+    assert_eq!(progress.current.status, Some(RunStatus::Running));
     assert_eq!(progress.usage, Usage::default());
     let alias = rt.run(req("extra")).await?;
     pause.release();
     assert_eq!(first.wait().await?.text(), "done");
     assert_eq!(alias.current_status().await?, RunStatus::Merged);
-    let progress = rt.run_progress(&alias.run_ref(), &by).await?;
+    let progress = alias.progress(&by).await?;
     assert_eq!(progress.origin, first.run_ref());
     assert_eq!(progress.current.run_ref(), first.run_ref());
     assert_eq!(progress.usage, Usage::new(4, 6));
@@ -196,11 +200,8 @@ async fn nonblocking_reply_is_its_own_request() -> anyhow::Result<()> {
         .answer(&thread, [Answer::reply(question.id, json!("Mon"))], &by)
         .await?;
     assert_eq!(later.wait().await?.text(), "reader");
-    assert_eq!(
-        rt.run_progress(&first.run_ref(), &by).await?.current.run_id,
-        first.run_id
-    );
-    let reader = rt.run_progress(&later.run_ref(), &by).await?;
+    assert_eq!(first.progress(&by).await?.current.run_id, first.run_id);
+    let reader = later.progress(&by).await?;
     assert_eq!(reader.origin, later.run_ref());
     assert_eq!(reader.usage, Usage::new(8, 3));
     rt.shutdown().await;
@@ -253,7 +254,7 @@ async fn parked_parent(builder: RuntimeBuilder, clock: ClockOffset) -> anyhow::R
         .clock(clock.clone())
         .observer("desk", stops.clone())
         .manual_ticks()
-        .flush_interval(Duration::from_millis(2))
+        .worker(crate::support::test_worker())
         .agent(
             Agent::builder("lead")
                 .model("scripted:lead")
@@ -280,13 +281,12 @@ async fn parked_parent(builder: RuntimeBuilder, clock: ClockOffset) -> anyhow::R
             .is_ok_and(|s| s == RunStatus::Succeeded)
     })
     .await;
-    let at = first.run_ref();
-    let pending = rt.run_progress(&at, &owner).await?;
+    let pending = first.progress(&owner).await?;
     assert_eq!(pending.usage, Usage::new(5, 2));
-    rt.cancel(&at).await?;
-    rt.cancel(&at).await?;
+    first.cancel().await?;
+    first.cancel().await?;
     hold.release();
-    let end = rt.run_progress(&at, &owner).await?;
+    let end = first.progress(&owner).await?;
     assert_eq!(end.usage, pending.usage);
     for _ in 0..3 {
         clock.advance(Duration::from_secs(2));
@@ -299,7 +299,7 @@ async fn parked_parent(builder: RuntimeBuilder, clock: ClockOffset) -> anyhow::R
             end.current.status,
             stops.0.load(Ordering::SeqCst)
         ),
-        (RunStatus::Running, RunStatus::Cancelled, 2)
+        (Some(RunStatus::Running), Some(RunStatus::Cancelled), 2)
     );
     Ok(())
 }

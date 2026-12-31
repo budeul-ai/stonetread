@@ -1033,6 +1033,7 @@ async fn rv24_answering_one_of_two_agents_approvals_keeps_the_other() {
 /// stream from the client's position until idle.
 fn route(e: &Engines) -> axum::Router {
     let engine = e.a().engine.clone();
+    let store = e.a().store.clone();
     let subscriptions = e.a().subscriptions.clone();
     axum::Router::new().route(
         "/threads/{thread}/runs",
@@ -1043,13 +1044,13 @@ fn route(e: &Engines) -> axum::Router {
             >,
                   stonetread_agui::Input(request): stonetread_agui::Input| {
                 let engine = engine.clone();
+                let store = store.clone();
                 let subscriptions = subscriptions.clone();
                 async move {
                     let thread = ExecutionScope::from(thread.as_str());
-                    let read =
-                        stonetread_agui::read_request(engine.store().as_ref(), &thread, &request)
-                            .await
-                            .unwrap();
+                    let read = stonetread_agui::read_request(store.as_ref(), &thread, &request)
+                        .await
+                        .unwrap();
                     let incoming = stonetread_engine::Incoming {
                         answers: read.answers,
                         tool_results: read.tool_results,
@@ -1407,7 +1408,7 @@ async fn too_many_attempts_is_run_error_after_one_run_started() {
     let e = Setup::new(3, &model)
         .agent(agent("x"))
         .manual()
-        .settings(|settings| settings.max_attempts = 2)
+        .settings(|settings| settings.worker.max_attempts = 2)
         .memory()
         .await;
     let t = thread("t");

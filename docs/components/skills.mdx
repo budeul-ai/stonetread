@@ -23,11 +23,11 @@ SDK로 앱을 개발할 때 Codex 등에 설치하는 스킬은 [코딩 에이�
 
 ```python
 lookup = Skill("room-check", "회의실 빈 시간 조회", "회의실 코드로 다음 빈 시간을 조회한다.",
-               tools=["room_code", "calendar__next_slot"])
+               tool_refs=["room_code", "calendar__next_slot"])
 booking = Skill("room-book", "회의실 예약", "빈 시간을 확인한 뒤 예약한다.",
-                tools=[*lookup.tools, "calendar__book_slot"])
+                tool_refs=[*lookup.tool_refs, "calendar__book_slot"])
 office = Agent("office", model="scripted", skills=[lookup, booking],
-               skill_tools=[room_code, calendar])
+               tools=[room_code], toolsets=[calendar], skill_only=["room_code", "calendar"])
 ```
 
 [실행 가능한 회의실 예제](../../examples/handbook/python/shared-skill-tools.py)
@@ -43,7 +43,9 @@ let booking = Skill::builder("room-book")
     .description("회의실 예약").body("빈 시간을 확인한 뒤 예약한다.")
     .tool_refs(["room_code", "calendar__next_slot", "calendar__book_slot"]).build();
 let office = Agent::builder("office").model("scripted")
-    .skills([lookup, booking]).skill_tool(room_code).skill_toolset_source(calendar).build()?;
+    .tool(room_code).toolset(calendar)
+    .skill_only("room_code").skill_only("calendar")
+    .skills([lookup, booking]).build()?;
 ```
 
 </TabItem>
@@ -51,7 +53,7 @@ let office = Agent::builder("office").model("scripted")
 
 매 모델 요청에는 활성 Skill들이 선택한 도구의 합집합이 들어간다. 두 Skill을 모두 읽어도 공통 도구는 한 번만 나타난다. `calendar__next_slot`은 모델이 보는 전체 이름이고, MCP 서버가 받는 이름은 `next_slot`이다. 한번도 선택되지 않은 후보는 계속 숨겨지고, 도구 실행에는 각 도구의 승인 정책이 적용된다.
 
-패키지로 배포할 때도 같은 이름을 `SKILL.md`에 적을 수 있다. 앱은 패키지를 `Skill.from_dir`로 읽고 필요한 구현을 `skill_tools`에 제공한다.
+패키지로 배포할 때도 같은 이름을 `SKILL.md`에 적을 수 있다. 앱은 패키지를 `Skill.from_dir`로 읽고 도구 구현을 한 번 등록한 뒤 `skill_only`로 기본 노출을 막는다.
 
 ```yaml
 ---
@@ -62,7 +64,7 @@ metadata:
 ---
 ```
 
-사용자마다 다른 연결을 써야 한다면 [`AgentCatalog`에 등록한 동적 공급자](../design/agent-definitions.md#skill에서-실행별-도구를-직접-참조하기)를 사용할 수 있다. Agent는 해당 Skill을 선택하고, Skill은 `calendar__next_slot`처럼 필요한 멤버를 참조한다. 같은 공급자의 일부 도구를 상시 제공하려면 Agent의 `toolsets`에서 `tools`로 기본 멤버를 지정한다. 기본 목록과 활성 Skill에 모두 들어 있는 멤버는 한 번만 노출된다.
+사용자마다 다른 연결을 써야 한다면 [`AgentCatalog`에 등록한 동적 공급자](../design/agent-definitions.md#skill에서-등록된-도구를-직접-참조하기)를 사용할 수 있다. Agent는 해당 Skill을 선택하고, Skill은 `calendar__next_slot`처럼 필요한 멤버를 참조한다. 같은 공급자의 일부 도구를 상시 제공하려면 Agent의 `toolsets`에서 `tools`로 기본 멤버를 지정한다. 기본 목록과 활성 Skill에 모두 들어 있는 멤버는 한 번만 노출된다.
 
 ## SkillToolset에 회의록 양식 Tool 연결하기
 
@@ -79,7 +81,7 @@ let skill = Skill::builder("meeting-notes")
 let minutes = SkillToolset::new(skill).tool(format_decision);
 let agent = Agent::builder("office")
     .model("scripted")
-    .skill_toolset(minutes)
+    .skill(minutes)
     .build()?;
 ```
 
@@ -92,7 +94,7 @@ let agent = Agent::builder("office")
 skill = Skill("meeting-notes", "회의 결과를 회의록으로 정리할 때 사용한다.",
               "결정 사항은 format_decision으로 정리한다. 담당자와 기한도 적는다.")
 minutes = SkillToolset(skill, tools=[format_decision])
-agent = Agent("office", model="scripted", toolsets=[minutes])
+agent = Agent("office", model="scripted", skills=[minutes])
 ```
 
 [전체 코드](../../examples/handbook/python/minutes-skill.py)

@@ -55,7 +55,7 @@ pub(crate) async fn read(
     author: &Author,
     settings: &crate::EngineSettings,
 ) -> Result<Repair> {
-    let timeout = settings.store_write_timeout;
+    let timeout = settings.worker.store_write_timeout;
     let run = record.run_ref();
     // 1 to 3: the run's events, read back on the base its deltas apply to, and folded.
     let events = run_events(store, record, timeout).await?;

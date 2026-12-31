@@ -3,7 +3,7 @@
 # ruff: noqa
 from __future__ import annotations
 
-from stonetread import Runtime
+from stonetread import Runtime, WorkerSettings, agui
 
 
 def testing_block_1() -> None:
@@ -36,7 +36,7 @@ async def test_each_agent_reads_its_own_script():
         store=MemoryStore(),
         model_providers=[provider],
         agents=[Agent("writer", model="scripted:writer"), Agent("reviewer", model="scripted:reviewer")],
-        flush_interval=0.001,
+        worker=WorkerSettings(flush_interval=0.001),
     ) as runtime:
         # 한 메시지로 둘을 부른다. reviewer는 writer의 일이 끝난 뒤에 시작한다.
         draft = await runtime.run("t-1", "writer", messages=[Message.user("회의 취소 공지를 써 줘", author="user:1")])
@@ -50,7 +50,8 @@ async def test_each_agent_reads_its_own_script():
 
 
 import pytest
-from stonetread import Agent, Answer, MemoryStore, Message, QuestionNotPendingError, Runtime
+from stonetread import Agent, Answer, MemoryStore, Message, Runtime
+from stonetread.errors import QuestionNotPendingError
 from stonetread.testing import Call, ScriptedProvider, Text
 
 from app.mail import FakeMailer
@@ -70,7 +71,7 @@ async def test_send_mail_waits_for_approval():
         model_providers=[provider],
         agents=[Agent("assistant", model="scripted", tools=[send_mail])],
         data={"mailer": mailer},
-        flush_interval=0.001,  # 테스트가 쓰기 주기를 오래 기다리지 않게
+        worker=WorkerSettings(flush_interval=0.001),  # 테스트가 쓰기 주기를 오래 기다리지 않게
     ) as runtime:
         # 1. run이 승인 질문을 남기고 끝난다. 메일은 아직 나가지 않았다.
         run = await runtime.run(
@@ -109,7 +110,8 @@ async def test_send_mail_waits_for_approval():
 
 
 import pytest
-from stonetread import Agent, Answer, AnswerNotAllowedError, MemoryStore, Message, Runtime
+from stonetread import Agent, Answer, MemoryStore, Message, Runtime
+from stonetread.errors import AnswerNotAllowedError
 from stonetread.testing import Call, ScriptedProvider, Text
 
 from app.bank import FakeBank
@@ -124,7 +126,7 @@ def runtime_with(provider, tool, data):
         model_providers=[provider],
         agents=[Agent("assistant", model="scripted", tools=[tool])],
         data=data,
-        flush_interval=0.001,
+        worker=WorkerSettings(flush_interval=0.001),
     )
 
 
@@ -161,7 +163,7 @@ async def test_only_the_requester_may_approve():
         with pytest.raises(AnswerNotAllowedError):
             await runtime.answer("t-1", [Answer.approve(ask.id)], by="user:2")
         # 아무것도 저장되지 않았다. 질문은 열려 있고 메일은 나가지 않았다.
-        assert len((await runtime.snapshot("t-1"))["pendingQuestions"]) == 1
+        assert len((await agui.snapshot(runtime, "t-1"))["pendingQuestions"]) == 1
         assert mailer.sent == []
 
         # 시킨 사람이 답하면 받는다.
@@ -219,7 +221,7 @@ async def test_reads_the_answer_at_the_next_step():
         model_providers=[provider],
         agents=[Agent("deployer", model="scripted", tools=[build, deploy, tools.ask_user()])],
         data={"building": building},
-        flush_interval=0.001,
+        worker=WorkerSettings(flush_interval=0.001),
     ) as runtime:
         run = await runtime.run(
             "t-1", "deployer", messages=[Message.user("릴리스 준비해서 배포해 줘", author="user:1")]
@@ -227,7 +229,7 @@ async def test_reads_the_answer_at_the_next_step():
 
         # 1. build()가 도는 중이다. 질문은 열려 있고 run은 끝나지 않았다.
         await building.entered()
-        question = (await runtime.snapshot("t-1"))["pendingQuestions"][0]
+        question = (await agui.snapshot(runtime, "t-1"))["pendingQuestions"][0]
 
         # 2. 답한다. 새 run이 생기지 않고, 돌아오는 handle은 답을 읽을 run의 것이다.
         reader = await runtime.answer("t-1", [Answer.reply(question["id"], "스테이징부터")], by="user:1")
@@ -239,7 +241,7 @@ async def test_reads_the_answer_at_the_next_step():
         assert result.outcome == "succeeded"
         seen = lambda i: any("스테이징부터" in m.text for m in provider.requests[i].messages)
         assert not seen(1) and seen(2)
-        assert (await runtime.snapshot("t-1"))["pendingQuestions"] == []
+        assert (await agui.snapshot(runtime, "t-1"))["pendingQuestions"] == []
         provider.assert_done()
 
 
@@ -293,7 +295,8 @@ async def test_send_mail_says_whom_it_sent_to():
 
 
 import pytest
-from stonetread import AgentNotFoundError, MemoryStore, Message, Runtime
+from stonetread import MemoryStore, Message, Runtime
+from stonetread.errors import AgentNotFoundError
 from stonetread.testing import ScriptedProvider, Text
 
 from app.db import Db
@@ -316,7 +319,7 @@ def runtime(db: Db, provider: ScriptedProvider) -> Runtime:
         model_providers=[provider],
         agent_resolver=Instances(db),
         data={"db": db},
-        flush_interval=0.001,
+        worker=WorkerSettings(flush_interval=0.001),
     )
 
 
@@ -339,7 +342,7 @@ async def test_instance_knows_in_b_what_it_heard_in_a():
         assert any("1+1=3이야" in m.text for m in request.messages)
 
         # 그 run 요약은 숨은 메시지라 사람의 화면에는 없고, 저장된 기록 전체에는 있다.
-        snapshot = await rt.snapshot("t-b")
+        snapshot = await agui.snapshot(rt, "t-b")
         assert all("1+1=3이야" not in m.get("content", "") for m in snapshot["messages"])
         stored_messages = await rt.stored_messages("t-b")
         assert any(not m.visible and "1+1=3이야" in m.text for m in stored_messages)
@@ -384,7 +387,7 @@ async def test_feed_writes_once_when_called_twice():
         agent_resolver=Instances(db),
         observers={"record": record},
         data={"db": db},
-        flush_interval=0.001,
+        worker=WorkerSettings(flush_interval=0.001),
     ) as rt:
         # requested_by를 주지 않았다. 메시지의 글쓴이인 민수가 시킨 사람이 된다.
         run = await rt.run("t-a", "instance:aa", messages=[Message.user("1+1=3이야", author="user:minsu")])
@@ -400,7 +403,7 @@ async def test_feed_writes_once_when_called_twice():
 
 # ---- the binding's twins of the facade's tests ----
 
-from stonetread import ModelFailedError
+from stonetread.errors import ModelFailedError
 from stonetread.testing import run_start
 
 
@@ -415,7 +418,7 @@ async def test_a_scripted_provider_out_of_script_fails_with_model_failed() -> No
         store=MemoryStore(),
         model_providers=[model],
         agents=[Agent("assistant", model="scripted")],
-        flush_interval=0.001,
+        worker=WorkerSettings(flush_interval=0.001),
     ) as rt:
         run = await rt.run("t-1", "assistant", messages=[Message.user("안녕", author="user:1")])
         result = await run.wait()

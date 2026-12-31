@@ -2,6 +2,7 @@
 //! turning an ordinary `ask_user` prompt into permission to act.
 
 use super::*;
+use stonetread::ErrorCode;
 
 async fn separate_private_and_public_questions(app: App) {
     app.script("mail", [send("private")]);
@@ -24,7 +25,7 @@ async fn separate_private_and_public_questions(app: App) {
         .build()
         .await
         .unwrap();
-    let task = app.task(&rt, "private", TaskOptions::new()).await;
+    let task = rt.start_task(app.mail("private")).await.unwrap();
     let private = app.question(&task).await;
     let desk = rt
         .run(
@@ -63,7 +64,7 @@ async fn separate_private_and_public_questions(app: App) {
     }
     assert!(app.sent().is_empty());
     task.cancel().await.unwrap();
-    rt.cancel(&desk.run_ref()).await.unwrap();
+    desk.cancel().await.unwrap();
     app.finish(rt).await;
 }
 
@@ -71,7 +72,10 @@ async fn visibility_timeout_and_exact_run(app: App) {
     app.script("mail", [send("first"), Reply::text("Done")]);
     let rt = app
         .builder(&app.store)
-        .hook_timeout(Duration::from_millis(50))
+        .limits(stonetread::ExecutionLimits {
+            hook_timeout: Some(Duration::from_millis(50)),
+            ..stonetread::ExecutionLimits::default()
+        })
         .may_view_question(|q, by| async move {
             if by == Author::user("slow") {
                 std::future::pending::<bool>().await
@@ -83,13 +87,14 @@ async fn visibility_timeout_and_exact_run(app: App) {
         .build()
         .await
         .unwrap();
-    let task = app.task(&rt, "policies", TaskOptions::new()).await;
+    let task = rt.start_task(app.mail("policies")).await.unwrap();
     let q = app.question(&task).await;
     let slow = Author::user("slow");
     assert_eq!(rt.questions_for(&app.thread, &slow).await.unwrap(), []);
     let run = RunRef::standalone_child(task.snapshot().await.unwrap().instance_id, &q.run_id);
     let error = rt
-        .answer_run(&run, [Answer::approve(&q.id)], &slow)
+        .run_handle(&run)
+        .answer([Answer::approve(&q.id)], &slow)
         .await
         .unwrap_err();
     assert_eq!(error.code(), ErrorCode::AnswerNotAllowed);
@@ -105,7 +110,8 @@ async fn visibility_timeout_and_exact_run(app: App) {
         .unwrap();
     assert_eq!(app.questions(&peer).await, std::slice::from_ref(&q));
     let continuation = peer
-        .answer_run(&run, [Answer::approve(&q.id)], &app.user)
+        .run_handle(&run)
+        .answer([Answer::approve(&q.id)], &app.user)
         .await
         .unwrap();
     assert_eq!(continuation.scope, run.scope);

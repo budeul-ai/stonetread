@@ -16,6 +16,10 @@ use serde_json::json;
 use stonetread::prelude::*;
 use stonetread::store::{QuestionQuery, RunQuery, ToolCallQuery};
 use stonetread::testing::{Pause, Reply, ScriptedProvider};
+use stonetread::{
+    ExecutionScope, MessageId, Outcome, RunStatus,
+    dispatch::{DispatchPlan, DispatchStatus, StepStatus},
+};
 use stonetread::{QuestionStatus, Store, ToolCallStatus};
 use stonetread_store::testing::TestDatabase;
 
@@ -37,7 +41,7 @@ async fn host(store: Arc<dyn Store>, model: &ScriptedProvider) -> Runtime {
     Runtime::builder()
         .store(store)
         .model_provider(model.clone())
-        .flush_interval(Duration::from_millis(2))
+        .worker(crate::support::test_worker())
         .agent(
             agent("lead")
                 .tool(support::approval_tool("publish"))
@@ -176,7 +180,7 @@ async fn a_stop_of_the_plan_stops_the_sub_agent(store: Arc<dyn Store>) {
     assert_eq!(questions.len(), 1);
     assert_eq!(questions[0].status, QuestionStatus::Cancelled);
     pause.release();
-    let child = rt.run_handle(&children[0].run).await.unwrap();
+    let child = rt.run_handle(&children[0].run);
     let ended = child.wait().await.unwrap();
     assert!(
         matches!(ended.outcome, Outcome::Cancelled),
@@ -219,10 +223,7 @@ async fn an_approval_beside_a_delegate(store: Arc<dyn Store>, approve_first: boo
     let waiting = job.wait().await.unwrap();
     assert_eq!(waiting.status, DispatchStatus::WaitingInput);
     let asking = waiting.steps[0].run_id.clone().unwrap();
-    let handle = rt
-        .run_handle(&RunRef::new(&thread, asking.clone()))
-        .await
-        .unwrap();
+    let handle = rt.run_handle(&RunRef::new(&thread, asking.clone()));
     let Outcome::Interrupted(asks) = handle.wait().await.unwrap().outcome else {
         panic!("the approval is asked")
     };
@@ -276,10 +277,10 @@ async fn an_approval_beside_a_delegate(store: Arc<dyn Store>, approve_first: boo
 }
 
 async fn both(store: Arc<dyn Store>) {
-    the_plan_goes_on_after_the_sub_agent(store.clone()).await;
+    Box::pin(the_plan_goes_on_after_the_sub_agent(store.clone())).await;
     a_stop_of_the_plan_stops_the_sub_agent(store.clone()).await;
-    an_approval_beside_a_delegate(store.clone(), true).await;
-    an_approval_beside_a_delegate(store, false).await;
+    Box::pin(an_approval_beside_a_delegate(store.clone(), true)).await;
+    Box::pin(an_approval_beside_a_delegate(store, false)).await;
 }
 
 #[tokio::test]

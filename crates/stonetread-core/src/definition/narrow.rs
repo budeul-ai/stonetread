@@ -21,6 +21,12 @@ impl Toolset for Narrowed {
     fn name(&self) -> &str {
         self.inner.name()
     }
+    fn selected_members(&self) -> Option<BTreeSet<String>> {
+        self.members
+            .as_ref()
+            .map(|members| members.union(&self.additional).cloned().collect())
+            .or_else(|| self.inner.selected_members())
+    }
     fn account(&self) -> Option<&str> {
         self.inner.account()
     }

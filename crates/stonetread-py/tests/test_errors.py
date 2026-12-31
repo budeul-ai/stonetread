@@ -12,9 +12,9 @@ import pytest
 
 import stonetread
 from stonetread import (
+    agui,
+    WorkerSettings,
     Agent,
-    AgentNotFoundError,
-    AgentSetupFailedError,
     ContextAddition,
     PermissionDecision,
     MemoryStore,
@@ -28,6 +28,7 @@ from stonetread import (
     _native,
     tool,
 )
+from stonetread.errors import AgentNotFoundError, AgentSetupFailedError
 from stonetread.testing import Call, ScriptedProvider, Text
 
 
@@ -36,7 +37,7 @@ async def runtime(*script: Text | Call, **settings: Any) -> AsyncIterator[tuple[
     model = ScriptedProvider(script)
     agent = settings.pop("agent", {})
     agents = [] if "agent_resolver" in settings else [Agent("a", model="scripted", **agent)]
-    async with Runtime(store=MemoryStore(), model_providers=[model], agents=agents, flush_interval=0.001, **settings) as rt:
+    async with Runtime(store=MemoryStore(), model_providers=[model], agents=agents, worker=WorkerSettings(flush_interval=0.001), **settings) as rt:
         yield rt, model
     assert model.remaining == 0
     assert model.overdrawn == 0
@@ -55,7 +56,7 @@ def test_every_error_code_has_its_class() -> None:
     for cls in _errors.ERROR_CLASSES:
         assert issubclass(cls, StoneTreadError)
         assert cls.__bases__ == (StoneTreadError,)
-        assert getattr(stonetread, cls.__name__) is cls
+        assert getattr(stonetread.errors, cls.__name__) is cls
         assert cls.__name__.endswith("Error")
         assert cls.__name__[:-5].upper() == cls.code.replace("_", "")
 
@@ -64,7 +65,7 @@ def test_every_error_code_has_its_class() -> None:
 async def test_a_failed_run_carries_an_error_instance() -> None:
     model = ScriptedProvider([])
     async with Runtime(
-        store=MemoryStore(), model_providers=[model], agent_resolver=lambda start: "not an agent", flush_interval=0.001  # type: ignore[arg-type,return-value]
+        store=MemoryStore(), model_providers=[model], agent_resolver=lambda start: "not an agent", worker=WorkerSettings(flush_interval=0.001)  # type: ignore[arg-type,return-value]
     ) as rt:
         result = await (await rt.run("t-1", "x", messages=[Message.user("해 줘", author="user:1")])).wait()
     assert result.outcome == "failed"
@@ -80,7 +81,7 @@ async def test_agent_not_found_raised_by_a_resolver_is_agent_not_found() -> None
         raise AgentNotFoundError(start.agent)
 
     model = ScriptedProvider([])
-    async with Runtime(store=MemoryStore(), model_providers=[model], agent_resolver=resolve, flush_interval=0.001) as rt:
+    async with Runtime(store=MemoryStore(), model_providers=[model], agent_resolver=resolve, worker=WorkerSettings(flush_interval=0.001)) as rt:
         result = await (await rt.run("t-1", "instance:gone", messages=[Message.user("안녕", author="user:1")])).wait()
     assert result.outcome == "failed"
     assert isinstance(result.error, AgentNotFoundError)
@@ -93,7 +94,7 @@ async def test_another_exception_in_a_resolver_exposes_its_type_and_logs_its_tra
         raise KeyError("db")
 
     model = ScriptedProvider([])
-    async with Runtime(store=MemoryStore(), model_providers=[model], agent_resolver=resolve, flush_interval=0.001) as rt:
+    async with Runtime(store=MemoryStore(), model_providers=[model], agent_resolver=resolve, worker=WorkerSettings(flush_interval=0.001)) as rt:
         result = await (await rt.run("t-1", "a", messages=[Message.user("안녕", author="user:1")])).wait()
     assert isinstance(result.error, AgentSetupFailedError)
     assert "KeyError raised in the hook" in result.error.message
@@ -108,7 +109,7 @@ async def test_an_exception_in_a_context_source_is_agent_setup_failed() -> None:
 
     model = ScriptedProvider([])
     agent = Agent("a", model="scripted", context_sources=[before_run])
-    async with Runtime(store=MemoryStore(), model_providers=[model], agents=[agent], flush_interval=0.001) as rt:
+    async with Runtime(store=MemoryStore(), model_providers=[model], agents=[agent], worker=WorkerSettings(flush_interval=0.001)) as rt:
         result = await ask(rt)
     assert isinstance(result.error, AgentSetupFailedError)
     assert "ConnectionError raised in the hook" in result.error.message
@@ -232,7 +233,7 @@ async def test_receive_with_metadata_that_contains_itself_is_a_type_error_and_th
     body = {"threadId": "t-1", "runId": "r-1", "messages": [{"id": "m-1", "role": "user", "content": "x", "metadata": looped()}]}
     async with runtime(Text("끝")) as (rt, _):
         with pytest.raises(TypeError) as caught:
-            await rt.receive("t-1", body, by="user:1")
+            await agui.receive(rt, "t-1", body, by="user:1")
         assert str(caught.value) == "request['messages'][0]['metadata'][0]: the value contains itself, so it is not JSON"
         result = await ask(rt)
     assert result.text == "끝"
@@ -246,7 +247,7 @@ async def test_a_context_source_returning_a_value_that_contains_itself_is_agent_
 
     model = ScriptedProvider([])
     agent = Agent("a", model="scripted", context_sources=[before_run])
-    async with Runtime(store=MemoryStore(), model_providers=[model], agents=[agent], flush_interval=0.001) as rt:
+    async with Runtime(store=MemoryStore(), model_providers=[model], agents=[agent], worker=WorkerSettings(flush_interval=0.001)) as rt:
         result = await ask(rt)
     assert isinstance(result.error, AgentSetupFailedError)
     assert "TypeError: Message.metadata['loop'][0]: the value contains itself" in result.error.message
@@ -260,11 +261,11 @@ async def test_a_skill_loader_that_fails_fails_a_run_that_picked_the_skill() -> 
     skill = stonetread.Skill("notes", "회의록 쓰는 법", load=load)
     model = ScriptedProvider([])
     agent = Agent("a", model="scripted", skills=[skill])
-    async with Runtime(store=MemoryStore(), model_providers=[model], agents=[agent], flush_interval=0.001) as rt:
+    async with Runtime(store=MemoryStore(), model_providers=[model], agents=[agent], worker=WorkerSettings(flush_interval=0.001)) as rt:
         run = await rt.run("t-1", "a", messages=[Message.user("/notes", author="user:1")], skills=["notes"])
         result = await run.wait()
     assert result.outcome == "failed"
-    assert isinstance(result.error, stonetread.SkillNotFoundError)
+    assert isinstance(result.error, stonetread.errors.SkillNotFoundError)
     assert "ConnectionError raised in the hook" in result.error.message
     assert "the skills table is down" not in result.error.message
     assert model.requests == []
@@ -272,11 +273,11 @@ async def test_a_skill_loader_that_fails_fails_a_run_that_picked_the_skill() -> 
 
 def test_qwen_cloud_without_a_key_is_model_failed(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("QWEN_API_KEY", raising=False)
-    with pytest.raises(stonetread.ModelFailedError, match="QWEN_API_KEY"):
+    with pytest.raises(stonetread.errors.ModelFailedError, match="QWEN_API_KEY"):
         stonetread.qwen_cloud()
 
 
 def test_openai_without_a_key_is_model_failed(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
-    with pytest.raises(stonetread.ModelFailedError, match="OPENAI_API_KEY"):
+    with pytest.raises(stonetread.errors.ModelFailedError, match="OPENAI_API_KEY"):
         stonetread.openai()

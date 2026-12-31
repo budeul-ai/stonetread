@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.4.5
+
+**Breaking patch release for Rust and Python.** Cargo requirements such as `stonetread = "0.4"` can resolve to this version on a fresh build or lockfile update. Projects using the old API should pin `stonetread = "=0.4.4"` in Cargo or `stonetread==0.4.4` in Python until they follow the [migration guide](docs/development/upgrade-0.4.5.md).
+
+- Replace `AgentUses` with `AgentResources`. Inspect declarations separately from resolved resources. A missing toolset, an explicit empty selection and all tools are distinct.
+- Register implementations once. Defaults belong to the agent and conditional members to Skills. Host restrictions on Skill-only implementations still apply.
+- Apply the runtime resource policy to fixed, sourced and custom-resolved agents. Keep authorization before SDK-managed provider calls and check changed resources.
+- Attach a Run handle synchronously from its reference. A reattached handle has no submission status. Read current state or progress with the original requester. Rust and Python no longer read the run twice to reconnect and check progress.
+- Pass the message or instruction and options directly on `TaskRequest`. Use the `agui` module for transport operations. Configure optional worker settings and execution limits together.
+- Import specialized APIs explicitly and inject the writable definition store only at publication sites.
+- Validate agent definitions without starting a worker. Supply a batch of trusted candidate references to check the declared delegates without an extra lookup per candidate.
+- Use typed catalog inventory and read complete default and per-Skill tool requirements from a checked draft. Listing requirements does not activate a Skill or grant access.
+- Use `AgentValidator.check` for draft checks. Python now supports candidate batches and immutable installs through the same native code.
+- Allow a published conversation role to select a registered `background_agent`. A separate host policy authorizes model-initiated work. Reattach through an authorized task thread and inspect the durable origin after restart.
+- Share immutable application data during a single assembly attempt. The host still checks live authority before model and tool calls and disclosure.
+- `AgentStore::install` checks immutable deployment keys before creating missing definitions, with bounded head reads on MySQL. Identical batches can be retried after a partial write.
+- No database migration is required.
+
 ## 0.4.4
 
 - Removed the standalone `stonetread-admin` console for Rust and Python. Hosts can build their editors with the existing catalog, validation and `AgentStore` APIs.

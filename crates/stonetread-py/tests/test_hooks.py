@@ -11,9 +11,10 @@ from typing import Any
 import pytest
 
 from stonetread import (
+    agui,
+    WorkerSettings,
     Agent,
     Answer,
-    AnswerNotAllowedError,
     PermissionDecision,
     MemoryStore,
     Message,
@@ -23,6 +24,7 @@ from stonetread import (
     ToolContext,
     tool,
 )
+from stonetread.errors import AnswerNotAllowedError
 from stonetread.testing import Call, ScriptedProvider, Text
 
 PERMISSION_NOT_CHECKED = "the permission for this call could not be checked"
@@ -48,7 +50,7 @@ async def runtime(*script: Text | Call, **settings: Any) -> AsyncIterator[tuple[
     model = ScriptedProvider(script)
     runs: list[str] = []
     agent = Agent("assistant", model="scripted", tools=tools(runs))
-    async with Runtime(store=MemoryStore(), model_providers=[model], agents=[agent], flush_interval=0.001, **settings) as rt:
+    async with Runtime(store=MemoryStore(), model_providers=[model], agents=[agent], worker=WorkerSettings(flush_interval=0.001), **settings) as rt:
         yield rt, model, runs
     assert model.remaining == 0
     assert model.overdrawn == 0
@@ -132,7 +134,7 @@ async def test_may_answer_that_fails_is_a_refusal(result: str) -> None:
         ask_ = (await ask(rt)).interrupts[0]
         with pytest.raises(AnswerNotAllowedError):
             await rt.answer("t-1", [Answer.approve(ask_.id)], by="user:1")
-        assert len((await rt.snapshot("t-1"))["pendingQuestions"]) == 1
+        assert len((await agui.snapshot(rt, "t-1"))["pendingQuestions"]) == 1
 
 
 @pytest.mark.asyncio
@@ -148,7 +150,7 @@ async def test_a_gate_that_never_returns_does_not_hold_a_stop() -> None:
     model.script("a", [Call("send", {})]).script("next", [Text("다음 에이전트")])
     runs: list[str] = []
     agents = [Agent("assistant", model="scripted:a", tools=tools(runs)), Agent("next", model="scripted:next")]
-    async with Runtime(store=MemoryStore(), model_providers=[model], agents=agents, gate=stuck, flush_interval=0.001) as rt:
+    async with Runtime(store=MemoryStore(), model_providers=[model], agents=agents, gate=stuck, worker=WorkerSettings(flush_interval=0.001)) as rt:
         run = await rt.run("t-1", "assistant", messages=[Message.user("보내 줘", author="user:1")])
         await asyncio.wait_for(entered.wait(), 5)
         await rt.cancel_thread("t-1")

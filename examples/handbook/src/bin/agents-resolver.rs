@@ -1,5 +1,4 @@
-use stonetread::prelude::*;
-use stonetread::testing::ScriptedProvider;
+use stonetread::{AgentResolver, prelude::*, testing::ScriptedProvider};
 
 struct Writers;
 
@@ -26,8 +25,7 @@ async fn main() -> stonetread::Result<()> {
         .agent_resolver(Writers)
         .build()
         .await?;
-    let request =
-        RunRequest::new("meeting-42", "writer").message(Message::user("배포 담당자는 지영이야."));
+    let request = RunRequest::new("meeting-42", "writer").message("배포 담당자는 지영이야.");
     let result = runtime.run(request).await?.wait().await?;
     assert_eq!(result.outcome, Outcome::Succeeded);
     assert!(
@@ -37,7 +35,7 @@ async fn main() -> stonetread::Result<()> {
     );
     println!("{}", result.text());
 
-    let unknown = RunRequest::new("meeting-42", "unknown").message(Message::user("누구지?"));
+    let unknown = RunRequest::new("meeting-42", "unknown").message("누구지?");
     let result = runtime.run(unknown).await?.wait().await?;
     assert!(
         matches!(result.outcome, Outcome::Failed(ref e) if e.code() == ErrorCode::AgentNotFound)

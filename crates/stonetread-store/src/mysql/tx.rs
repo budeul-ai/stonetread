@@ -1071,8 +1071,10 @@ impl Tx {
             // C1: the picked run continues the asking run; the carrying run waits for nothing
             // (storage.md "다른 run 뒤에 시작하는 run", O5).
             sqlx::query(
-                "UPDATE st_runs SET continues_run_id = ?, starts_after_run_id = NULL WHERE id = ?",
+                "UPDATE st_runs SET request = IF(?, JSON_REMOVE(request, '$.source'), request), \
+                 continues_run_id = ?, starts_after_run_id = NULL WHERE id = ?",
             )
+            .bind(queued.run.continues.as_ref() != Some(&asking.run.run_id))
             .bind(asking.id)
             .bind(queued.id)
             .execute(&mut *self.conn)
@@ -1127,6 +1129,7 @@ impl Tx {
             lease_handed_over: false,
             request: stonetread_core::StoredRunRequest {
                 client_tools: None,
+                task_roots: std::collections::BTreeMap::new(),
                 ..asking.run.request.clone()
             },
             ..asking.run.clone()

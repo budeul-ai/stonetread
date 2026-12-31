@@ -227,12 +227,19 @@ pub async fn b2_an_answer_to_a_posted_question_is_read_at_the_next_step(h: &Harn
 /// B2: a queued run of the same agent and requester is merged into the running run at the
 /// start of a step. Check group 13 (merged run).
 pub async fn b2_a_queued_run_of_the_same_requester_is_merged(h: &Harness) {
-    let mut writer = with_call(h).await;
+    let mut first = new_run("t-1", "r-1", AGENT, Some(KIM));
+    first.messages.push(said("m-1", "첫 글").author(KIM));
+    h.store.request_run(first, &quiet).await.unwrap();
+    let mut writer = start(h, "t-1", "r-1").await;
+    writer.prepare(&*h.store, Vec::new()).await;
+    writer.call(&*h.store, "a-1", &["call-1"]).await;
+    assert!(run(h, "t-1", "r-1").await.request.source.is_some());
     let mut more = new_run("t-1", "r-2", AGENT, Some(KIM));
     more.messages.push(said("m-2", "하나 더"));
     h.store.request_run(more, &quiet).await.unwrap();
     let step = writer.begin_step(&*h.store, 2, true).await;
 
+    assert!(run(h, "t-1", "r-1").await.request.source.is_none());
     assert_eq!(step.merged, ["r-2"]);
     let merged = run(h, "t-1", "r-2").await;
     assert_eq!(merged.status, RunStatus::Merged);

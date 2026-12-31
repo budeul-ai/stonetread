@@ -125,7 +125,11 @@ impl Pods {
         let mut started = Vec::new();
         for index in 0..engines {
             let settings = stonetread_engine::EngineSettings {
-                worker_name: format!("pod-{index}"),
+                worker: stonetread_engine::WorkerSettings {
+                    name: format!("pod-{index}"),
+                    ..stonetread_engine::WorkerSettings::default()
+                },
+
                 ..stonetread_engine::EngineSettings::default()
             };
             let mut builder = Engine::builder()

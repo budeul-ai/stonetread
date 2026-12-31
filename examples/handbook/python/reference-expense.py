@@ -38,7 +38,7 @@ async def main() -> None:
         [question] = first.interrupts
         assert question.message == "120,000 KRW 비용을 등록할까요?"
         assert ledger == []
-        resumed = await runtime.answer(run, [Answer.approve(question.id)], by="user:sam")
+        resumed = await run.answer([Answer.approve(question.id)], by="user:sam")
         result = await resumed.wait()
         assert ledger == [(120000, "KRW")]
         assert result.text == "비용을 등록했습니다."

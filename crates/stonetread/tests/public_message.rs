@@ -5,6 +5,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
 };
+use stonetread::{ErrorCode, StoredMessage, output::MAX_OUTPUT_PAGE_SCAN};
 use stonetread::{
     Store,
     event::EventPlan,

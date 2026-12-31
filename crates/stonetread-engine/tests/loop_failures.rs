@@ -1316,7 +1316,7 @@ async fn a_tools_cancel_fires_when_the_run_is_lost_here() {
 async fn tools_are_cancelled_at_the_shutdown_deadline_not_at_the_release() {
     let shut_down = |tool: stonetread_core::Tool, model: &ScriptedProvider| {
         Setup::new(2)
-            .settings(|settings| settings.shutdown_timeout = Duration::from_millis(200))
+            .settings(|settings| settings.worker.shutdown_timeout = Duration::from_millis(200))
             .agents(one_agent(model, agent("a").tool(tool).build().unwrap()))
             .memory()
     };
@@ -1968,7 +1968,7 @@ async fn a_stuck_gate_at_the_shutdown_deadline_hands_the_run_over() {
         .then_call("ping", json!({}))
         .then_text("끝");
     let h = Setup::new(2)
-        .settings(|settings| settings.shutdown_timeout = Duration::from_millis(200))
+        .settings(|settings| settings.worker.shutdown_timeout = Duration::from_millis(200))
         .agents(
             Parts::new(&model)
                 .agent(agent("a").tool(ping).build().unwrap())

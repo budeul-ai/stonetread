@@ -49,10 +49,10 @@ if state.final_message is not None:
 
 | 필요한 동작 | 사용할 API |
 | --- | --- |
-| 같은 요청자가 보낸 추가 입력을 합쳐 처리 | `run`, `respond` 또는 `accept_agui` |
+| 같은 요청자가 보낸 추가 입력을 합쳐 처리 | `run`, `respond` 또는 `agui::accept` |
 | 앞 실행이 끝나면 실패·개별 취소 후에도 다음 작업 허용 | `RunRequest::starts_after` 또는 Python `starts_after=` |
 | 검색이 성공해야 요약을 시작 | `DispatchPlan`의 `then_on_success` |
-| 화면에서 여러 메시지와 질문 답변을 한 번에 접수 | `dispatch_agui` |
+| 화면에서 여러 메시지와 질문 답변을 한 번에 접수 | `agui::dispatch` |
 
 `receive` 직후 앱을 중단하고 같은 입력을 다시 보내면 새 메시지는 0건이다. 별도 `run`을 아직 호출하지 않았다면 복구할 예약도 없다. 또한 일반 큐는 [같은 요청자의 여러 예약을 합칠 수 있다](scheduling.md#선행-run과-시작-순서). 서로 다른 Run ID를 지정해도 먼저 지정한 선행 조건이 달라질 수 있다. 계획은 이 두 경우를 처리한다.
 
@@ -75,12 +75,14 @@ if state.final_message is not None:
 
 ## AG-UI와 외부 채널
 
-`dispatch_agui`는 화면의 전체 이력을 받아도 저장소가 새로 접수한 일반 메시지에만 계획을 만든다. `[m1, m2]` 뒤에 `[m2, m3]`가 오면 `m3`만 새로 예약한다. 질문 답변과 도구 결과는 원래 Run에 이어진다. 새 일반 메시지에 계획이 빠져 있으면 해당 요청 전체를 롤백한다. 반환하는 목록에는 새 계획의 핸들만 들어 있다.
+`agui::dispatch`는 화면의 전체 이력을 받아도 저장소가 새로 접수한 일반 메시지에만 계획을 만든다. `[m1, m2]` 뒤에 `[m2, m3]`가 오면 `m3`만 새로 예약한다. 질문 답변과 도구 결과는 원래 Run에 이어진다. 새 일반 메시지에 계획이 빠져 있으면 해당 요청 전체를 롤백한다. 반환하는 목록에는 새 계획의 핸들만 들어 있다.
 
 **Rust**
 
 ```rust
-let jobs = rt.dispatch_agui(&thread, &request, &me, |message, _tools| {
+use stonetread::agui;
+
+let jobs = agui::dispatch(&rt, &thread, &request, &me, |message, _tools| {
     let plan = DispatchPlan::start("search");
     if message.text().contains("요약") {
         plan.then_on_success("summary")
@@ -93,19 +95,21 @@ let jobs = rt.dispatch_agui(&thread, &request, &me, |message, _tools| {
 **Python**
 
 ```python
-jobs = await rt.dispatch_agui(
-    thread, request, by="user:sam",
+from stonetread import agui
+
+jobs = await agui.dispatch(
+    rt, thread, request, by="user:sam",
     plans={"m3": DispatchPlan.start("search").then_on_success("summary")},
 )
 ```
 
-Rust의 라우팅 함수는 트랜잭션 밖에서 후보별로 동작한다. 이력도 후보에 포함될 수 있으므로 부수 효과를 두지 않는다. `client_tools`는 가장 최근에 추가한 단계에만 적용한다. `dispatch_for_run`으로 Observer가 실행의 소속을 확인하면 같은 작업을 두 번 예약하는 일을 피할 수 있다. [Deskhand 서버](../../examples/deskhand/src/server.rs)
+Rust의 라우팅 함수는 트랜잭션 밖에서 후보별로 동작한다. 이력도 후보에 포함될 수 있으므로 부수 효과를 두지 않는다. `client_tools`는 가장 최근에 추가한 단계에만 적용한다. `run.dispatch()`로 Observer가 실행의 소속을 확인하면 같은 작업을 두 번 예약하는 일을 피할 수 있다. [Deskhand 서버](../../examples/deskhand/src/server.rs)
 
 일반 `dispatch`에 같은 키로 작성자 ID·본문·메타데이터·계획을 바꿔 다시 제출하면 거절한다. AG-UI 이력은 기존 메시지 ID를 건너뛴다. 둘 다 새 작업을 의도할 때는 새 ID가 필요하다. 외부 전달은 [공개 출력과 최종 답변](runtime.md#공개-출력과-최종-답변)을 구분한다.
 
 ## 대기 중인 입력과 답변 순서
 
-`dispatch`와 `dispatch_agui`는 계획에 지정된 메시지를 기준으로 모델 요청을 구성한다. 대화에 A, B, C가 연달아 접수되고 A의 답이 뒤늦게 저장되면 각 요청은 아래 순서로 읽힌다.
+`dispatch`와 `agui::dispatch`는 계획에 지정된 메시지를 기준으로 모델 요청을 구성한다. 대화에 A, B, C가 연달아 접수되고 A의 답이 뒤늦게 저장되면 각 요청은 아래 순서로 읽힌다.
 
 | 실행 | 모델이 읽는 순서 |
 | --- | --- |
@@ -133,9 +137,9 @@ Rust의 라우팅 함수는 트랜잭션 밖에서 후보별로 동작한다. �
 | --- | --- | --- |
 | 0명 | `append` | 메시지만 저장하고 모델 호출 없이 HTTP 요청의 시작·종료를 반환한다. |
 | 1명 | `respond_run` | 브라우저의 `runId` 아래에서 응답과 승인 질문을 받는다. |
-| 여러 명 | `dispatch` 또는 `dispatch_agui`와 `subscribe` | 메시지 ID로 계획을 찾고 응답 순서, 발신자 표시, HTTP 요청 단위의 종료와 취소를 조합한다. |
+| 여러 명 | `dispatch` 또는 `agui::dispatch`와 `subscribe` | 메시지 ID로 계획을 찾고 응답 순서, 발신자 표시, HTTP 요청 단위의 종료와 취소를 조합한다. |
 
-`dispatch_agui`의 계획 누락은 오류다. “대화만 저장”을 누락된 계획으로 표현하면 라우팅 오류가 정상 처리로 보일 수 있다. 또 대화 전체 구독에는 동시에 시작된 다른 사람의 실행도 포함될 수 있다. 한 요청의 응답을 구성하려면 저장된 실행 소속을 알아야 한다.
+`agui::dispatch`의 계획 누락은 오류다. “대화만 저장”을 누락된 계획으로 표현하면 라우팅 오류가 정상 처리로 보일 수 있다. 또 대화 전체 구독에는 동시에 시작된 다른 사람의 실행도 포함될 수 있다. 한 요청의 응답을 구성하려면 저장된 실행 소속을 알아야 한다.
 
 ### 제안하는 입출력
 
@@ -155,4 +159,4 @@ respond_routed(thread, request, authenticated_author, route)
 
 ### 구현 전 확인할 동작
 
-두 발화자가 같은 대화에서 동시에 요청한 경우, 0명·1명·여러 명이 섞인 배치, 접수 직후 통신 단절, 다른 워커의 인계, 첫 실행이 승인 대기 중인 계획, 늦게 도착한 중단 요청을 검증한다. 현재의 `dispatch_agui` 누락 검사와 `respond_run` 재전송 규칙은 보존한다. 저장 구조 변경과 동시 실행 순서는 별도 검토가 필요하다.
+두 발화자가 같은 대화에서 동시에 요청한 경우, 0명·1명·여러 명이 섞인 배치, 접수 직후 통신 단절, 다른 워커의 인계, 첫 실행이 승인 대기 중인 계획, 늦게 도착한 중단 요청을 검증한다. 현재의 `agui::dispatch` 누락 검사와 `respond_run` 재전송 규칙은 보존한다. 저장 구조 변경과 동시 실행 순서는 별도 검토가 필요하다.

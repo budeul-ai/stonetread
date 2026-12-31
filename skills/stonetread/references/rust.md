@@ -2,11 +2,13 @@
 
 Use the public `stonetread` crate. `use stonetread::prelude::*;` brings in `Agent`, `Runtime`, `Approval`, `#[tool]` and `#[toolset]`. Import `stonetread::testing::ScriptedProvider` separately. The core, engine, store and macro crates are transitive dependencies.
 
+The prelude also brings in the traits `AgentSource`, `AgentStore` and `Store` for reading and publishing definitions, plus `Outcome` and `TaskStatus` for checking results. Use `stonetread::store::MysqlStore` for durable storage, `stonetread::jobs::{job, Jobs}` for scheduling, `stonetread::agui` for HTTP streaming, and `stonetread::callbacks` for callback adapters. `WorkerSettings` and `ExecutionLimits` are in the prelude. The `telemetry`, `mcp` and `openai-responses` features enable their respective integrations.
+
 ## Run the offline example
 
-Use Rust 1.100 or newer for the 0.4 SDK. Start a fresh binary with `cargo new note-agent` and `cd note-agent`. Copy [approval.rs](../assets/approval.rs) to `src/main.rs`. Use a scratch project for an existing application so its entrypoint stays intact.
+Use Rust 1.100 or newer for the 0.4.5 SDK. Start a fresh binary with `cargo new note-agent` and `cd note-agent`. Copy [approval.rs](../assets/approval.rs) to `src/main.rs`. Use a scratch project for an existing application so its entrypoint stays intact.
 
-Run `cargo add stonetread@0.4 --no-default-features`. With a local checkout use `cargo add stonetread --path /path/to/stonetread/crates/stonetread --no-default-features`. Point the path at the SDK crate directory.
+Run `cargo add stonetread@0.4.5 --no-default-features`. With a local checkout use `cargo add stonetread --path /path/to/stonetread/crates/stonetread --no-default-features`. Point the path at the SDK crate directory.
 
 ```sh
 cargo add tokio@1 --features macros,rt-multi-thread

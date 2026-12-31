@@ -1,8 +1,7 @@
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::json;
-use stonetread::prelude::*;
-use stonetread::testing::ScriptedProvider;
+use stonetread::{prelude::*, testing::ScriptedProvider};
 
 fn default_limit() -> u8 {
     2
@@ -50,8 +49,7 @@ async fn main() -> stonetread::Result<()> {
         )
         .build()
         .await?;
-    let request = RunRequest::new("rooms", "office")
-        .message(Message::user("6명이 쓸 수 있는 회의실을 찾아 줘."));
+    let request = RunRequest::new("rooms", "office").message("6명이 쓸 수 있는 회의실을 찾아 줘.");
     let result = rt.run(request).await?.wait().await?;
     let requests = model.requests();
     assert!(

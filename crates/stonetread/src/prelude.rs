@@ -1,54 +1,16 @@
-//! Common APIs for building agents and running them from Rust applications.
+//! Everyday building, tools, collaboration, runs and definition storage.
 //!
-//! Not here: `Result` and `Error`, which would shadow the standard ones under a glob (write
-//! `stonetread::Result`); `json!` (import `serde_json::json`); `stonetread::tools`,
-//! `stonetread::agui`, `stonetread::testing` and `stonetread::mcp`, which are named as modules.
+//! Import optional features from their modules, for example
+//! `stonetread::definition::AgentValidator` or `stonetread::jobs::Jobs`.
+//! Use `stonetread::Result` and `stonetread::Error` explicitly.
 
-#[cfg(feature = "openai-responses")]
-pub use crate::openai_responses;
+pub use crate::callbacks::BoxFuture;
+pub use crate::definition::{AgentSource, AgentStore, MemoryAgents};
 pub use crate::{
-    AcceptedMessage, Agent, AgentKey, AgentResolver, AguiRunOptions, Answer, Approval, Author,
-    CallOrigin, ClientToolResult, Compaction, ContextAddition, ContextError, ContextPolicy,
-    ContextSource, Data, ErrorCode, ExecutionScope, ExternalMessage, FinishedRun, GateDecision,
-    GateError, Gemini, Grant, GrantQuery, Input, Instruction, Interrupt, MemoryStore, Message,
-    MessageId, ModelSpec, NewGrant, ObserverError, Outcome, OutputSpeed, PendingQuestion,
-    PermissionDecision, PermissionInfo, PermissionMode, PermissionSource, Question, QuestionId,
-    QuestionKind, Received, RecentRuns, Remember, RememberInfo, ResolveError, RunHandle, RunId,
-    RunObserver, RunProgress, RunRef, RunRequest, RunResult, RunSnapshot, RunStart, RunStatus,
-    RunTextCursor, RunTextEvent, RunTextStream, Runtime, Skill, SkillToolset, StoredMessage,
-    Subagent, SubagentContext, SubagentRun, Subscribe, Subscription, SummaryPolicy, ThreadId,
-    ThreadSnapshot, Tool, ToolCall, ToolCallId, ToolConnection, ToolContext, ToolEffect, ToolError,
-    ToolEvent, ToolGroup, ToolInvocation, ToolInvocationSnapshot, ToolMember, ToolResult,
-    ToolTarget, ToolsetPolicy, gemini, load_skills_from_dir, openai, qwen_cloud, shutdown_signal,
-    tool, toolset,
+    Agent, AgentCatalog, AgentKey, AgentResources, AgentSpec, Answer, Approval, Author,
+    Collaboration, Data, ErrorCode, ExecutionLimits, Input, MemoryStore, Message, Outcome,
+    PermissionDecision, QuestionKind, ResolveError, RunHandle, RunId, RunRef, RunRequest,
+    RunResult, RunStart, RunStatus, Runtime, Skill, Store, Subagent, TaskHandle, TaskRequest,
+    TaskStatus, ThreadId, Tool, ToolCallStatus, ToolContext, ToolEffect, ToolError, ToolResult,
+    ToolsetPolicy, ToolsetSelection, WorkerSettings, gemini, openai, qwen_cloud, tool, toolset,
 };
-pub use crate::{
-    AgentCatalog, AgentCatalogBuilder, AgentDir, AgentLayer, AgentRead, AgentRevision, AgentSource,
-    AgentSpec, AgentSpecError, AgentStore, AgentUses, CandidateRef, CheckedAgent, MemoryAgents,
-    RunDefinition, RunDefinitionRead, StoredAgent, ToolsetRequest,
-};
-pub use crate::{
-    Collaboration, TaskAction, TaskDecision, TaskEvent, TaskGraph, TaskHandle, TaskInputKey,
-    TaskInputObservation, TaskInputReceipt, TaskInputStatus, TaskNode, TaskObservation,
-    TaskOptions, TaskPlan, TaskSnapshot, TaskSource, TaskStatus, TaskToolOutcome, TaskWatch,
-    TeamLink, ToolOutcomeReason,
-};
-pub use crate::{
-    DispatchHandle, DispatchPlan, DispatchSnapshot, DispatchStatus, DispatchStep, StepStatus,
-};
-pub use crate::{FinishedTask, TaskObserver, WaitingTask};
-pub use crate::{
-    JobContext, JobError, JobId, JobQueue, JobResult, JobState, JobStatus, Jobs, MemoryJobs, job,
-};
-pub use crate::{
-    MAX_OUTPUT_PAGE_SCAN, MessageCursor, MessagePage, OutputCursor, OutputMessage, OutputPage,
-};
-#[cfg(feature = "mysql")]
-pub use crate::{MysqlAgents, MysqlJobs, MysqlStore};
-pub use crate::{RunKind, RunUsage, TaskUsage, ThreadUsage};
-pub use crate::{
-    RunRelations, RunToolOutcome, ToolAdmission, ToolAttempt, ToolDispatch, ToolResultRef,
-    VerifiedToolResult,
-};
-pub use crate::{agent_resolver_fn, context_source_fn, run_observer_fn};
-pub use futures::future::BoxFuture;

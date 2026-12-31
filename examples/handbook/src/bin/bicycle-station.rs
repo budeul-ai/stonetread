@@ -6,7 +6,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
 };
-use stonetread::{AllowedBy, prelude::*, testing::ScriptedProvider};
+use stonetread::{AllowedBy, ToolTarget, prelude::*, testing::ScriptedProvider};
 
 async fn example() -> anyhow::Result<()> {
     let rider = Author::user("rider");

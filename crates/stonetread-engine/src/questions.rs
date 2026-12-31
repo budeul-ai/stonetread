@@ -137,8 +137,8 @@ impl Questions {
             translator,
             may_answer,
             visibility,
-            client_tool_timeout: settings.client_tool_timeout,
-            hook_timeout: settings.hook_timeout,
+            client_tool_timeout: settings.limits.client_tool_timeout,
+            hook_timeout: settings.limits.hook_timeout,
             stop_observers,
         }
     }

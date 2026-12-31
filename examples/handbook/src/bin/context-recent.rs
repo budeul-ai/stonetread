@@ -1,5 +1,4 @@
-use stonetread::prelude::*;
-use stonetread::testing::ScriptedProvider;
+use stonetread::{Instruction, RecentRuns, prelude::*, testing::ScriptedProvider};
 
 #[tokio::main]
 async fn main() -> stonetread::Result<()> {
@@ -24,7 +23,7 @@ async fn main() -> stonetread::Result<()> {
         ("meeting-41", "오늘 예산을 확정합니다."),
         ("meeting-42", "지난 회의의 결론은?"),
     ] {
-        let request = RunRequest::new(thread, "writer").message(Message::user(prompt));
+        let request = RunRequest::new(thread, "writer").message(prompt);
         let result = runtime.run(request).await?.wait().await?;
         assert_eq!(result.outcome, Outcome::Succeeded);
     }

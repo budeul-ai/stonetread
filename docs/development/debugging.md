@@ -23,4 +23,4 @@
 엔진 단계별로 최대 20초를 기다리고, 실행이 완료된 뒤 구독이 5초 안에 닫히는지 확인한다.
 병렬 실행에서만 느려지면 같은 전용 DB에서
 `cargo test --locked -p stonetread-agui --test subagents -- --test-threads=1`과 병렬 실행을 비교한다.
-엔진의 `flush_interval`은 취소 요청 조회 주기이기도 하므로 대기 중인 실행이 많으면 이 조회 횟수도 함께 확인한다.
+엔진의 `worker.flush_interval`은 취소 요청 조회 주기이기도 하므로 대기 중인 실행이 많으면 이 조회 횟수도 함께 확인한다.

@@ -8,18 +8,9 @@ import uvicorn
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict
-from stonetread import (
-    AgentAlreadyExistsError,
-    AgentNotFoundError,
-    AgentRevisionConflictError,
-    AgentSpec,
-    AgentSpecError,
-    AgentCatalog,
-    MemoryStore,
-    Message,
-    Runtime,
-    StoneTreadError,
-)
+from stonetread import AgentSpec, AgentCatalog, MemoryStore, Message, Runtime, StoneTreadError
+from stonetread.definition import AgentSpecError
+from stonetread.errors import AgentAlreadyExistsError, AgentNotFoundError, AgentRevisionConflictError
 from stonetread.testing import ScriptedProvider, Text
 
 
@@ -29,6 +20,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     agents = store.agents()
     model = ScriptedProvider()
     catalog = AgentCatalog(models={"local": ("scripted", "demo")})
+    # This demo editor may select only registered local aliases.
+    app.state.models = frozenset(catalog.inventory()["models"]).intersection({"local"})
     async with Runtime(
         store=store,
         agent_source=agents,
@@ -38,6 +31,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         agent_policy=lambda start, uses: start.requested_by == "user:editor",
     ) as runtime:
         app.state.runtime = runtime
+        app.state.validator = await runtime.validator()
         app.state.agents = agents
         app.state.model = model
         yield
@@ -81,14 +75,16 @@ async def parse(request: Request) -> AgentSpec:
     spec = AgentSpec.from_json(bytes(raw))
     if not all(c.isascii() and (c.isalnum() or c in "-_") for c in spec.key):
         raise HTTPException(403)
-    if spec.uses()["model"] != "local" or spec.uses()["subagents"]:
+    declared = spec.declared_resources()
+    alias = declared["model"]
+    if not isinstance(alias, str) or alias not in request.app.state.models or declared["subagents"]:
         raise HTTPException(403)
     return spec
 
 
 @app.post("/agents", status_code=201)
 async def create(request: Request):
-    checked = await app.state.runtime.check_agent(await parse(request))
+    checked = await app.state.validator.check(await parse(request))
     return (await app.state.agents.create(checked, by="user:editor")).to_dict()
 
 
@@ -105,7 +101,7 @@ async def update(key: str, request: Request):
     spec = await parse(request)
     if spec.key != key:
         raise HTTPException(422, "Agent key mismatch")
-    checked = await app.state.runtime.check_agent(spec)
+    checked = await app.state.validator.check(spec)
     return (
         await app.state.agents.update(checked, expected=version(request), by="user:editor")
     ).to_dict()

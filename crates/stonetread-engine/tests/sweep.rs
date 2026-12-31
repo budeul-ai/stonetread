@@ -21,7 +21,7 @@ async fn held(h: &Harness, pod: usize, t: &ExecutionScope, agent: &str) -> (RunH
     let hold = Hold::new();
     h.body.script(agent, vec![Act::Hold(hold.clone())]);
     let handle = h.pods[pod].engine.run(ask(t, agent)).await.unwrap();
-    if handle.status == RunStatus::Queued {
+    if handle.status == Some(RunStatus::Queued) {
         // The place of a run that just ended there is freed after its finish is in the store.
         h.pods[pod]
             .sweep_until("the held run to start", || async { hold.was_entered() })
@@ -66,13 +66,13 @@ fn expiring(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_sweep_starts_a_run_that_could_not_start_when_it_was_asked_for() {
     let h = Setup::new(2)
-        .engine_settings(0, |settings| settings.max_concurrent_runs = 1)
+        .engine_settings(0, |settings| settings.worker.max_concurrent_runs = 1)
         .memory()
         .await;
     let (_busy, hold) = held(&h, 0, &thread("t0"), "y").await;
     let t = thread("t");
     let queued = h.a().engine.run(ask(&t, "a")).await.unwrap();
-    assert_eq!(queued.status, RunStatus::Queued);
+    assert_eq!(queued.status, Some(RunStatus::Queued));
     h.b().tick_sweep().await;
     h.wait_status(&queued.run_ref(), RunStatus::Succeeded).await;
     assert!(h.b().store.calls_of("start_run").iter().any(|call| call.ok));
@@ -82,7 +82,7 @@ async fn the_sweep_starts_a_run_that_could_not_start_when_it_was_asked_for() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn startable_runs_put_a_carrying_run_first() {
     let h = Setup::new(2)
-        .engine_settings(0, |settings| settings.max_concurrent_runs = 1)
+        .engine_settings(0, |settings| settings.worker.max_concurrent_runs = 1)
         .memory()
         .await;
     let t = thread("t");
@@ -109,7 +109,7 @@ async fn startable_runs_put_a_carrying_run_first() {
         .unwrap();
     assert_eq!(
         (plain.status, carrying.status),
-        (RunStatus::Queued, RunStatus::Queued)
+        (Some(RunStatus::Queued), Some(RunStatus::Queued))
     );
     h.b().tick_sweep().await;
     carry_hold.entered().await;
@@ -270,7 +270,7 @@ async fn a_cancelled_reader_is_not_replaced() {
         )
         .await
         .unwrap();
-    assert_eq!(reader.status, RunStatus::Queued);
+    assert_eq!(reader.status, Some(RunStatus::Queued));
     h.a().engine.cancel(&reader.run_ref()).await.unwrap();
     z_hold.release();
     h.wait_status(&z.run_ref(), RunStatus::Succeeded).await;
@@ -308,7 +308,7 @@ async fn only_a_succeeded_finish_queues_a_reader() {
 #[tokio::test]
 async fn a_stalled_start_scan_does_not_block_expiry_or_the_observer_round() {
     let h = Setup::new(1)
-        .settings(|s| s.store_write_timeout = Duration::from_millis(50))
+        .settings(|s| s.worker.store_write_timeout = Duration::from_millis(50))
         .memory()
         .await;
     let t = thread("t");
@@ -340,7 +340,7 @@ async fn a_stalled_start_scan_does_not_block_expiry_or_the_observer_round() {
 #[tokio::test]
 async fn stalled_scans_leave_the_next_sweep_free_to_retry() {
     let h = Setup::new(1)
-        .settings(|s| s.store_write_timeout = Duration::from_millis(30))
+        .settings(|s| s.worker.store_write_timeout = Duration::from_millis(30))
         .memory()
         .await;
     let store = &h.a().store;
@@ -537,7 +537,7 @@ async fn the_sweep_prunes_events_older_than_a_day() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_sweep_on_two_engines_starts_takes_over_and_expires_once_each() {
     let Some(h) = Setup::new(3)
-        .engine_settings(0, |settings| settings.max_concurrent_runs = 1)
+        .engine_settings(0, |settings| settings.worker.max_concurrent_runs = 1)
         .on(Backend::Mysql)
         .await
     else {
@@ -567,7 +567,7 @@ async fn a_sweep_on_two_engines_starts_takes_over_and_expires_once_each() {
     let t = thread("t");
     h.body.script("a", vec![end(RunStatus::Succeeded)]);
     let queued = h.a().engine.run(ask(&t, "a")).await.unwrap();
-    assert_eq!(queued.status, RunStatus::Queued);
+    assert_eq!(queued.status, Some(RunStatus::Queued));
     h.a().kill();
     h.advance(Duration::from_secs(17));
     tokio::join!(h.pods[1].tick_sweep(), h.pods[2].tick_sweep());

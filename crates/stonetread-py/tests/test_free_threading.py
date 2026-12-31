@@ -12,7 +12,7 @@ from typing import Any
 
 import pytest
 
-from stonetread import Agent, MemoryStore, Message, Runtime, ToolContext, _native, tool
+from stonetread import Agent, MemoryStore, Message, Runtime, ToolContext, _native, tool, WorkerSettings
 from stonetread.testing import Call, ScriptedProvider, Text
 
 
@@ -182,7 +182,7 @@ async def test_reused_agent_reads_its_runtime_context_in_every_callback(dynamic:
     def make() -> Runtime:
         model = ScriptedProvider([Call("plain", {}), Call("coro", {}), Call("read_skill", {"name": "notes"}), Text("done")])
         return Runtime(store=MemoryStore(), model_providers=[model], agents=[] if dynamic else [agent],
-                       agent_resolver=resolve if dynamic else None, handle_signals=False, flush_interval=0.001)
+                       agent_resolver=resolve if dynamic else None, handle_signals=False, worker=WorkerSettings(flush_interval=0.001))
 
     left, right = make(), make()
     request.set("left")
@@ -230,7 +230,7 @@ async def test_shutdown_releases_application_objects_while_runtime_and_handle_su
         return Runtime(store=MemoryStore(), model_providers=[ScriptedProvider([Call("work", {}), Text("done")])],
                        agents=[Agent("a", model="scripted", tools=[work])], gate=app.gate, may_answer=app.may_answer,
                        data={"payload": data}, observers={"app": app.finished}, handle_signals=False,
-                       flush_interval=0.001), [weakref.ref(x) for x in [app, data, retained]]
+                       worker=WorkerSettings(flush_interval=0.001)), [weakref.ref(x) for x in [app, data, retained]]
 
     rt, refs = make()
     async with rt:

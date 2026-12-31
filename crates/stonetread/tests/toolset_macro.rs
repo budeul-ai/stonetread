@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use serde_json::json;
 use stonetread::prelude::*;
 use stonetread::testing::tool_context;
+use stonetread::{PermissionMode, PermissionSource, Remember, ToolTarget, ToolsetPolicy};
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
 struct Query {

@@ -6,11 +6,18 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
+use stonetread::agui;
 use stonetread::prelude::*;
 use stonetread::testing::{Pause, Reply, ScriptedProvider, tool_context};
 use stonetread::{
     AllowedBy, IntoStore, Store, Toolset, ToolsetCall, ToolsetCallError, ToolsetListing,
     ToolsetOutput, ToolsetTool,
+};
+use stonetread::{
+    GrantQuery, NewGrant, Outcome, QuestionKind, Remember, TaskStatus, ToolAttempt, ToolInvocation,
+    ToolTarget,
+    dispatch::{DispatchPlan, DispatchStatus},
+    task::TaskEvent,
 };
 use stonetread_store::testing::TestDatabase;
 
@@ -72,7 +79,10 @@ fn runtime(
         .store(store)
         .agent(agent)
         .model_provider(script.clone())
-        .flush_interval(Duration::from_millis(3))
+        .worker(stonetread::WorkerSettings {
+            flush_interval: Duration::from_millis(3),
+            ..stonetread::WorkerSettings::default()
+        })
 }
 
 fn request(thread: &ThreadId) -> RunRequest {
@@ -225,7 +235,10 @@ async fn inspection_does_not_renew_a_grant_or_outlive_a_cancelled_dispatch() -> 
     let rt = Runtime::builder()
         .store(MemoryStore::new())
         .agent(Agent::builder("desk").tool_only().tool(tool).build()?)
-        .flush_interval(Duration::from_millis(3))
+        .worker(stonetread::WorkerSettings {
+            flush_interval: Duration::from_millis(3),
+            ..stonetread::WorkerSettings::default()
+        })
         .build()
         .await?;
     let grant = rt
@@ -249,7 +262,7 @@ async fn inspection_does_not_renew_a_grant_or_outlive_a_cancelled_dispatch() -> 
         (AllowedBy::Grant, Some(grant.id))
     );
     assert!(cx.recheck_grant().await.is_err());
-    rt.cancel(&run.run_ref()).await?;
+    run.cancel().await?;
     tokio::time::timeout(Duration::from_secs(8), cx.cancelled()).await?;
     assert!(
         cx.inspect_attempt(NAME, &json!({}))
@@ -394,7 +407,13 @@ async fn check_turns(store: impl IntoStore) -> anyhow::Result<()> {
     let rt = runtime(store, &model, lead).agent(desk).build().await?;
     let thread = ThreadId::generate();
     let task = rt
-        .start_task(&thread, "lead", &owner(), "station", "Open")
+        .start_task(TaskRequest::new(
+            &thread,
+            "lead",
+            &owner(),
+            "station",
+            "Open",
+        ))
         .await?;
     tokio::time::timeout(Duration::from_secs(10), pause.entered()).await?;
     let child = rt
@@ -486,7 +505,7 @@ async fn late_reply(store: impl IntoStore) -> anyhow::Result<()> {
             .await?;
         assert_eq!(dispatch.wait().await?.status, DispatchStatus::Succeeded);
     }
-    let questions = rt.snapshot(&thread).await?.pending_questions;
+    let questions = agui::snapshot(&rt, &thread).await?.pending_questions;
     assert_eq!(questions.len(), 1);
     assert!(!questions[0].blocking);
     let reader = rt

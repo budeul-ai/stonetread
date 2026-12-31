@@ -70,8 +70,14 @@ async def main():
     )
     async with runtime(model) as rt:
         answer = st.Answer.approve(question.id, remember="thread")
-        resumed = await rt.answer("room", [answer], by=by)
+        attached = rt.run_handle(run.run_ref)
+        assert attached.status is None
+        resumed = await attached.answer([answer], by=by)
         assert (await resumed.wait()).text == "saved"
+        view = await attached.progress(by=by)
+        assert isinstance(view, st.RunProgress) and view.origin == run.run_ref
+        assert view.current.run_ref == resumed.run_ref and view.current.status == "succeeded"
+        assert view.usage.input_tokens > 0
         assert saved == ["spring"]
         reused = await rt.run("room", "writer", requested_by=by)
         assert (await reused.wait()).text == "reused"
@@ -80,7 +86,7 @@ async def main():
         assert not await rt.grants()
         run = await rt.run("room", "writer", requested_by=by)
         [again] = (await run.wait()).interrupts
-        rejected = await rt.answer(run, [st.Answer.reject(again.id)], by=by)
+        rejected = await run.answer([st.Answer.reject(again.id)], by=by)
         assert (await rejected.wait()).text == "declined"
         assert saved == ["spring", "spring"]
     model.assert_done()

@@ -169,7 +169,12 @@ async fn start_all(live: &mut Live, execs: Vec<Exec>) -> Result<Vec<Exec>, Exit>
 /// those that end without one (and running again what they start).
 pub(super) async fn run_calls(live: &mut Live, execs: Vec<Exec>) -> Result<(), Exit> {
     let mut waiting = std::collections::VecDeque::from(execs);
-    let limit = live.owned.settings.max_parallel_tools.unwrap_or(usize::MAX);
+    let limit = live
+        .owned
+        .settings
+        .limits
+        .max_parallel_tools
+        .unwrap_or(usize::MAX);
     while !waiting.is_empty() {
         // Ordered tools read activity state left by earlier calls. Do not start the next
         // one until both the preceding result and its snapshot have committed.
@@ -411,7 +416,7 @@ fn spawn_call(
     exec: Option<&Exec>,
     call: impl std::future::Future<Output = Ran> + Send + 'static,
 ) -> tokio::task::JoinHandle<Ran> {
-    let timeout = live.owned.settings.tool_timeout;
+    let timeout = live.owned.settings.limits.tool_timeout;
     let task = crate::run_loop::RUN_DATA.scope(live.parts.data.clone(), async move {
         if let Some(timeout) = timeout {
             tokio::time::timeout(timeout, call)

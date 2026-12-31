@@ -3,16 +3,13 @@
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
-use std::time::Duration;
 
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use stonetread_agui::{EventTailer, Subscriptions, TailerSettings, Translator, Waking};
 #[cfg(feature = "testing")]
 use stonetread_core::ClockOffset;
-use stonetread_core::limits::{
-    check_duration, check_lease_owner, check_observer_name, check_provider_name,
-};
+use stonetread_core::limits::{check_observer_name, check_provider_name};
 use stonetread_core::{
     Agent, AgentResolver, Answer, AppGateFn, Author, ContextPolicy, DataMap, Error, GateError,
     IntoStore, MayAnswerFn, ModelProvider, OutputSpeed, PendingQuestion, Result, Store, ToolCall,
@@ -30,11 +27,13 @@ use crate::runtime::{Inner, Runtime};
 #[must_use]
 pub struct RuntimeBuilder {
     definitions: crate::definition::Config,
+    agent_policy: Option<Arc<stonetread_core::agent::AgentPolicyFn>>,
     store: Option<Arc<dyn Store>>,
     providers: Vec<Arc<dyn ModelProvider>>,
     agents: Vec<Agent>,
     task_leads: Vec<(stonetread_core::AgentKey, stonetread_core::Collaboration)>,
     task_lead_policy: Option<Arc<TaskLeadPolicyFn>>,
+    background_task_policy: Option<Arc<stonetread_engine::BackgroundTaskPolicyFn>>,
     resolver: Option<Arc<dyn AgentResolver>>,
     tool_only_resolver: bool,
     observers: Vec<(String, Arc<dyn RunObserver>)>,
@@ -90,11 +89,13 @@ impl RuntimeBuilder {
     pub(crate) fn new() -> Self {
         Self {
             definitions: crate::definition::Config::default(),
+            agent_policy: None,
             store: None,
             providers: Vec::new(),
             agents: Vec::new(),
             task_leads: Vec::new(),
             task_lead_policy: None,
+            background_task_policy: None,
             resolver: None,
             tool_only_resolver: false,
             observers: Vec::new(),
@@ -157,7 +158,7 @@ impl RuntimeBuilder {
     }
 
     /// Opt in to independent tasks for keys discovered after startup. Called on
-    /// each explicit task submission, including retries, for keys not registered
+    /// each explicit submission and authorized background operation for keys not registered
     /// by [`Self::agent`] or [`Self::task_lead`]. Requires an agent source or resolver.
     ///
     /// Authenticate the requester before submitting. Return `Ok(Some(limits))`
@@ -178,6 +179,29 @@ impl RuntimeBuilder {
         self
     }
 
+    /// Authorize the four background commands issued by a conversation model.
+    /// This callback must be read-only and repeatable. A start is checked again
+    /// before admission. Deny with `Ok(None)`. The host supplies a stable
+    /// request ID, effective lead, private instruction and permitted options.
+    /// Resolver-backed leads also need [`Self::task_lead_policy`] or [`Self::task_lead`].
+    /// Recheck current access at execution, approval and dispatch.
+    pub fn background_task_policy<F, Fut>(mut self, policy: F) -> Self
+    where
+        F: Fn(crate::task::BackgroundRequest) -> Fut + Send + Sync + 'static,
+        Fut: Future<
+                Output = std::result::Result<
+                    Option<crate::task::BackgroundDecision>,
+                    crate::ResolveError,
+                >,
+            > + Send
+            + 'static,
+    {
+        let policy: Arc<stonetread_engine::BackgroundTaskPolicyFn> =
+            Arc::new(move |request| policy(request).boxed());
+        self.definitions.duplicate |= self.background_task_policy.replace(policy).is_some();
+        self
+    }
+
     /// Register implementations available to published definitions.
     pub fn catalog(mut self, catalog: crate::AgentCatalog) -> Self {
         self.definitions.duplicate |= self.definitions.catalog.replace(catalog).is_some();
@@ -185,16 +209,16 @@ impl RuntimeBuilder {
     }
 
     /// Resolve non-static agents just before execution, including recovery.
-    pub fn agent_source(mut self, source: impl crate::AgentSource) -> Self {
+    pub fn agent_source(mut self, source: impl crate::definition::AgentSource) -> Self {
         self.definitions.duplicate |= self.definitions.source.replace(Arc::new(source)).is_some();
         self
     }
 
     /// Add application-owned settings after the stored definition is authorized.
-    pub fn agent_layer<F, Fut>(mut self, f: F) -> Self
+    pub fn source_layer<F, Fut>(mut self, f: F) -> Self
     where
-        F: Fn(crate::RunStart, crate::StoredAgent) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = std::result::Result<crate::AgentLayer, crate::ResolveError>>
+        F: Fn(crate::RunStart, crate::definition::StoredAgent) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = std::result::Result<crate::definition::AgentLayer, crate::ResolveError>>
             + Send
             + 'static,
     {
@@ -206,15 +230,18 @@ impl RuntimeBuilder {
         self
     }
 
-    /// Check access before opening connections. Re-check any additions made by a layer.
+    /// Check fixed, sourced and custom-resolved agents before execution, on each attempt.
+    /// Source-based assembly also checks before connecting dynamic providers and
+    /// rechecks changes to resources or connections. A custom resolver must guard
+    /// its own I/O before returning. Explicit tool invocations have no model.
+    /// Per-call authorization and approval still apply.
     pub fn agent_policy<F, Fut>(mut self, f: F) -> Self
     where
-        F: Fn(crate::RunStart, crate::AgentUses) -> Fut + Send + Sync + 'static,
+        F: Fn(crate::RunStart, crate::AgentResources) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = std::result::Result<(), crate::ResolveError>> + Send + 'static,
     {
         self.definitions.duplicate |= self
-            .definitions
-            .authorize
+            .agent_policy
             .replace(Arc::new(move |s, a| f(s, a).boxed()))
             .is_some();
         self
@@ -276,7 +303,8 @@ impl RuntimeBuilder {
     /// ```no_run
     /// use std::future::ready;
     /// use stonetread::prelude::*;
-    ///
+    /// use stonetread::ToolCall;
+    ///     ///
     /// // 3. an `async fn` item.
     /// async fn app_gate(call: ToolCall, cx: ToolContext) -> PermissionDecision {
     ///     match cx.requested_by() {
@@ -284,7 +312,7 @@ impl RuntimeBuilder {
     ///         _ => PermissionDecision::deny("not for this run"),
     ///     }
     /// }
-    ///
+    ///     ///
     /// # fn example() {
     /// // 1. a sync closure: it decides at once and returns a ready future.
     /// let first = Runtime::builder()
@@ -329,7 +357,8 @@ impl RuntimeBuilder {
     /// ```no_run
     /// use std::future::ready;
     /// use stonetread::prelude::*;
-    ///
+    /// use stonetread::{PendingQuestion, Remember};
+    ///     ///
     /// // 3. an `async fn` item.
     /// async fn may_answer(question: PendingQuestion, answer: Answer, by: Author) -> bool {
     ///     match (&question.account_owner, answer.remember) {
@@ -338,7 +367,7 @@ impl RuntimeBuilder {
     ///         (None, _) => question.requested_by.as_ref() == Some(&by),
     ///     }
     /// }
-    ///
+    ///     ///
     /// # fn example() {
     /// // 1. a sync closure: it decides at once and returns a ready future.
     /// let first = Runtime::builder().may_answer(|_question, _answer, by| ready(by.id() == "user:2"));
@@ -387,73 +416,15 @@ impl RuntimeBuilder {
         self
     }
 
-    /// How long a lease lasts; it is renewed every third of it. Default 15 s.
-    pub fn lease_duration(mut self, d: Duration) -> Self {
-        self.settings.lease_duration = d;
+    /// Replace the worker's tuning as a group. Omit for the defaults.
+    pub fn worker(mut self, worker: crate::WorkerSettings) -> Self {
+        self.settings.worker = worker;
         self
     }
 
-    /// The write cycle, and how often threads with a run are read for subscribers. Default
-    /// 100 ms.
-    pub fn flush_interval(mut self, d: Duration) -> Self {
-        self.settings.flush_interval = d;
-        self
-    }
-
-    /// The name written as the lease owner. Default: `worker-` and 12 hex digits of a UUID v7.
-    pub fn worker_name(mut self, name: impl Into<String>) -> Self {
-        self.settings.worker_name = name.into();
-        self
-    }
-
-    /// Deadline for each attempt of a fenced store write. Default 15 seconds.
-    pub fn store_write_timeout(mut self, timeout: Duration) -> Self {
-        self.settings.store_write_timeout = timeout;
-        self
-    }
-
-    /// Retry the same fenced operation within this period after its first transient store error.
-    /// Waits start at 50, 200, and 800 ms and then stay at 800 ms. The default is three retries.
-    pub fn store_retry_for(mut self, duration: Duration) -> Self {
-        self.settings.store_retry_for = Some(duration);
-        self
-    }
-
-    /// Deadline for an application hook. An already running blocking callback can outlive it.
-    pub fn hook_timeout(mut self, timeout: Duration) -> Self {
-        self.settings.hook_timeout = Some(timeout);
-        self
-    }
-
-    /// Deadline for a dispatched tool; a timed-out external effect can have an unknown outcome.
-    pub fn tool_timeout(mut self, timeout: Duration) -> Self {
-        self.settings.tool_timeout = Some(timeout);
-        self
-    }
-
-    /// Limit the number of tools dispatched concurrently in one step.
-    pub fn max_parallel_tools(mut self, limit: usize) -> Self {
-        self.settings.max_parallel_tools = Some(limit);
-        self
-    }
-
-    /// Maximum admitted model calls across the root run and every continuation, including compactions.
-    pub fn operation_max_model_calls(mut self, count: u32) -> Self {
-        self.settings.operation_max_model_calls = Some(count);
-        self
-    }
-
-    /// Skip additional model calls once reported or estimated usage reaches this many tokens.
-    /// The final dispatched request can take usage past the limit.
-    pub fn operation_max_tokens(mut self, tokens: u64) -> Self {
-        self.settings.operation_max_tokens = Some(tokens);
-        self
-    }
-
-    /// Limit cumulative time the operation's runs spend running. Time queued or waiting for
-    /// a human or client between runs is excluded. Lease recovery within a running run counts.
-    pub fn operation_timeout(mut self, active_time: Duration) -> Self {
-        self.settings.operation_timeout = Some(active_time);
+    /// Replace the execution limits. An omitted optional budget is unbounded.
+    pub fn limits(mut self, limits: crate::ExecutionLimits) -> Self {
+        self.settings.limits = limits;
         self
     }
 
@@ -461,65 +432,6 @@ impl RuntimeBuilder {
     /// Configure the name during the rollout that removes the observer.
     pub fn retire_observer(mut self, name: impl Into<String>) -> Self {
         self.settings.retired_observers.push(name.into());
-        self
-    }
-
-    /// How many runs this process runs at once. Default 64.
-    pub fn max_concurrent_runs(mut self, n: u32) -> Self {
-        self.settings.max_concurrent_runs = n;
-        self
-    }
-
-    /// How many failed attempts a run may have before it fails with `TOO_MANY_ATTEMPTS` (and a
-    /// `RUN_ERROR` goes out). Default 5; at least 1. Only failures count: a lease that lapsed
-    /// (the process holding the run died or froze) and a body that panicked. A run handed over
-    /// gracefully, by `shutdown()` or a dropped Runtime, is not counted (api.md, the table of
-    /// settings).
-    pub fn max_attempts(mut self, n: u32) -> Self {
-        self.settings.max_attempts = n;
-        self
-    }
-
-    /// How long a client tool's result is waited for. Default 60 s.
-    pub fn client_tool_timeout(mut self, d: Duration) -> Self {
-        self.settings.client_tool_timeout = d;
-        self
-    }
-
-    /// How long a sub-agent's task may take when its `Subagent` sets no `timeout`: then the
-    /// `delegate_task` call expires and the parent goes on without the result. Default 30 min; from 1 s
-    /// to 24 h (`INVALID_ARGUMENT` at `build()` otherwise).
-    pub fn subagent_timeout(mut self, d: Duration) -> Self {
-        self.settings.subagent_timeout = d;
-        self
-    }
-
-    /// How many `delegate_task` calls one step may park; the calls past it fail with a sentence the
-    /// model reads. Default 8; from 1 to 64 (`INVALID_ARGUMENT` at `build()` otherwise).
-    pub fn max_subagents_per_step(mut self, n: usize) -> Self {
-        self.settings.max_subagents_per_step = n;
-        self
-    }
-
-    /// How long `shutdown` waits for the runs to save their next step. Default 20 s.
-    pub fn shutdown_timeout(mut self, d: Duration) -> Self {
-        self.settings.shutdown_timeout = d;
-        self
-    }
-
-    /// How long a failing observer is retried. A delivery that fails is tried
-    /// again after 1, 2, 4,.. seconds, at most 5 minutes apart; a failed attempt for a run
-    /// that finished longer ago than this gives the observer up for that run, with one `ERROR`
-    /// line. Default 24 h; more than zero and at most 366 days (`INVALID_ARGUMENT` at
-    /// `build()` otherwise).
-    pub fn observer_retry_for(mut self, d: Duration) -> Self {
-        self.settings.observer_retry_for = d;
-        self
-    }
-
-    /// When a question that does not say when it expires expires. Default: never.
-    pub fn question_timeout(mut self, d: Duration) -> Self {
-        self.settings.question_timeout = Some(d);
         self
     }
 
@@ -540,19 +452,48 @@ impl RuntimeBuilder {
         self
     }
 
-    async fn prepare_definitions(&mut self) -> Result<Option<Arc<crate::definition::Definitions>>> {
-        let config = std::mem::take(&mut self.definitions);
-        let models = self.providers.iter().cloned().fold(
+    /// Prepare a reusable draft validator without a store or background workers.
+    ///
+    /// Register the same catalog, providers, static agents, data and permission
+    /// requirements used in production. An optional agent source is checked at
+    /// setup just as in [`Self::build`]. Validation never calls the execution
+    /// policy, layer, toolset providers or model stream.
+    pub async fn build_validator(mut self) -> Result<crate::definition::AgentValidator> {
+        self.settings.limits.validate()?;
+        self.check_providers()?;
+        let models = self.definition_models();
+        stonetread_engine::EngineBuilder::validate_static_agents(
+            &self.agents,
+            &models,
+            &self.data,
+            self.settings.require_declared_permissions,
+            &self.policy,
+        )?;
+        self.prepare_definitions(models)
+            .await?
+            .map(crate::definition::AgentValidator)
+            .ok_or_else(|| Error::invalid_argument("configure catalog or agent_source first"))
+    }
+
+    fn definition_models(&self) -> stonetread_core::ModelRegistry {
+        self.providers.iter().cloned().fold(
             stonetread_core::ModelRegistry::new(),
             stonetread_core::ModelRegistry::provider,
-        );
+        )
+    }
+
+    async fn prepare_definitions(
+        &mut self,
+        models: stonetread_core::ModelRegistry,
+    ) -> Result<Option<Arc<crate::definition::Definitions>>> {
+        let config = std::mem::take(&mut self.definitions);
         crate::definition::Definitions::setup(
             config,
             models,
             &self.agents,
             self.data.clone(),
             self.settings.require_declared_permissions,
-            self.settings.hook_timeout,
+            self.settings.limits.hook_timeout,
             self.resolver.is_some(),
         )
         .await
@@ -562,13 +503,15 @@ impl RuntimeBuilder {
     /// `INVALID_ARGUMENT` names the setting that is wrong; nothing is left running then.
     pub async fn build(mut self) -> Result<Runtime> {
         // 1. The store, then the store's limits, before anything starts (core part C-4).
-        let Some(store) = self.store.clone() else {
-            return Err(Error::invalid_argument(
-                "a store is required: give the builder `.store(MysqlStore::connect(&url).await?)` or `.store(MemoryStore::new())`",
-            ));
-        };
-        self.check_limits()?;
-        let definitions = Box::pin(self.prepare_definitions()).await?;
+        let store = self.store.take().ok_or_else(|| Error::invalid_argument(
+            "a store is required: give the builder `.store(MysqlStore::connect(&url).await?)` or `.store(MemoryStore::new())`",
+        ))?;
+        self.settings.validate()?;
+        self.check_providers()?;
+        for (name, _) in &self.observers {
+            check_observer_name(name).map_err(|error| setting("observer", &error))?;
+        }
+        let definitions = Box::pin(self.prepare_definitions(self.definition_models())).await?;
         let resolver = self.resolver.or_else(|| {
             definitions
                 .as_ref()
@@ -577,8 +520,9 @@ impl RuntimeBuilder {
         });
         // 2. The tailer. Never a struct literal of `TailerSettings`: its `testing` field would
         // break one as soon as the feature is unified on.
+        let flush_interval = self.settings.worker.flush_interval;
         #[cfg_attr(not(feature = "testing"), allow(unused_mut))]
-        let mut tailer_settings = TailerSettings::new(self.settings.flush_interval);
+        let mut tailer_settings = TailerSettings::new(flush_interval);
         #[cfg(feature = "testing")]
         {
             tailer_settings.manual = self.manual;
@@ -593,12 +537,13 @@ impl RuntimeBuilder {
         let cell = RuntimeCell::new();
 
         // 5. The engine.
-        let flush_interval = self.settings.flush_interval;
         let mut engine = Engine::builder()
             .delegated_approvals(self.delegated_approvals)
             .store(waking)
             .translator(Arc::new(Translator::new()))
             .settings(self.settings)
+            .agent_policy(self.agent_policy)
+            .background_task_policy(self.background_task_policy)
             .data(self.data)
             .context_policy(self.policy)
             .output_speed(self.speed);
@@ -670,9 +615,7 @@ impl RuntimeBuilder {
         Ok(Runtime::from_inner(inner))
     }
 
-    /// What the store could not hold later is refused here, naming the builder setting
-    /// (review of `MysqlStore` M-3 to M-6).
-    fn check_limits(&self) -> Result<()> {
+    fn check_providers(&self) -> Result<()> {
         let mut names = Vec::new();
         for provider in &self.providers {
             check_provider_name(provider.name())
@@ -686,17 +629,6 @@ impl RuntimeBuilder {
                 )));
             }
             names.push(provider.name());
-        }
-        check_lease_owner(&self.settings.worker_name)
-            .map_err(|error| setting("worker_name", &error))?;
-        for (name, _) in &self.observers {
-            check_observer_name(name).map_err(|error| setting("observer", &error))?;
-        }
-        check_duration("lease_duration", self.settings.lease_duration)?;
-        check_duration("client_tool_timeout", self.settings.client_tool_timeout)?;
-        check_duration("observer_retry_for", self.settings.observer_retry_for)?;
-        if let Some(question_timeout) = self.settings.question_timeout {
-            check_duration("question_timeout", question_timeout)?;
         }
         Ok(())
     }

@@ -555,7 +555,7 @@ async fn skill_toolset_opens_on_the_next_step_only_for_the_skill_read() {
         Parts::new(&model).agent(
             agent("a")
                 .tool(tools::counting("always").0)
-                .skill_toolsets([
+                .skills([
                     SkillToolset::new(skill)
                         .tool(archive)
                         .toolset(remote.clone()),
@@ -624,7 +624,7 @@ async fn a_bound_tool_still_requires_approval_and_resumes_with_the_skill_active(
         1,
         Parts::new(&model).agent(
             agent("a")
-                .skill_toolset(SkillToolset::new(notes()).tool(mail))
+                .skill(SkillToolset::new(notes()).tool(mail))
                 .build()
                 .unwrap(),
         ),
@@ -680,7 +680,7 @@ async fn a_takeover_recovers_committed_reads_and_pins_the_original_binding(backe
     let second_set = TestToolset::new("mail", vec![toolset_tool("send", &[])]).account("second");
     let resolver = TestResolver::with(vec![
         agent("a")
-            .skill_toolset(
+            .skill(
                 SkillToolset::new(notes())
                     .tools([archive.clone(), moved.clone()])
                     .toolset(first_set.clone()),
@@ -699,7 +699,7 @@ async fn a_takeover_recovers_committed_reads_and_pins_the_original_binding(backe
     resolver.set(vec![
         agent("a")
             .tool(moved)
-            .skill_toolset(
+            .skill(
                 SkillToolset::new(notes())
                     .tool(archive)
                     .toolset(second_set.clone()),
@@ -735,7 +735,7 @@ async fn picked_and_preloaded_skill_tools_are_visible_on_the_first_request() {
         .build()
         .preload();
     let agent = agent("a")
-        .skill_toolsets([
+        .skills([
             picked,
             SkillToolset::new(pinned).tool(tools::counting("home").0),
         ])
@@ -798,7 +798,7 @@ async fn an_approved_tool_revalidates_the_entire_skill_binding_on_continuation()
             if next && change == "new-local" {
                 binding = binding.tool(tools::counting("new_tool").0);
             }
-            agent("a").skill_toolset(binding).build().unwrap()
+            agent("a").skill(binding).build().unwrap()
         };
         let model = ScriptedProvider::new()
             .then_call("read_skill", json!({"name":"notes"}))
@@ -880,9 +880,12 @@ async fn each_skill_activates_its_own_subset_of_a_shared_pool() {
         Parts::new(&model).agent(
             agent("a")
                 .skills([lookup, booking])
-                .skill_tool(shared)
-                .skill_tool(tools::counting("unused_local").0)
-                .skill_toolset_source(calendar.clone())
+                .tool(shared)
+                .skill_only("room_code")
+                .tool(tools::counting("unused_local").0)
+                .skill_only("unused_local")
+                .toolset(calendar.clone())
+                .skill_only("calendar")
                 .build()
                 .unwrap(),
         ),
@@ -940,8 +943,10 @@ async fn approved_shared_tool_needs_one_unchanged_previously_active_owner() {
             agent("a")
                 .skill(lookup)
                 .skill(booking)
-                .skill_tool(mail.clone())
-                .skill_toolset_source(kb)
+                .tool(mail.clone())
+                .skill_only("send_mail")
+                .toolset(kb)
+                .skill_only("kb")
                 .build()
                 .unwrap()
         };
@@ -1005,8 +1010,10 @@ async fn changed_lazy_read_after_takeover_cannot_activate_a_pinned_static_skill(
         };
         agent("a")
             .skills([lookup, selecting("booking", &["shared"])])
-            .skill_tool(shared.clone())
-            .skill_tool(tools::counting("lookup_only").0)
+            .tool(shared.clone())
+            .skill_only("shared")
+            .tool(tools::counting("lookup_only").0)
+            .skill_only("lookup_only")
             .build()
             .unwrap()
     };
@@ -1050,9 +1057,12 @@ async fn a_named_skill_reference_pins_local_or_remote_origin_across_takeover() {
         let make = |is_remote| {
             let builder = agent("a").skill(selecting("lookup", &["calendar__look"]).preload());
             if is_remote {
-                builder.skill_toolset_source(remote.clone())
+                builder.toolset(remote.clone()).skill_only("calendar")
             } else {
-                builder.skill_tool(local.clone()).toolset(same_set.clone())
+                builder
+                    .tool(local.clone())
+                    .skill_only("calendar__look")
+                    .toolset(same_set.clone())
             }
             .build()
             .unwrap()
@@ -1094,8 +1104,10 @@ async fn local_group_members_follow_skill_visibility_and_keep_their_local_bindin
     };
     let a = agent("a")
         .tool(search.clone())
-        .skill_tool(close.clone())
-        .skill_tool(unused.clone())
+        .tool(close.clone())
+        .skill_only("issues__close")
+        .tool(unused.clone())
+        .skill_only("issues__unused")
         .skill(selecting("triage", &["issues__close"]))
         .build()
         .unwrap();
@@ -1186,7 +1198,7 @@ async fn guarded_files_and_tools_wait_for_a_committed_read(backend: Backend) {
         1,
         Parts::new(&model).agent(
             agent("a")
-                .skill_toolset(SkillToolset::new(skill).tool(save))
+                .skill(SkillToolset::new(skill).tool(save))
                 .build()
                 .unwrap(),
         ),
@@ -1365,7 +1377,7 @@ async fn an_answer_cannot_authorize_a_replaced_skill_even_without_pinning() {
                             .account(if next { "b" } else { "a" }),
                     );
             }
-            agent("a").skill_toolset(binding).build().unwrap()
+            agent("a").skill(binding).build().unwrap()
         };
         let resolver = TestResolver::with(vec![make(false)]);
         let model = ScriptedProvider::new()

@@ -10,20 +10,22 @@ from typing import Any
 import pytest
 
 from stonetread import (
+    agui,
+    WorkerSettings,
     Agent,
     Answer,
     Author,
     FinishedRun,
-    InvalidArgumentError,
     MemoryStore,
     Message,
-    MysqlStore,
     RunHandle,
     RunStart,
     Runtime,
     Tool,
     qwen_cloud,
 )
+from stonetread.errors import InvalidArgumentError
+from stonetread.store import MysqlStore
 from stonetread.testing import Call, Pause, Reply, ScriptedProvider, Text, observers_delivered, run_start
 
 from app.db import Db, Instance
@@ -114,7 +116,7 @@ async def runtime(db: Db, model: ScriptedProvider, seen: Seen | None = None) -> 
         agent_resolver=Instances(db),
         observers={"feed": Feed(db), "handoff": Handoff(db), "seen": seen or Seen()},
         data={"db": db},
-        flush_interval=0.001,
+        worker=WorkerSettings(flush_interval=0.001),
     ) as rt:
         yield rt
     assert model.remaining == 0
@@ -132,7 +134,7 @@ async def message(rt: Runtime, db: Db, text: str, by: Author) -> list[RunHandle]
 
 async def events_until_idle(rt: Runtime) -> list[dict[str, Any]]:
     async def collect() -> list[dict[str, Any]]:
-        return [dict(frame.event) async for frame in rt.subscribe(THREAD, until_idle=True)]
+        return [dict(frame.event) async for frame in agui.subscribe(rt, THREAD, until_idle=True)]
 
     return await asyncio.wait_for(collect(), 5)
 
@@ -288,7 +290,7 @@ async def test_the_run_request_stream_includes_the_run_a_handoff_started() -> No
         .script("summary", [Text("하나, 둘, 셋.")])
     )
     async with runtime(db, model) as rt:
-        frames = rt.subscribe(THREAD, beginning=True, until_idle=True)
+        frames = agui.subscribe(rt, THREAD, beginning=True, until_idle=True)
         await rt.run(THREAD, "instance:search", messages=[Message.user("@검색봇 찾아 줘", author=JIYOUNG)])
 
         async def collect() -> list[dict[str, Any]]:
@@ -319,13 +321,13 @@ async def test_starts_after_lets_the_summary_wait_for_the_search_and_its_approva
             Agent("instance:search", name="검색봇", model="scripted:search", tools=[approval_tool("publish")]),
             Agent("instance:summary", name="정리봇", model="scripted:summary"),
         ],
-        flush_interval=0.001,
+        worker=WorkerSettings(flush_interval=0.001),
     ) as rt:
         me = User("user:jiyoung", "지영")
         await multi_agent_block_5(rt, THREAD, me)
 
         async def asked() -> list[Any]:
-            return list((await rt.snapshot(THREAD))["pendingQuestions"])
+            return list((await agui.snapshot(rt, THREAD))["pendingQuestions"])
 
         await wait_until(asked)
         await asyncio.sleep(0.03)  # a few write cycles: the summary has not started
@@ -351,7 +353,7 @@ async def test_cancel_thread_stops_running_and_queued_runs() -> None:
     model = ScriptedProvider().script("search", [reply])
     seen = Seen()
     async with runtime(db, model, seen) as rt:
-        screen = rt.subscribe(THREAD, beginning=True)
+        screen = agui.subscribe(rt, THREAD, beginning=True)
         await screen.open()
         running = await rt.run(THREAD, "instance:search", messages=[Message.user("@검색봇 찾아 줘", author=JIYOUNG)])
         queued = await rt.run(THREAD, "instance:summary", requested_by=JIYOUNG)
@@ -379,7 +381,7 @@ async def test_a_message_without_a_run_reaches_another_screen_in_a_wrapping_run(
     db = await notes_thread()
     model = ScriptedProvider()
     async with runtime(db, model) as rt:
-        screen = rt.subscribe(THREAD)
+        screen = agui.subscribe(rt, THREAD)
         first = await asyncio.wait_for(anext(screen), 5)  # the join's catch-up: the screen is on
         await rt.append(THREAD, [Message.user("내일은 쉽니다", author="user:minsu")])
 
@@ -409,7 +411,7 @@ async def test_a_message_during_a_run_reaches_another_screen_as_custom_stonetrea
     async with runtime(db, model) as rt:
         running = await rt.run(THREAD, "instance:search", messages=[Message.user("@검색봇 찾아 줘", author=JIYOUNG)])
         await asyncio.wait_for(pause.entered(), 5)
-        screen = rt.subscribe(THREAD)
+        screen = agui.subscribe(rt, THREAD)
         await asyncio.wait_for(anext(screen), 5)  # the screen is on
         await rt.append(THREAD, [Message.user("저도 궁금해요", author="user:minsu")])
 

@@ -10,10 +10,12 @@ mod app;
 mod support;
 
 use std::time::Duration;
+use stonetread::agui;
 
 use serde_json::json;
 use stonetread::prelude::*;
 use stonetread::testing::{ScriptedProvider, observers_delivered};
+use stonetread::{Compaction, ContextPolicy, ErrorCode, Outcome, StoredMessage, SummaryPolicy};
 use support::{request_text, within};
 
 /// Project p1 "봄 행사", instance AA, thread A (민수, AA) and thread B (지영, 민수, AA, 검색봇).
@@ -48,7 +50,10 @@ fn builder(db: &app::Db, model: &ScriptedProvider) -> RuntimeBuilder {
         .model_provider(model.clone())
         .agent_resolver(app::Instances::new(db.clone()))
         .data(db.clone())
-        .flush_interval(Duration::from_millis(1))
+        .worker(stonetread::WorkerSettings {
+            flush_interval: Duration::from_millis(1),
+            ..stonetread::WorkerSettings::default()
+        })
 }
 
 use stonetread::RuntimeBuilder;
@@ -146,7 +151,7 @@ async fn what_a_heard_reaches_b_as_a_hidden_message() -> stonetread::Result<()> 
     assert!(texts[summary].contains("1+1을 3으로 둡니다"), "{texts:?}");
 
     let b = ThreadId::parse("t-b")?;
-    let snapshot = runtime.snapshot(&b).await?;
+    let snapshot = agui::snapshot(&runtime, &b).await?;
     assert!(
         snapshot
             .messages
@@ -331,7 +336,10 @@ async fn notices_are_given_once_per_agent() -> stonetread::Result<()> {
         .model_provider(model.clone())
         .agent(agent("x", "scripted:x"))
         .agent(agent("y", "scripted:y"))
-        .flush_interval(Duration::from_millis(1))
+        .worker(stonetread::WorkerSettings {
+            flush_interval: Duration::from_millis(1),
+            ..stonetread::WorkerSettings::default()
+        })
         .build()
         .await?;
     let thread = ThreadId::generate();

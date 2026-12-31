@@ -1,6 +1,5 @@
 use serde_json::json;
-use stonetread::prelude::*;
-use stonetread::testing::ScriptedProvider;
+use stonetread::{prelude::*, testing::ScriptedProvider};
 
 /// 예제 도시의 날씨를 반환한다.
 #[tool]

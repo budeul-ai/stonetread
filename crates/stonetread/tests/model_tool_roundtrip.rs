@@ -2,11 +2,13 @@
 mod support;
 
 use std::fmt::Write as _;
+use stonetread::agui;
 
 use axum::{Json, Router, extract::State, http::header, routing::post};
 use serde_json::{Value, json};
 use stonetread::OpenAiCompatible;
 use stonetread::prelude::*;
+use stonetread::{ErrorCode, Outcome, agui::Subscribe};
 use tokio::sync::mpsc;
 
 /// Returns the scheduled day for a synthetic issue.
@@ -120,9 +122,8 @@ async fn arguments_before_the_name_replay_in_bounded_utf8_deltas() -> anyhow::Re
         support::within("late name", run.wait()).await?.outcome,
         Outcome::Succeeded
     );
-    let mut frames = runtime
-        .subscribe(&thread, Subscribe::beginning().until_idle())
-        .await?;
+    let mut frames =
+        agui::subscribe(&runtime, &thread, Subscribe::beginning().until_idle()).await?;
     let mut replayed = String::new();
     while let Some(frame) = support::within("replay", frames.next()).await {
         if let stonetread::agui::Event::ToolCallArgs(piece) = frame?.known_event() {
@@ -208,7 +209,13 @@ async fn scheduler_addresses_are_absent_from_the_model_wire() -> anyhow::Result<
     let (runtime, server) = fixture(app).await?;
     let room = ThreadId::from("host-private-room");
     let task = runtime
-        .start_task(&room, "assistant", &Author::user("visitor"), "key", "Hi")
+        .start_task(TaskRequest::new(
+            &room,
+            "assistant",
+            &Author::user("visitor"),
+            "key",
+            "Hi",
+        ))
         .await?;
     let done = support::within("single model response", task.wait()).await?;
     assert_eq!(done.result.as_deref(), Some("ok"));

@@ -1,6 +1,5 @@
 use serde_json::json;
-use stonetread::prelude::*;
-use stonetread::testing::ScriptedProvider;
+use stonetread::{SkillToolset, prelude::*, testing::ScriptedProvider};
 
 /// 회의에서 결정한 내용을 회의록 한 줄로 만든다.
 #[tool(idempotent)]
@@ -17,7 +16,7 @@ async fn main() -> stonetread::Result<()> {
     let minutes = SkillToolset::new(skill).tool(format_decision);
     let agent = Agent::builder("office")
         .model("scripted")
-        .skill_toolset(minutes)
+        .skill(minutes)
         .build()?;
     let model = ScriptedProvider::new()
         .then_call("format_decision", json!({"decision": "금요일 배포"}))

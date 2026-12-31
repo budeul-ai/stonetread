@@ -9,7 +9,7 @@
 | 앱이 Agent 한 명에게 작업을 맡김 | `run`에 메시지를 함께 전달 | 새 메시지, 이벤트, 실행 예약 또는 기존 대기 Run에 합치기 |
 | 화면 요청에 Agent 한 명이 응답 | `respond` | 입력 전체, 이어가기, 새 일반 메시지에 대한 응답 예약. 커밋 뒤 구독을 연다. |
 | 외부 채널에서 고정 키로 한 건 접수 | `accept_message` | 메시지, 예약, 외부 키와 접수 순번의 연결. |
-| 메시지별 Agent와 순서를 미리 결정 | `dispatch` 또는 `dispatch_agui` | 접수와 전체 순서, 첫 대기 Run. 성공한 단계가 끝날 때 다음 단계의 Run이 생긴다. |
+| 메시지별 Agent와 순서를 미리 결정 | `dispatch` 또는 `agui::dispatch` | 접수와 전체 순서, 첫 대기 Run. 성공한 단계가 끝날 때 다음 단계의 Run이 생긴다. |
 | 앱이 새 메시지를 보고 여러 Agent를 선택 | `receive` 후 각 `run` | `receive`는 입력과 필요한 이어가기를 함께 처리한다. 새 일반 메시지에 대한 각 `run`은 별도 커밋이다. |
 | 대화에 기록만 추가 | `append` | 메시지를 저장한다. 일반 입력에 대한 실행은 예약하지 않는다. |
 | 대화 없이 독립 실행 | Rust `RunRequest::threadless`, Python `threadless=True` | 루트 Run ID별 실행 범위에 요청을 기록한다. 일반 대기열 병합을 적용하지 않는다. |
@@ -20,11 +20,11 @@
 
 | 시점 | 기록과 관찰 방법 |
 | --- | --- |
-| 접수 | `run`은 핸들을 반환한다. `status`는 반환 당시의 값이고 `current_status()`가 저장된 상태를 새로 읽는다. |
+| 접수 | `run`은 핸들을 반환한다. `status`는 접수 시점의 상태다. `current_status()`가 저장된 상태를 새로 읽는다. |
 | 시작 | 워커가 담당 기한과 `attempt`를 갱신하고 대화 Run이면 `RUN_STARTED`도 같은 트랜잭션에 기록한다. 준비를 마치면 AgentSnapshot과 입력 경계를 저장한다. |
 | 실행 | 모델 호출과 도구 결과를 기록한다. Store는 `attempt`와 `write_seq`를 검사한다. 워커가 바뀌어도 같은 쓰기 순번을 중복 적용하지 않는다. |
 | 종료 | 종료 상태, 이벤트, 요약, 질문, 완료 알림 행을 함께 기록한다. 다음 Run의 시작과 알림 전달은 별도다. |
-| 재조회 | `run_handle`로 다시 연다. `wait()`는 병합 대상을 따라가지만 질문으로 끝난 뒤 생긴 후속 Run이나 Observer 전달 완료까지 기다리지는 않는다. |
+| 재조회 | `run_handle`은 저장소를 읽지 않고 원 실행에 연결할 핸들을 만든다. 이 핸들의 `status`는 Rust와 Python 모두 `None`이다. 존재 여부와 상태는 `current_status()`로 확인한다. `wait()`는 병합 대상을 따라가지만 질문으로 끝난 뒤 생긴 후속 Run이나 Observer 전달 완료까지 기다리지는 않는다. |
 
 `run`을 요청한 사람이 명시되지 않으면 첫 사용자 메시지의 작성자를 사용한다. 메시지 없이 시작하고 요청자도 지정하지 않으면 요청자는 없다. 이어가는 Run은 원래 요청의 표시 이름을 물려받는다. [RunHandle](../../crates/stonetread-engine/src/handle.rs) · [이어가기 예제](../examples/multi-agent.md)
 
@@ -45,21 +45,22 @@
 
 ### Skill을 선택해 접수하기
 
-화면에서 Skill을 고르고 기존 구독을 계속 쓸 때는 `accept_agui_with`를 호출한다. 사용자 메시지, 승인 답변, Client Tool 결과, 응답 예약과 접수 기록이 한 트랜잭션에 들어간다. 예약에 실패하면 입력과 이벤트도 함께 롤백된다.
+화면에서 Skill을 고르고 기존 구독을 계속 쓸 때는 `agui::accept_with`를 호출한다. 사용자 메시지, 승인 답변, Client Tool 결과, 응답 예약과 접수 기록이 한 트랜잭션에 들어간다. 예약에 실패하면 입력과 이벤트도 함께 롤백된다.
 
 ```rust
-let options = AguiRunOptions::new()
+use stonetread::agui;
+
+let options = agui::AguiRunOptions::new()
     .skills(["brief", "formal"])
     .output_speed(OutputSpeed::Unlimited);
-let runs = runtime
-    .accept_agui_with(&thread, "lead", &request, &author, options)
+let runs = agui::accept_with(&runtime, &thread, "lead", &request, &author, options)
     .await?;
 ```
 
 - 새 일반 메시지가 있으면 선택한 Skill을 순서대로 한 번씩 적용한다. 기존 대기 Run이 요청을 흡수하면 Skill은 합치고 출력 속도는 기존 값을 유지한다. `starts_after(run_id)`도 [대기 Run의 순서 규칙](scheduling.md)을 따른다.
 - 승인 답변이나 도구 결과만 보내면 기존 실행이 이어진다. 반환값은 실제 실행을 맡은 Run ID 목록이다. 새로 예약할 일도 기존 접수 기록도 없으면 빈 목록일 수 있다.
 - 경로의 대화 ID와 본문의 `threadId`를 일치시킨다. 새 요청마다 고유한 `runId`를 주고 재전송 때는 입력 ID와 실행 옵션을 그대로 유지한다. 같은 요청에 새 메시지나 다른 옵션을 실으면 `INVALID_ARGUMENT`가 반환된다.
-- 구독도 함께 열 때는 `respond_with(&thread, "lead", &request, &author, after, options)`를 쓴다. 구독 방식은 `respond`와 같고 대화 커서를 사용하는 경우에도 요청 ID와 실행 옵션을 확인한다.
+- 구독도 함께 열 때는 `agui::respond_with(&runtime, &thread, "lead", &request, &author, after, options)`를 쓴다. 구독 방식은 `respond`와 같고 대화 커서를 사용하는 경우에도 요청 ID와 실행 옵션을 확인한다.
 
 ### 저장 순서
 
@@ -129,7 +130,7 @@ Rust와 Python의 `read_output_page`는 대화에서 커밋된 공개 assistant 
     앱의 run 요약은 끝내는 자리에서 돌므로, 끊기면 run은 끝난 대로(`succeeded`) run 요약 없이 남는다. hook에 따로
     기한을 두지는 않는다.
 - **종료 중인 워커.** 종료를 시작하면 이 워커에서는 새 run을 시작하지 않는다. 종료 절차를 진행하는 동안 접수한 요청은 Store에 남아 다른 워커가 처리할 수 있다. `shutdown()`이 끝난 뒤에는 Engine을 사용하는 호출이 `SHUT_DOWN`으로 끝난다. [종료 API](api.md#끝내기)
-- **실행 중인 작업을 정리하는 순서.** 모든 run, 팀 상태를 확인 중인 작업, 전달 중인 RunObserver가 하나의 `shutdown_timeout`(기본 20초)을 공유한다. 모델 응답 또는 도구 결과가 다음 저장 경계에 도달하면 그 지점에서 인계한다. 결과가 마지막 답·승인 질문·Client Tool 호출이라면 현재 워커가 run 종료까지 기록한다. 기한을 넘기면 대기 중인 출력을 먼저 기록하고 도구에 중지 신호를 보낸다. run 본문에 최대 500ms를 더 주고, 중지를 확인한 도구는 `cancelled`로 기록한다. 이후 남은 본문과 도구를 중단하고 마지막 쓰기를 시도한 뒤 담당을 넘긴다. Store 호출까지 지연되는 경우를 위해 정리에도 2초의 추가 기한이 있다. 정상 인계는 실패 횟수에 포함하지 않는다.
+- **실행 중인 작업을 정리하는 순서.** 모든 run, 팀 상태를 확인 중인 작업, 전달 중인 RunObserver가 하나의 `worker.shutdown_timeout`(기본 20초)을 공유한다. 모델 응답 또는 도구 결과가 다음 저장 경계에 도달하면 그 지점에서 인계한다. 결과가 마지막 답·승인 질문·Client Tool 호출이라면 현재 워커가 run 종료까지 기록한다. 기한을 넘기면 대기 중인 출력을 먼저 기록하고 도구에 중지 신호를 보낸다. run 본문에 최대 500ms를 더 주고, 중지를 확인한 도구는 `cancelled`로 기록한다. 이후 남은 본문과 도구를 중단하고 마지막 쓰기를 시도한 뒤 담당을 넘긴다. Store 호출까지 지연되는 경우를 위해 정리에도 2초의 추가 기한이 있다. 정상 인계는 실패 횟수에 포함하지 않는다.
 - **재개 시점.** 다른 워커는 정상 인계 표시와 1초의 유예 기간을 확인한 뒤 첫 점검에서 run을 맡을 수 있다. 이미 AgentSnapshot이 있으면 AgentResolver에서 실행 코드를 다시 얻어 저장된 설정으로 재개한다. 최초 준비 전에 인계된 경우에는 새 워커가 context 소스 호출 등 남은 준비를 수행한다.
 - **스키마 적용.** 배포 단계나 첫 실행 전에 앱이 `MysqlStore`의 `migrate()`를 호출한다. 여러 워커가 동시에 호출하면 잠금을 획득한 워커가 마이그레이션을 적용하고 나머지는 대기한다. [Store 초기화](../components/store.mdx)
 
@@ -139,13 +140,13 @@ Rust와 Python의 `read_output_page`는 대화에서 커밋된 공개 assistant 
 
 | 컬럼 | 뜻 |
 | --- | --- |
-| `lease_owner` | 돌리고 있는 pod의 이름. `worker_name`으로 정한다 |
+| `lease_owner` | 돌리고 있는 pod의 이름. `worker.name`으로 정한다 |
 | `lease_until` | 담당 기한. 이 시각까지는 그 pod가 맡는다 |
 | `attempt` | 이 run을 맡은 것이 몇 번째인지. 맡을 때마다 1씩 오른다 |
-| `failed_attempts` | 맡은 쪽이 실패한 뒤에 인계받은 횟수. 실패는 담당 기한이 지난 것과 본문이 panic한 것이다. `max_attempts`와 견준다 |
+| `failed_attempts` | 맡은 쪽이 실패한 뒤에 인계받은 횟수. 실패는 담당 기한이 지난 것과 본문이 panic한 것이다. `worker.max_attempts`와 견준다 |
 | `lease_handed_over` | 맡은 쪽이 일부러 넘겼다는 표시. 다음 인계는 실패로 세지 않고 이 표시를 지운다 |
 
-pod-1이 run을 돌리다 죽고 pod-2가 인계받는 과정이다. 담당 기한의 길이(`lease_duration`)는 기본 15초이고,
+pod-1이 run을 돌리다 죽고 pod-2가 인계받는 과정이다. 담당 기한의 길이(`worker.lease_duration`)는 기본 15초이고,
 기한은 5초마다 뒤로 미룬다.
 
 | 시각 | 일어나는 일 | run 행 |
@@ -158,7 +159,7 @@ pod-1이 run을 돌리다 죽고 pod-2가 인계받는 과정이다. 담당 기�
 | 26초쯤 | pod-2가 "담당 기한이 지난 run"을 찾아 인계받는다 | `lease_owner = pod-2`, `lease_until = 41초`, `attempt = 2` |
 | 그 뒤 | pod-2가 저장된 것에서 이어 간다 | |
 
-- **담당권 갱신.** 워커는 주기적으로 `lease_until`을 Store의 현재 시각에 `lease_duration`을 더한 값으로 갱신한다.
+- **담당권 갱신.** 워커는 주기적으로 `lease_until`을 Store의 현재 시각에 `worker.lease_duration`을 더한 값으로 갱신한다.
 - **인계받는 것은 한 pod만 성공한다.** "`lease_until`이 지났을 때만" 고쳐 쓰는 갱신이라, 둘이 동시에
   시도해도 먼저 한 쪽만 행을 바꾼다.
 - **이전 워커의 뒤늦은 쓰기.** pod-2가 인계받은 뒤 pod-1이 재개되면 pod-1의 `attempt=1`과 Store의 `attempt=2`가 일치하지 않는다. `RunWriter`는 각 워커에서 도구 결과, 질문, 출력 묶음을 차례로 쓰고, 매 트랜잭션에서 예상 `attempt`와 `write_seq`를 검사한다. 조건부 갱신에 실패하면 run 행을 다시 읽는다. 담당권을 잃었으면 실행을 중지하고, 같은 묶음이 이미 커밋됐고 응답만 유실됐으면 다음 쓰기로 진행한다. [쓰기 확인](storage.md#쓰기-확인)
@@ -173,14 +174,14 @@ pod-1이 run을 돌리다 죽고 pod-2가 인계받는 과정이다. 담당 기�
 - **주기적으로 찾는다.** 모든 pod의 `RunQueue`가 몇 초마다 시작할 수 있는 줄 선 run, 담당 기한이 지난 run, 맡은 시간이
   지난 RunObserver 행, 만료 시각이 지난 열린 질문(승인, 입력, Client Tool 호출, 다시 실행할지 묻는 질문,
   기다리지 않는 질문. 닫는다), 지울 이벤트가 있는 thread(가장 오래된 이벤트가 24시간보다 오래된 것. 지운다,
-  [Store](storage.md#이벤트-지우기))를 찾는다. 맡는 것은 `max_concurrent_runs`까지다. 그 간격(`sweep_interval`,
+  [Store](storage.md#이벤트-지우기))를 찾는다. 맡는 것은 `worker.max_concurrent_runs`까지다. 그 간격(`sweep_interval`,
   2초)은 Engine의 설정이고 `Runtime`의 설정이 아니다. 이어 가는 run을 만드는 찾기는 없다. 이어 가는 run은 답이나 만료의 트랜잭션이 고르거나 만들고, 읽히지 않은 답을 남기고 끝나는 run이 그 답을 읽을 run을 줄 세운다. 아무도 시작하지 않은 줄 선 이어 가는 run은 시작할 수 있는 run을 찾는 데서 찾는다.
   멈추거나 실패하거나 결과를 쓰지 않고 끝난 이어 가는 run 대신 새로 만드는 것은 없고, 그 호출들은 그 Agent의 다음
   run이 결과 없는 호출을 대신하는 결과로 읽는다([Store](storage.md#주기적으로-찾는-것)).
-- **점검할 때 각 조회에는 기한이 있다.** 시작 대상, 기한이 지난 run과 질문, 팀 작업, 삭제할 이벤트, 전달할 RunObserver를 찾는 각 조회에 `store_write_timeout`(기본 15초)을 적용한다. 조회 기한을 넘기면 그 항목은 다음 주기에 다시 확인하고 나머지 점검은 계속한다. 기한 초과는 Store 연결 실패로 처리하므로 만료된 run을 인계받기 위한 정상 연결 시간도 다시 센다. 같은 워커가 한 팀을 점검하는 동안 받은 알림은 모아서 현재 점검이 끝난 직후 한 번 더 확인한다.
+- **점검할 때 각 조회에는 기한이 있다.** 시작 대상, 기한이 지난 run과 질문, 팀 작업, 삭제할 이벤트, 전달할 RunObserver를 찾는 각 조회에 `worker.store_write_timeout`(기본 15초)을 적용한다. 조회 기한을 넘기면 그 항목은 다음 주기에 다시 확인하고 나머지 점검은 계속한다. 기한 초과는 Store 연결 실패로 처리하므로 만료된 run을 인계받기 위한 정상 연결 시간도 다시 센다. 같은 워커가 한 팀을 점검하는 동안 받은 알림은 모아서 현재 점검이 끝난 직후 한 번 더 확인한다.
 - **맡은 쪽이 실패하는 횟수에는 한도가 있다.** 세는 것은 실패한 담당뿐이다(`failed_attempts`): 담당 기한이 지난
   것과, run의 본문이 panic해서 내려놓은 것이다. 일부러 넘긴 담당(`shutdown`, run을 돌려주는 본문)은 세지 않는다.
-  `attempt`는 그래도 맡는 쪽이 바뀔 때마다 오른다. 인계받은 run의 `failed_attempts`가 `max_attempts`(기본 5)에 닿으면
+  `attempt`는 그래도 맡는 쪽이 바뀔 때마다 오른다. 인계받은 run의 `failed_attempts`가 `worker.max_attempts`(기본 5)에 닿으면
   run은 `TOO_MANY_ATTEMPTS`로 실패하고 `RUN_ERROR`를 낸다. 글은 "the run's owner failed {n} times (its lease lapsed,
   or its body panicked), which reaches the limit of {max}"다. pod를 죽이는 run이 pod를 차례로 죽이지 않는다. 인계받을
   때 그렇게 정하고, 아래의 고치기와 함께 확인을 거친 끝내기 하나로 쓴다. 실행 중이던 호출은 `unknown`이 된다. 그
@@ -190,7 +191,7 @@ pod-1이 run을 돌리다 죽고 pod-2가 인계받는 과정이다. 담당 기�
 - **Store를 읽는 것이 계속 실패하면** 다시 해 본 뒤 그 run을 이 프로세스에서 멈춘다(실패로 끝내지 않는다). 담당이
   끝나면 Store에 접근할 수 있는 워커가 인계받는다. 담당을 잃은 run의 handle은 Store를 보며 계속 기다린다.
 - **담당을 내려놓을 때는 `lease_until`을 지금으로 당겨 놓는다.** 배포할 때 pod는 도는 run마다 다음 단계가
-  저장되기를 `shutdown_timeout`만큼 기다린 뒤 이렇게 한다. 다른 pod는 담당 기한을 기다리지 않고, 다음 주기적인
+  저장되기를 `worker.shutdown_timeout`만큼 기다린 뒤 이렇게 한다. 다른 pod는 담당 기한을 기다리지 않고, 다음 주기적인
   점검에서 인계의 여유(1초)가 지나면 인계받는다. 배포할 때 내려놓는 것은 넘기는 것(`Release::HandOver`)이라 행에
   `lease_handed_over`를 적고, 다음 인계는 실패로 세지 않는다.
 
@@ -235,7 +236,7 @@ tool call을 닫는 이벤트도 인계받은 pod가 쓴다. `MESSAGES_SNAPSHOT`
   기다리지 않는다: 한도가 찼으면 그 이벤트를 버린다(세고, run마다 한 번 기록을 남긴다). thread의 공유 상태와
   activity의 내용은 끝낼 때 그래도 맞으므로, 다시 붙는 화면은 맞는 것을 본다. 이어 붙이는 중인 조각은 throttle이
   내보낸 뒤로 이벤트 하나로 센다. 한도와 한도에서 일어나는 일은 그대로다.
-- **이벤트는 Engine이 쓰기 주기마다 묶어 쓴다(`RunWriter`).** pod는 쓰기 주기(`flush_interval`, 기본 100ms)마다 자기가
+- **이벤트는 Engine이 쓰기 주기마다 묶어 쓴다(`RunWriter`).** pod는 쓰기 주기(`worker.flush_interval`, 기본 100ms)마다 자기가
   돌리는 run들의 이벤트를 한 트랜잭션으로 `st_events`에 쓰고, 그 안에서 thread별 이벤트 순번을 받는다.
   대화 run의 시작 상태는 `RUN_STARTED`와 함께 저장한다. 종료 상태는 `RUN_FINISHED` 또는 실패 시 `RUN_ERROR`와 함께 저장한다. 쓰기 주기마다의 쓰기를 어떻게 보내고
   실패하면 어떻게 다시 쓰는지는 [Store](storage.md#쓰기-주기)에 있다.
@@ -256,7 +257,7 @@ tool call을 닫는 이벤트도 인계받은 pod가 쓴다. `MESSAGES_SNAPSHOT`
 - **끝낸 프로세스가 따로 된 task에서 알린다.** 종료를 커밋한 뒤 알림을 전달한다. 다음 대기 run은 RunObserver의 반환을 기다리지 않고 시작할 수 있다.
 - **전달 기한과 재시도.** 끝낸 프로세스가 먼저 알릴 수 있게 그 행을 30초 동안 쥔다. 알리는 동안 그 시간을 늘리지 않는다. 30초가
   지나도 끝나지 않으면 다른 프로세스가 한 번 더 알릴 수 있다(같은 run에 RunObserver가 두 번 불릴 수 있다). 실패하면
-  1, 2, 4, ... 초 뒤에(5분까지) 다시 하고, run이 끝난 때부터 `observer_retry_for`(기본 24시간)가 지나면 그만두고
+  1, 2, 4, ... 초 뒤에(5분까지) 다시 하고, run이 끝난 때부터 `worker.observer_retry_for`(기본 24시간)가 지나면 그만두고
   RunObserver, run, 시도한 횟수, 마지막 오류를 대는 `ERROR` 줄 하나와 함께 그 행을 남겨 둔다(`abandoned_at`). Engine마다 한
   번에 한 행씩 알린다. 30초 안에 돌아오지 않은 알림은 거기서 버리고 실패로 센다. 그래서 멈춰 버린 RunObserver에도 다시
   하기의 간격과 기간이 적용된다. `shutdown`은 알리고 있던 것을 끝낸다.
@@ -305,7 +306,7 @@ tool call을 닫는 이벤트도 인계받은 pod가 쓴다. `MESSAGES_SNAPSHOT`
     적힌다(`ChatMessage`의 `framework`, [API](api.md#model-provider)). 모델이 읽는 글은 그 표시로 바뀌지 않는다.
 - **단계의 세부.**
   - 단계마다 STEP 이벤트를 내지 않는다. 압축만 `STEP_STARTED`와 `STEP_FINISHED`(이름 `compaction`)로 감싼다.
-  - 모델이 요청한 도구는 메시지 순번과 호출 순서대로 센다. [Agent 호출 한도](../components/agents.mdx#tool-call-limits)를 넘은 요청은 gate와 실행 전에 거절한다. 한도 안에서 시작할 도구는 `max_parallel_tools`에 따라 나란히 실행한다.
+  - 모델이 요청한 도구는 메시지 순번과 호출 순서대로 센다. [Agent 호출 한도](../components/agents.mdx#tool-call-limits)를 넘은 요청은 gate와 실행 전에 거절한다. 한도 안에서 시작할 도구는 `limits.max_parallel_tools`에 따라 나란히 실행한다.
   - 한도는 실행을 담당하는 Agent의 설정을 쓴다. 새 요청은 0에서 시작한다. 후속 run은 같은 작업의 호출을, 인계 시에는 현재 run의 호출까지 저장된 순서로 다시 센다. 승인으로 이어진 호출이나 결과가 불명확해 재시도한 호출은 원래 호출 ID를 유지한다. 외부 서비스의 내부 재시도 횟수와 청구 금액은 이 한도로 제한할 수 없다.
   - 모델이 실패하거나 끝을 알리지 않고 스트림이 끝나면, 나간 것을 `incomplete`로 저장하고 run은 `MODEL_FAILED`로
     실패한다. ModelProvider는 스트림이 시작하기 전에 429와 5xx를 이미 다시 해 본다.
@@ -367,7 +368,7 @@ tool call을 닫는 이벤트도 인계받은 pod가 쓴다. `MESSAGES_SNAPSHOT`
   도구와 서버의 Tool의 이름이 같으면 서버의 Tool을 쓴다. Client Tool 호출은 답 없는 호출로 남기고
   run을 끝낸다. 결과를 기다리는 동안 그 Agent의 run은 기다리고, 다른 Agent의
   run은 나아간다. 승인과 같은 규칙이다. thread는 화면을
-  `client_tool_timeout`(기본 60초)만큼 기다린다. 이 시계는 그 thread에 열린 interrupt(기다리는 승인, 입력,
+  `limits.client_tool_timeout`(기본 60초)만큼 기다린다. 이 시계는 그 thread에 열린 interrupt(기다리는 승인, 입력,
   다시 실행할지 묻는 질문)가 없을 때만 간다. 표준 클라이언트는 모든 interrupt에 답하기 전에는 아무것도
   보내지 않기 때문이다. 그래서 질문을 만들 때 열린 interrupt가 없으면 그때부터, 있으면 마지막 interrupt가
   닫힐 때부터 잰다. 재는 중에 기다리는 interrupt가 새로 생기면 시계는 멈추고(같은 트랜잭션에서 `expires_at`을
@@ -386,7 +387,7 @@ tool call을 닫는 이벤트도 인계받은 pod가 쓴다. `MESSAGES_SNAPSHOT`
     어떻게 할지 정한다.
   - 이 물음은 따로 된 종류(`retry`)의 기다리는 질문이고, wire에서는 interrupt다. 키는 `<tool call 키>:retry`이고
     한 호출에 하나뿐이다. 기억하게 내놓는 것이 없고 기억한 승인이 답하지 않는다. 누가 답할 수 있는지는 승인과
-    같다. 물어보는 코드가 따로 없으므로 `question_timeout`이 지나면 만료된다. 다시 실행된 호출의 `cx.approved_by()`는
+    같다. 물어보는 코드가 따로 없으므로 `limits.question_timeout`이 지나면 만료된다. 다시 실행된 호출의 `cx.approved_by()`는
     이 질문에 답한 사람이다.
   - 결과도 `retry` 질문도 없는 `unknown` 호출을 찾은 쪽이 이 규칙을 적용한다: 인계받은 pod든, 그 Agent의 나중 run이든.
     `retries`가 다시 실행을 한 번으로 묶는다. 이 규칙은 run이 멈추지 않은 호출에만 적용한다. 멈춘 run에서
@@ -463,7 +464,7 @@ Agent에 등록된 도구인지 확인하고 인자를 검증한 뒤 정책을 �
 
 - `read_skill`에는 승인을 요구할 수 있다. `read_skill`에 입력을 요구하거나 Client Tool, `ask_user`, `read_skill_file`에 승인·입력을 요구하면 호출을 거절한다.
 - 대기 중인 승인·입력 호출의 상태는 `awaiting_approval`이다. 입력 질문은 승인을 겸한다. 도구는 답을 `cx.input()`으로 읽는다. [화면에 보내는 정보](output.md#승인-질문이-싣는-것)
-- 만료 시각은 질문의 `expires_in`, Runtime의 `question_timeout` 순으로 적용한다. 둘 다 없으면 일반 대화 질문은 만료되지 않는다. 도구를 위임한 경우에는 [작업별 기한](delegated-approvals.md#clock)을 적용한다. 승인·입력·재실행 질문이 만료되면 호출을 `expired`로 기록하고 결과를 전할 run을 예약한다. Client Tool이나 대기형 `ask_user`가 만료되면 다음 run에서 결과를 읽는다.
+- 만료 시각은 질문의 `expires_in`, Runtime의 `limits.question_timeout` 순으로 적용한다. 둘 다 없으면 일반 대화 질문은 만료되지 않는다. 도구를 위임한 경우에는 [작업별 기한](delegated-approvals.md#clock)을 적용한다. 승인·입력·재실행 질문이 만료되면 호출을 `expired`로 기록하고 결과를 전할 run을 예약한다. Client Tool이나 대기형 `ask_user`가 만료되면 다음 run에서 결과를 읽는다.
 
 #### 기억한 승인
 

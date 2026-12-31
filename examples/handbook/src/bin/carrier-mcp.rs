@@ -1,7 +1,6 @@
 use serde_json::json;
 use stonetread::mcp::{McpToolset, McpToolsetConfig};
-use stonetread::prelude::*;
-use stonetread::testing::ScriptedProvider;
+use stonetread::{prelude::*, testing::ScriptedProvider};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -52,12 +51,8 @@ async fn main() -> anyhow::Result<()> {
             first.outcome
         );
     };
-    let resumed = runtime
-        .answer_run(
-            &run.run_ref(),
-            [Answer::approve(&questions[0].id)],
-            &Author::user("sam"),
-        )
+    let resumed = run
+        .answer([Answer::approve(&questions[0].id)], &Author::user("sam"))
         .await?;
     let result = resumed.wait().await?;
     let requests = model.requests();

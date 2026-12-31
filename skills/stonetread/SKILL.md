@@ -6,7 +6,7 @@ license: Apache-2.0
 
 # StoneTread
 
-Inspect the app's manifest, lockfile, Runtime construction and tests. The examples target the 0.4 SDK. Check the installed version before using newer APIs. Keep the project's provider, storage and async framework.
+Inspect the app's manifest, lockfile, Runtime construction and tests. The examples target the 0.4.5 SDK. This patch changes public APIs. Pin 0.4.4 exactly if the application still needs the previous API. Check the installed version before using newer APIs. Keep the project's provider, storage and async framework.
 
 ## Prove one request offline
 

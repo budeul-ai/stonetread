@@ -21,7 +21,7 @@
 
 **Task는 2개, Run은 4개**다. A1과 B1은 서로 다른 인스턴스에서 병렬로 실행된다. A1과 A2는 한 인스턴스의 비공개 기록을 순서대로 읽고 쓴다. C는 어느 Task에도 속하지 않는 일반 대화 Run이다.
 
-한 thread에서는 [일반 대화 Run이 한 번에 하나만 실행된다](scheduling.md). A와 B를 모두 `run()`으로 보내면 요청이 대기하거나 합쳐질 수 있다. `max_concurrent_runs`는 워커가 여러 실행 범위에서 동시에 맡을 수 있는 Run 수를 제한한다.
+한 thread에서는 [일반 대화 Run이 한 번에 하나만 실행된다](scheduling.md). A와 B를 모두 `run()`으로 보내면 요청이 대기하거나 합쳐질 수 있다. `worker.max_concurrent_runs`는 워커가 여러 실행 범위에서 동시에 맡을 수 있는 Run 수를 제한한다.
 
 ## 어떤 ID를 보관할까?
 
@@ -31,7 +31,7 @@
 | 접수 응답을 잃은 작업 재전송 | 같은 대화에서 같은 `request_id`와 원래 요청자·Agent·지시문을 사용한다. 독립적인 새 요청에는 새 ID를 쓴다. |
 | 접수 여부만 확인하거나 접수 직후 중단 | 원 요청자의 `task_for_request(thread, request_id, by)`로 루트 Task를 찾는다. 메시지와 함께 제출했다면 그 메시지의 ID를 쓴다. |
 | 특정 작업에 추가 지시, 취소, 재접속 | `thread_id`와 `task_id`로 `task_handle`을 연다. 추가 지시는 `steer`에 별도 `message_id`를 준다. |
-| 한 작업이 사용한 실행 확인 | `task_usage`의 `run_ids`로 이 작업에 속한 실행만 찾는다. 자식 작업은 자신의 ID로 조회한다. |
+| 한 작업이 사용한 실행 확인 | `TaskHandle::usage`의 `run_ids`로 이 작업에 속한 실행만 찾는다. 자식 작업은 자신의 ID로 조회한다. |
 | 특정 실행 조회와 워커 인계 추적 | `RunRef`는 실행 범위와 `run_id`를 묶는다. 워커가 인계받으면 같은 Run에서 `attempt`가 증가한다. |
 
 `agent` 키로 모델·지침·도구 설정을 고른다. 협업의 `instance_id`는 비공개 기록을 이어 쓸 대상을 가리킨다. 예를 들어 부모가 완료된 자식에게 `followup_task`로 새 일을 맡기면 인스턴스는 유지되고 Task ID는 바뀐다. 처음에 두 ID 값이 같아도 각각의 필드를 사용한다. [협업과 후속 작업](collaboration.md)
@@ -76,7 +76,7 @@ Rust에서 `Runtime::builder().task_observer("receipts", desk)`로 `TaskObserver
 - 접수할 때의 관찰자 이름을 작업에 고정한다. 같은 이름을 복구 워커에도 등록한다. 기존 작업에는 새 이름이 소급 적용되지 않는다.
   이전 SDK의 워커를 모두 교체한 뒤 이 기능을 켠다. 제거한 이름의 통지를 포기하려면 기존 워커를 종료한 뒤 `retire_observer`를 설정한다.
 - 종료 상태와 미전달 통지를 같은 판본에 저장한다. 워커가 중단되면 다른 워커가 30초의 전달 기한 후 재시도한다.
-  오류와 시간 초과에는 실행 관찰자와 같은 1초부터 최대 5분까지의 재시도 간격, `observer_retry_for`를 적용한다.
+  오류와 시간 초과에는 실행 관찰자와 같은 1초부터 최대 5분까지의 재시도 간격, `worker.observer_retry_for`를 적용한다.
   성공 직후 응답이 유실될 수 있다. 대화 ID와 루트 Task ID를 키로 삼아 각 외부 효과의 중복을 막는다.
 - 입력이 필요한 루트나 하위 작업은 선택적인 `task_waiting_input(&Runtime, &WaitingTask)`에서 확인한다.
   대기 중인 상태를 읽으므로 짧은 대기는 이미 끝났을 수 있고 다른 워커나 재시작 후에 다시 호출될 수 있다.
@@ -87,13 +87,13 @@ Rust에서 `Runtime::builder().task_observer("receipts", desk)`로 `TaskObserver
 
 부모가 자식의 보고를 받은 뒤 접근 범위가 바뀔 수 있다. Rust의 `task.context_agents(&by).await?`와 Python의 `await task.context_agents(by=by)`는 현재 Task와 위임한 상위 역할, 대기에서 전달된 자식 보고의 역할 키를 중복 없이 돌려준다. 후속 작업은 같은 인스턴스가 앞서 받은 보고 출처도 포함한다. 자식은 부모가 받은 다른 자식의 보고를 상속하지 않는다. 앱은 실행 주체와 대화 접근을 확인한 뒤 이 키로 현재 권한을 대조한다. 지시문에 복사한 정보, 별도 메시지와 공유 자료에는 각각의 접근 검사가 필요하다. [공유 시설 예약 예제](../../examples/handbook/src/bin/community-hall.rs)는 승인 대기 전후의 역할 변화를 확인한다.
 
-`TaskHandle.wait`, `wait_for_questions`, `wait_tasks`와 Run의 `wait_for`는 저장소 조회에 `store_write_timeout`을 적용한다. 조회가 시간 안에 끝나지 않거나 `STORE_FAILED`가 발생하면 변경 알림이나 다음 확인 시점에 다시 읽는다. 여러 Task를 기다리면 아직 끝나지 않은 루트만 다시 조회한다. 질문 열람 권한을 판단하는 앱 콜백에는 별도의 `hook_timeout`이 적용된다.
+`TaskHandle.wait`, `wait_for_questions`, `wait_tasks`와 Run의 `wait_for`는 저장소 조회에 `worker.store_write_timeout`을 적용한다. 조회가 시간 안에 끝나지 않거나 `STORE_FAILED`가 발생하면 변경 알림이나 다음 확인 시점에 다시 읽는다. 여러 Task를 기다리면 아직 끝나지 않은 루트만 다시 조회한다. 질문 열람 권한을 판단하는 앱 콜백에는 별도의 `limits.hook_timeout`이 적용된다.
 
 이 제한은 개별 조회의 기한이다. 앱이 기다릴 전체 시간은 호출자가 정한다. 대기를 중단해도 이미 접수된 Task는 계속된다. 선행 Task의 성공을 확인하기 전에 대기를 중단하면 후속 Run과 입력은 저장되지 않는다.
 
 ## 대화 상속과 답변 공개
 
-`start_task`는 기본적으로 비공개다. Rust에서는 `start_task_with`에 `TaskOptions`를 전달한다. Python에서는 `start_task`의 키워드 인자로 선택한다. 모델이 대화에서 호출하는 `start_task` 도구는 이 옵션을 켤 수 없다.
+`start_task`는 기본적으로 비공개다. Rust에서는 `TaskRequest::new`와 `TaskRequest::for_message`로 요청을 만들고 필요한 설정만 이어서 지정한다. Python에서는 `start_task`의 키워드 인자로 선택한다. 모델이 대화에서 호출하는 `start_task` 도구는 이 옵션을 켤 수 없다.
 
 | 선택 | 적용 시점과 범위 |
 | --- | --- |
@@ -107,13 +107,13 @@ Rust에서 `Runtime::builder().task_observer("receipts", desk)`로 `TaskObserver
 
 질문과 공개 답변이 모두 모델의 현재 입력에 있으면 답변 앞에 `(reply to [user:sam])`처럼 원래 질문자를 표시한다. 두 사람이 같은 Agent에 질문하고 답변이 역순으로 끝나도 순서로 질문자를 추정할 필요가 없다. 표시 문구는 모델 입력에만 붙는다. 상속한 기록의 연결은 작업 안에서 새로 지정한 ID를 사용한다. 원문이 상속 범위를 벗어나면 해당 연결도 복사하지 않는다.
 
-새 공개 질문은 `start_task_for_message`로 제출한다. 사용자 메시지와 Task 예약이 같은 트랜잭션에서 저장된다. 메시지 ID가 요청 키이며 재전송할 때 원문, 메타데이터, 요청자, 대상과 옵션을 유지한다. 다른 호출이 먼저 메시지를 추가하면 새 순서에 맞춰 배경을 다시 읽는다. 이 API는 원문을 직접 연결하므로 `reply_to`를 따로 지정하지 않는다.
+새 공개 질문은 `start_task(TaskRequest::for_message(...))`로 제출한다. 사용자 메시지와 Task 예약이 같은 트랜잭션에서 저장된다. 메시지 ID가 요청 키이며 재전송할 때 원문, 메타데이터, 요청자, 대상과 옵션을 유지한다. 다른 호출이 먼저 메시지를 추가하면 새 순서에 맞춰 배경을 다시 읽는다. 이 API는 원문을 직접 연결하므로 `reply_to`를 따로 지정하지 않는다.
 
-기존에 저장한 질문에 답할 때는 `start_task_with` 또는 Python의 `start_task`에 `reply_to`를 지정한다. 재전송한 `append`의 반환값은 현재 대화의 마지막 순번일 수 있으므로 원래 메시지의 `seq`를 보관한다.
+기존에 저장한 질문에 답할 때는 Rust의 `TaskRequest::new(...).reply_to(seq)` 또는 Python의 `start_task(..., reply_to=seq)`를 쓴다. 재전송한 `append`의 반환값은 현재 대화의 마지막 순번일 수 있으므로 원래 메시지의 `seq`를 보관한다.
 
 ### 사용자가 고른 Skill로 시작하기
 
-Rust의 `TaskOptions::new().skill("lookup").skill("booking")`과 Python의 `skills=["lookup", "booking"]`은 두 가지 접수 API에서 모두 사용할 수 있다. 같은 이름은 처음 나온 순서대로 한 번만 쓴다. 같은 요청 키의 재접수에서 선택이나 순서를 바꾸면 거절한다. Rust에서 같은 옵션을 여러 요청에 넘길 때는 목록을 소유하는 `TaskOptions`를 `clone()`한다.
+Rust의 `request.skills(["lookup", "booking"])`과 Python의 `skills=["lookup", "booking"]`은 비공개 지시와 공개 질문에 모두 사용할 수 있다. 같은 이름은 처음 나온 순서대로 한 번만 쓴다. 같은 요청 키의 재접수에서 선택이나 순서를 바꾸면 거절한다. 같은 요청을 재전송하려면 처음 접수한 `TaskRequest`를 복제해 둔다.
 
 앱은 사용자가 해당 지침을 읽어도 되는지 먼저 확인한다. 일반 Run과 같이 앱이 선택한 Skill의 본문은 `read_skill` 질문 없이 제공된다. 읽기 승인이 필요하면 선택 목록에 넣지 않고 모델이 읽을 때 승인받는다. 실제 도구 호출은 여전히 원래 Gate를 통과해야 한다. 실행 시점에 Agent가 제공하지 않는 Skill을 고른 Task는 모델 호출 전에 실패한다.
 
@@ -159,8 +159,8 @@ runtime = Runtime(store=store, model_providers=[model], agent_source=source,
                   task_lead_policy=task_lead_policy)
 ```
 
-- `start_task`, `start_task_with`, `start_task_for_message`로 제출한 미등록 키에만 호출한다. 고정 Agent와 `task_lead`의 설정은 그대로다. 모델이 호출하는 `start_task` 도구의 대상은 미리 등록해야 한다.
-- 기본값은 거부다. 허용할 때만 Rust는 `Ok(Some(Collaboration))`, Python은 `Collaboration`을 반환한다. 거부는 각각 `Ok(None)`, `None`이다. 거부, 조회 오류, 잘못된 한도, `hook_timeout` 초과 시 새 메시지와 Task를 저장하지 않는다.
+- 고정 Agent와 `task_lead`로 등록한 키에는 이 콜백을 호출하지 않는다. 모델이 시작한 업무에는 [별도의 호스트 정책](collaboration.md#background-authorization)이 필요하다. 동적 리더를 쓰면 접수와 목록 조회·제어 때마다 실제 키에 `task_lead_policy`도 적용한다.
+- 기본값은 거부다. 허용할 때만 Rust는 `Ok(Some(Collaboration))`, Python은 `Collaboration`을 반환한다. 거부는 각각 `Ok(None)`, `None`이다. 거부, 조회 오류, 잘못된 한도, `limits.hook_timeout` 초과 시 새 메시지와 Task를 저장하지 않는다.
 - 재전송도 권한을 확인한다. 같은 요청이면 기존 Task를 반환하며 최초 접수 때 저장한 한도를 유지한다. 복구 워커에도 정책을 등록한다. 이미 접수한 작업의 복구는 저장한 한도를 사용하므로 권한 회수 시 앱이 해당 작업을 취소하고 resolver와 도구에서 현재 권한을 확인한다.
 
 ### 위임한 업무별로 한도 정하기 {#subtree-limits}
@@ -168,11 +168,10 @@ runtime = Runtime(store=store, model_providers=[model], agent_source=source,
 루트의 `Collaboration`은 전체 요청에 적용된다. 앱은 요청을 접수할 때 특정 Agent가 맡는 각 하위 Task에 추가 한도를 지정할 수 있다. Agent 이름은 모델이 제출한 인자에서 가져오지 않고 앱이 허용한 등록 키를 쓴다.
 
 ```rust
-let options = TaskOptions::new().subtree_limits(
-    "research",
-    Collaboration::new().max_tasks(2).max_depth(1).max_steps(4),
-);
-let root = rt.start_task_with(&room, "desk", &visitor, "tonight", "관측 계획을 세워 줘", options).await?;
+let research = Collaboration::new().max_tasks(2).max_depth(1).max_steps(4);
+let request = TaskRequest::new(&room, "desk", &visitor, "tonight", "관측 계획을 세워 줘")
+    .subtree_limits("research", research);
+let root = rt.start_task(request).await?;
 ```
 
 ```python
@@ -194,20 +193,20 @@ root = await rt.start_task(
 
 크기나 깊이 한도에 도달하면 다음 모델 요청부터 `spawn_agent`와 `followup_task`를 뺀다. 기존 자식이 있을 때만 `interrupt_agent`와 `close_agent`를 유지한다. 대기·메시지·공유 작업은 그대로 제공한다. 동시에 여러 위임이 들어오면 실제 접수 시점에 다시 한도를 확인한다.
 
-`start_task_for_message`에서도 같은 옵션을 쓴다. 동일한 요청 키로 재접수할 때 한도도 같아야 한다. 메시지·공유 작업 설정은 루트에만 지정한다. 기존 기록에는 추가 한도가 없다. 한도 옵션을 사용하기 전에 해당 저장소의 모든 실행 워커를 이를 지원하는 버전으로 교체한다.
+`TaskRequest::for_message`에서도 같은 옵션을 쓴다. 동일한 요청 키로 재접수할 때 한도도 같아야 한다. 메시지·공유 작업 설정은 루트에만 지정한다. 기존 기록에는 추가 한도가 없다. 한도 옵션을 사용하기 전에 해당 저장소의 모든 실행 워커를 이를 지원하는 버전으로 교체한다.
 
 ### 두 질문을 보내고 결과 모으기
 
-예제의 A는 답을 자동 공개한다. B는 먼저 끝나고, 앱이 답을 검토한 뒤 `publish_result`로 공개한다. B가 진행되는 동안 A의 모델 호출을 멈춰 두어 동시 실행을 확인한다. C에 두 답을 수동으로 복사할 필요가 없다.
+예제의 A는 기존 대화를 읽고 답을 자동 공개한다. B는 현재 질문만 읽고 먼저 끝나며, 앱이 답을 검토한 뒤 `publish_result`로 공개한다. B가 진행되는 동안 A의 모델 호출을 멈춰 두어 동시 실행을 확인한다. C에 두 답을 수동으로 복사할 필요가 없다.
 
 **Rust**
 
 ```rust
-let inherit = TaskOptions::new().inherit_context(true);
-let a = rt.start_task_for_message(
-    &thread, "office", &owner, pine, inherit.publish_result(true),
-).await?;
-let b = rt.start_task_for_message(&thread, "office", &owner, maple, inherit).await?;
+let pine_task = TaskRequest::for_message(&thread, "office", &owner, pine)
+    .inherit_context(true)
+    .publish_result(true);
+let a = rt.start_task(pine_task).await?;
+let b = rt.start_task(TaskRequest::for_message(&thread, "office", &owner, maple)).await?;
 let review = b.wait().await?;
 anyhow::ensure!(review.result.as_deref() == Some("단풍실은 12명입니다."));
 b.publish_result(&owner).await?;
@@ -224,10 +223,10 @@ let tasks = rt.wait_tasks(&thread, [&a, &b], &owner).await?;
 **Python**
 
 ```python
-a = await rt.start_task_for_message(
+a = await rt.start_task(
     thread, "office", pine, by=owner, inherit_context=True, publish_result=True,
 )
-b = await rt.start_task_for_message(thread, "office", maple, by=owner, inherit_context=True)
+b = await rt.start_task(thread, "office", maple, by=owner)
 review = await b.wait()
 if review.result != "단풍실은 12명입니다.":
     raise RuntimeError("단풍실 정원을 확인할 수 없습니다.")
@@ -259,7 +258,8 @@ first, second = await rt.wait_tasks(thread, [a, b], by=owner)
 두 자료를 따로 조사한 뒤 두 결과를 모두 사용할 수 있을 때만 검토를 맡긴다고 하자. 앱은 `TaskGraph`에 작업별 이름과 선행 조건을 등록하고, 상태가 바뀔 때마다 현재 관측값을 한 번씩 전달한다. Rust와 Python은 같은 Rust 구현으로 다음 동작을 계산한다.
 
 ```rust
-use stonetread::{TaskAction, TaskGraph, TaskNode, TaskObservation, TaskStatus};
+use stonetread::task::{TaskAction, TaskGraph, TaskNode, TaskObservation};
+use stonetread::TaskStatus;
 
 let graph = TaskGraph::new([
     TaskNode::new("notes"),
@@ -275,7 +275,7 @@ assert_eq!(plan.steps[2].action, TaskAction::Start);
 ```
 
 ```python
-from stonetread import TaskGraph, TaskNode, TaskObservation
+from stonetread.task import TaskGraph, TaskNode, TaskObservation
 
 graph = TaskGraph([
     TaskNode("notes"),
@@ -313,7 +313,7 @@ assert plan.steps[2].action == "start"
 인쇄소에서 지도와 사진은 같은 스캐너를 사용하고 라벨은 별도 프린터에서 출력한다. 동시 실행 한도가 2이면 지도 스캔과 라벨 출력이 먼저 시작된다. 지도 스캔이 실패해도 사진 스캔은 진행한다. 지도를 읽어야 하는 색인 작업에만 `after`를 지정한다.
 
 ```rust
-use stonetread::{TaskAction, TaskGraph, TaskNode, TaskObservation};
+use stonetread::task::{TaskAction, TaskGraph, TaskNode, TaskObservation};
 
 let graph = TaskGraph::new([
     TaskNode::new("map").exclusive("flatbed"),
@@ -331,7 +331,7 @@ assert_eq!(plan.steps[2].action, TaskAction::Start);
 ```
 
 ```python
-from stonetread import TaskGraph, TaskNode, TaskObservation
+from stonetread.task import TaskGraph, TaskNode, TaskObservation
 
 graph = TaskGraph([
     TaskNode("map", exclusive="flatbed"),

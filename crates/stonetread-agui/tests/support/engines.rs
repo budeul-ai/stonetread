@@ -293,11 +293,15 @@ impl Engines {
             let subscriptions =
                 Subscriptions::new(Arc::clone(&inner), tailer.clone(), Duration::from_millis(5));
             let mut settings = EngineSettings {
-                worker_name: format!("pod-{}", char::from(b'a' + u8::try_from(index).unwrap())),
+                worker: stonetread_engine::WorkerSettings {
+                    name: format!("pod-{}", char::from(b'a' + u8::try_from(index).unwrap())),
+                    ..stonetread_engine::WorkerSettings::default()
+                },
+
                 ..EngineSettings::default()
             };
             if !setup.manual {
-                settings.flush_interval = Duration::from_millis(2);
+                settings.worker.flush_interval = Duration::from_millis(2);
                 settings.sweep_interval = Duration::from_millis(10);
             }
             for change in &setup.settings {

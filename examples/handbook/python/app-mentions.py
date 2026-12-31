@@ -7,7 +7,7 @@ from stonetread import (
     FinishedRun,
     MemoryStore,
     Message,
-    Runtime,
+    RunRef, Runtime,
     tool,
 )
 from stonetread.testing import Call, ScriptedProvider, Text, observers_delivered
@@ -76,7 +76,7 @@ async def main() -> None:
         await resumed.wait()
         print((await summary.wait()).text)
         await observers_delivered(runtime)
-        next_run = await runtime.run_handle(thread, f"{summary.run_id}-search")
+        next_run = runtime.run_handle(RunRef(thread, f"{summary.run_id}-search"))
         print((await next_run.wait()).text)
         assert any(
             "[검색봇] 회의록을 게시했습니다." in m.text

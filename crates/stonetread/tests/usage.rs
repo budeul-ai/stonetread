@@ -9,6 +9,7 @@ use std::time::Duration;
 use stonetread::prelude::*;
 use stonetread::testing::{Pause, Reply, ScriptedProvider};
 use stonetread::{CacheWrites, Store, Usage};
+use stonetread::{Outcome, RunKind, RunStatus, TaskStatus};
 use stonetread_store::testing::TestDatabase;
 
 fn tokens(n: u64) -> Usage {
@@ -56,7 +57,7 @@ async fn build(store: Arc<dyn Store>, model: &ScriptedProvider) -> Runtime {
     Runtime::builder()
         .store(store)
         .model_provider(model.clone())
-        .flush_interval(Duration::from_millis(2))
+        .worker(crate::support::test_worker())
         .agent(
             agent("lead")
                 .subagent(Subagent::new("worker").description("Collect facts."))
@@ -93,7 +94,7 @@ async fn check(store: Arc<dyn Store>) {
     let direct = rt.thread_usage(&thread, &owner).await.unwrap();
     assert!(!direct.active);
     assert_eq!(direct.usage, tokens(6));
-    let parent = rt.run_progress(&handle.run_ref(), &owner).await.unwrap();
+    let parent = handle.progress(&owner).await.unwrap();
     assert_eq!(parent.origin, handle.run_ref());
     assert_ne!(parent.current.run_id, handle.run_id);
     assert_eq!(parent.usage, tokens(4)); // the two parent runs only
@@ -103,7 +104,13 @@ async fn check(store: Arc<dyn Store>) {
     assert_eq!(direct.runs[1].usage, Some(tokens(2)));
 
     let root = rt
-        .start_task(&thread, "lead", &owner, "r-1", "sensitive team")
+        .start_task(TaskRequest::new(
+            &thread,
+            "lead",
+            &owner,
+            "r-1",
+            "sensitive team",
+        ))
         .await
         .unwrap();
     pause.entered().await;
@@ -139,11 +146,11 @@ async fn check(store: Arc<dyn Store>) {
     assert_eq!(root.wait().await.unwrap().status, TaskStatus::Completed);
     let other = Author::user("another");
     let separate = rt
-        .start_task(&thread, "other", &other, "r-2", "private")
+        .start_task(TaskRequest::new(&thread, "other", &other, "r-2", "private"))
         .await
         .unwrap();
     separate.wait().await.unwrap();
-    assert!(rt.task_usage(&thread, separate.id(), &owner).await.is_err());
+    assert!(separate.usage(&owner).await.is_err());
     assert_eq!(
         rt.thread_usage(&thread, &other).await.unwrap().usage,
         tokens(70)
@@ -153,7 +160,7 @@ async fn check(store: Arc<dyn Store>) {
     assert_eq!(report.usage, tokens(59));
     assert_eq!(report.runs.len(), 8);
     assert_eq!(report.tasks.len(), 3);
-    let tree = rt.task_usage(&thread, root.id(), &owner).await.unwrap();
+    let tree = root.usage(&owner).await.unwrap();
     assert_eq!(tree.status, TaskStatus::Completed);
     assert_eq!(tree.usage, tokens(37));
     assert_eq!(tree.subtree_usage, tokens(53));

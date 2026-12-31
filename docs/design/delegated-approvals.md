@@ -49,7 +49,7 @@ uv run --locked --project examples/handbook python examples/handbook/python/runt
 
 ```rust
 let rt = builder.delegated_approvals(true).build().await?;
-let task = rt.start_task(&thread, "mail", &me, "mail-1", "지영에게 회의록을 보내 줘").await?;
+let task = rt.start_task(TaskRequest::new(&thread, "mail", &me, "mail-1", "지영에게 회의록을 보내 줘")).await?;
 
 while let Some(questions) = task.wait_for_questions(&me).await? {
     for question in questions {
@@ -69,13 +69,13 @@ show_result(done, calls);
 여러 사람이 쓰는 서버는 `questions_for`로 로그인한 사람의 목록을 조회한다. 질문을 볼 수 있는 사람과 작업을 맡긴 사람이 다를 수 있다. 요청자와 다른 계정 소유자에게는 승인 카드만 제공하고, 업무 이력과 실행 결과는 요청자에게만 제공한다.
 
 ```python
-from stonetread import Answer, agui_interrupt
+from stonetread import Answer, agui
 
 # me는 서버가 인증한 사용자다.
 async def task_approvals(thread, me):
     questions = await rt.questions_for(thread, by=me)
     return {
-        q.id: agui_interrupt(q) for q in questions
+        q.id: agui.interrupt(q) for q in questions
         if q.origin.task_id is not None and q.kind == "approval"
     }
 
@@ -103,17 +103,17 @@ async def decide(thread, me, question_id, approved):
 | 켜짐 | 켜짐 | 실행 | 질문 |
 
 - **일반 대화와 하위 Agent**는 기존 대화 범위를 유지한다. 하위 Agent는 자신에게 발급된 허용만 사용한다. 부모 Agent의 허용이 자식에게 넘어가지 않는다. 대화 없이 실행한 경우에도 기존 실행 범위를 유지한다.
-- **독립 Task**는 앱이 `start_task_with`나 `start_task_for_message`로 대화 허용 재사용을 선택할 수 있다. 선택은 그 Task 트리 안에서만 유효하다. 모델이 부르는 `start_task`로는 켤 수 없다. 새 루트 Task는 매번 기본값으로 시작한다.
+- **독립 Task**는 앱이 `request.reuse_thread_grants(true)`로 대화 허용 재사용을 선택할 수 있다. 선택은 그 Task 트리 안에서만 유효하다. 모델이 부르는 `start_task`로는 켤 수 없다. 새 루트 Task는 매번 기본값으로 시작한다.
 - **일반 승인 기억 선택지**는 Task에서 대화 허용 재사용을 끄면 이번 한 번만 제공한다. 켜면 해당 도구가 제안한 상한까지 선택할 수 있다. `Remember::Thread`는 일을 맡긴 원래 대화에 저장해 `grants`와 `revoke_grant`에서 관리한다. 저장한 정책 원문과 화면에 제안할 선택지를 구분해 실행 직전에는 원래 정책과 대조한다. 제안하지 않은 기억 범위는 `REMEMBER_NOT_OFFERED`로 거절한다. 이미 발급된 `always`는 두 설정과 무관하게 기존 일치 조건을 따른다.
-- **자원별 승인**은 Rust의 `TaskOptions::reuse_resource_grants(true)`와 `RememberOffer::for_resource`를 함께 사용한다. 동일 대화의 루트 Task만 이 승인을 사용할 수 있다. 일반 대화 승인과 독립적으로 선택하며 기본값은 꺼짐이다. [적용 조건과 예제](permissions.md#resource-grants)
-- **무인 작업**에는 `TaskOptions::refuse_questions(true)` 또는 `Subagent::refuse_questions(true)`를 적용한다. 자식은 상위의 거절 설정을 풀 수 없다. `delegate_task`, `spawn_agent`, `followup_task`에서 대상 설정도 확인한다. 이 옵션은 질문만 차단한다. 특정 행동 자체를 막으려면 `gate`에서 거절한다.
+- **자원별 승인**은 Rust의 `request.reuse_resource_grants(true)`와 `RememberOffer::for_resource`를 함께 사용한다. 동일 대화의 루트 Task만 이 승인을 사용할 수 있다. 일반 대화 승인과 독립적으로 선택하며 기본값은 꺼짐이다. [적용 조건과 예제](permissions.md#resource-grants)
+- **무인 작업**에는 `request.refuse_questions(true)` 또는 `Subagent::refuse_questions(true)`를 적용한다. 자식은 상위의 거절 설정을 풀 수 없다. `delegate_task`, `spawn_agent`, `followup_task`에서 대상 설정도 확인한다. 이 옵션은 질문만 차단한다. 특정 행동 자체를 막으려면 `gate`에서 거절한다.
 - **허용 재검사**는 [기존 승인 규칙](permissions.md)을 따른다. 도구와 Runtime 정책 중 더 엄한 판단을 적용한다. 기억 가능한 승인에만 Grant를 조회한다. 키·대상·요청자·기간·철회를 확인하고 `any_requester`는 명시한 경우에만 적용한다. 사람의 입력값과 재실행 결정은 Grant로 대신할 수 없다. 실행 직전 일반 Grant가 사라지면 같은 질문 허용 규칙을 다시 적용한다. 이미 선택한 자원 Grant가 실행 대기 중 만료·철회되면 해당 호출은 재질문 없이 거절한다.
 
-예를 들어 야간 보고에는 `TaskOptions::new().refuse_questions(true)`를 쓴다. 사람이 그 대화에서 미리 허용한 호출까지 사용하려면 앱이 여기에 `.reuse_thread_grants(true)`를 명시한다. 설정을 바꿔도 이미 열린 질문을 저절로 승인하지 않는다.
+예를 들어 야간 보고에는 `request.refuse_questions(true)`를 쓴다. 사람이 그 대화에서 미리 허용한 호출까지 사용하려면 앱이 여기에 `.reuse_thread_grants(true)`를 명시한다. 설정을 바꿔도 이미 열린 질문을 저절로 승인하지 않는다.
 
 ## 공개 API {#api}
 
-다음은 Rust의 주요 서명이다. `answer`와 `answer_run`은 기존 인자를 사용한다. 새 레코드와 상태의 `#[non_exhaustive]` 처리는 [전환 안내](#upgrade)를 참고한다.
+다음은 Rust의 주요 서명이다. 새 레코드와 상태의 `#[non_exhaustive]` 처리는 [전환 안내](#upgrade)를 참고한다.
 
 ```rust
 impl RuntimeBuilder {
@@ -124,7 +124,7 @@ impl RuntimeBuilder {
         Fut: Future + Send + 'static,
         Fut::Output: MayAnswerOutput;
 }
-impl TaskOptions {
+impl TaskRequest {
     pub const fn refuse_questions(self, enabled: bool) -> Self;
     pub const fn reuse_thread_grants(self, enabled: bool) -> Self;
     pub const fn reuse_resource_grants(self, enabled: bool) -> Self;
@@ -159,7 +159,7 @@ impl PendingQuestion {
 - `PendingQuestion.origin`과 `ToolContext::origin()`은 엔진이 저장한 출처를 사용한다. `thread`는 일을 맡긴 원래 대화, `task`는 실제로 물은 Task ID, `subagent`는 하위 Agent의 첫 Run ID다. `path`는 위임한 순서대로 Agent 키를 담는다. 앱이 직접 맡기면 `[mail]`, 비서가 맡기면 `[assistant, mail]`이다. 모델 입력이나 화면의 메타데이터로 출처를 바꾸지 않는다.
 - 위임된 실행에서 `conversation_id()`는 계속 `None`이다. 원래 대화를 확인하는 도구와 `gate`는 `cx.origin().thread.as_ref()`를 쓴다. 대화 ID만으로 도구 접근을 허용하지 않는다.
 - `questions_for`는 대화와 그 대화에서 맡긴 작업의 열린 질문을 생성 시각과 질문 ID 순으로 돌려준다. `blocking && gates_call`인 승인, 정책 입력, 재실행 질문만 포함한다. `wait_for_questions`는 해당 Task와 그 자식에서 볼 수 있는 질문을 기다린다. 답하지 않고 다시 부르면 같은 질문을 주고 Task 종료 시 `None`을 준다. `task.wait()`와 `wait_tasks`는 종료까지, `RunRequest::wait_for`는 기존 선행 작업 조건이 결정될 때까지 기다린다.
-- Python은 `Runtime(..., delegated_approvals=False, may_view_question=...)`, `questions_for`, `wait_for_questions`, `tool_outcomes`, `q.origin`, `ctx.origin`, `q.default_may_answer(by)`, `agui_interrupt(q)`를 제공한다. 두 Task 시작 API에 `refuse_questions`와 `reuse_thread_grants`를, `Subagent`에 `refuse_questions`를 추가한다. Python의 출처 필드는 `thread_id`, `task_id`, `subagent_run_id`, `path`, `is_delegated`다.
+- Python은 `Runtime(..., delegated_approvals=False, may_view_question=...)`, `questions_for`, `wait_for_questions`, `tool_outcomes`, `q.origin`, `ctx.origin`, `q.default_may_answer(by)`, `agui.interrupt(q)`를 제공한다. 두 Task 시작 API에 `refuse_questions`와 `reuse_thread_grants`를, `Subagent`에 `refuse_questions`를 추가한다. Python의 출처 필드는 `thread_id`, `task_id`, `subagent_run_id`, `path`, `is_delegated`다.
 
 ## 누가 볼 수 있고 누가 답할 수 있나 {#security}
 
@@ -186,7 +186,7 @@ impl PendingQuestion {
 `answer(&thread, answers, &by)`는 일의 출처와 질문 ID를 대조한다. 일치하는 실행 범위를 하나로 확정할 수 없으면 쓰지 않는다. 위임 답변은 한 번에 **같은 실행 범위에서 같은 Run이 남긴 질문**에 대한 답만 받는다. 다른 Task·하위 Agent·일반 대화의 답을 섞으면 `INVALID_ARGUMENT`로 쓰기 전에 거절한다. 앱이 여러 작업을 한 화면에서 처리할 때는 작업별로 호출하고 성공한 항목만 지운다. 기존 일반 대화 답변의 묶음 처리는 유지한다.
 
 - 같은 묶음은 전부 검사한 뒤 한 트랜잭션으로 반영한다. 동시에 두 사람이 답하면 먼저 저장한 답이 이긴다. 다른 대화, 알 수 없는 질문, 이미 닫혔거나 기한에 도달한 질문에는 `QUESTION_NOT_PENDING`을 반환한다. 앱은 새 목록을 조회한다. 보관·삭제된 원래 대화는 각각 `THREAD_ARCHIVED`, `THREAD_DELETED`로 중단한다.
-- Task의 질문에는 독립 범위의 후속 Run 핸들을, 하위 Agent의 질문에는 결과를 기다리는 부모의 핸들을 반환한다. `answer_run`은 질문을 낸 정확한 Run을 지정한다. 대화 없이 위임했으면 `RunRef::standalone_child`에 하위 Agent의 첫 Run ID와 질문 Run ID를 준다.
+- Task의 질문에는 독립 범위의 후속 Run 핸들을, 하위 Agent의 질문에는 결과를 기다리는 부모의 핸들을 반환한다. `RunHandle::answer`는 질문을 낸 정확한 Run을 지정한다. 대화 없이 위임했으면 `RunRef::standalone_child`에 하위 Agent의 첫 Run ID와 질문 Run ID를 준다.
 - 계정 소유자가 답해도 작업 요청자는 바뀌지 않는다. 승인 전용 화면에는 처리 여부만 돌려준다. 서버가 받은 핸들로 읽을 수 있는 부모 대화나 Task 본문을 승인자에게 전달하지 않는다.
 
 ## 호출별 결과 {#outcomes}
@@ -352,7 +352,7 @@ Run C                                      대기 ────── 재검사�
 
 | 항목 | 계산 규칙 |
 | --- | --- |
-| 개별 승인 질문 | 도구의 `expires_in`, Runtime의 `question_timeout`, 기본 24시간 순으로 첫 지정값을 쓴다. 남은 승인 대기 한도와 상위 작업의 최종 기한을 넘길 수 없다. |
+| 개별 승인 질문 | 도구의 `expires_in`, Runtime의 `limits.question_timeout`, 기본 24시간 순으로 첫 지정값을 쓴다. 남은 승인 대기 한도와 상위 작업의 최종 기한을 넘길 수 없다. |
 | 독립 Task | [전체 기한](collaboration.md#time-limits)을 명시하면 승인 대기를 포함해 그 기한에 종료한다. 생략하면 원래 실행 기한에 인정한 대기 시간을 최대 24시간 더한다. 자식은 상위의 최종 기한도 넘지 못한다. |
 | 부모가 `wait_agent`로 대기 중 | `all`이면 기다리는 자식 중 하나라도 승인 때문에 멈춘 동안, `any`이면 남은 대상 모두가 그렇게 멈춘 동안만 부모의 대기 시간과 실행 기한을 연장한다. 이 규칙은 상위로 이어진다. |
 | 그 밖의 시간 | 실행 중인 부모와 형제, 메시지만 기다리는 작업, 워커 임대, 공유 업무 임대, Grant 유효 기간에는 실제 시간이 흐른다. 단계·토큰·메시지 한도는 그대로다. |
@@ -390,8 +390,8 @@ Run C                                      대기 ────── 재검사�
 ### 전송 경로
 
 - **하위 Agent**의 질문은 `respond_run`과 커서 없는 AG-UI 1.0 `respond`에서 전달한다. 한 응답에는 하위 Agent 하나의 한 Run에서 나온 질문만 담는다. 여러 자식이 물으면 열람할 수 있는 질문을 생성 시각과 ID 순으로 고르고 나머지는 다음 응답이나 목록에서 받는다. 부모가 직접 물은 질문이 있으면 기존 부모 카드가 먼저다.
-- **독립 Task**는 `WaitingInput` 상태를 알리고, 실제 카드와 답변은 `questions_for`와 `answer`로 처리한다. `agui::interrupt(&question)`와 Python `agui_interrupt`가 카드 모양을 만든다. Task 질문을 대화 `resume`에 넣으면 `INVALID_ARGUMENT`다.
-- **하위 Agent에 대한 답**은 새 `runId`의 `resume`으로 보낸다. `cancelled` 항목은 건너뛰고 열린 질문을 유지한다. 거절은 `resolved`와 `approved: false`다. 기존 이력은 다시 보낼 수 있다. 위임 답과 다른 실행 범위의 답, 새 사용자 메시지나 새 Client Tool 결과를 한 요청에 섞으면 쓰기 전에 거절한다. `receive`, `accept_agui`, `accept_agui_with`, `respond_thread`, `dispatch_agui`도 위임 답을 해석할 때 같은 검사와 원자적 저장을 거친다.
+- **독립 Task**는 `WaitingInput` 상태를 알리고, 실제 카드와 답변은 `questions_for`와 `answer`로 처리한다. `agui::interrupt(&question)`와 Python `agui.interrupt`가 카드 모양을 만든다. Task 질문을 대화 `resume`에 넣으면 `INVALID_ARGUMENT`다.
+- **하위 Agent에 대한 답**은 새 `runId`의 `resume`으로 보낸다. `cancelled` 항목은 건너뛰고 열린 질문을 유지한다. 거절은 `resolved`와 `approved: false`다. 기존 이력은 다시 보낼 수 있다. 위임 답과 다른 실행 범위의 답, 새 사용자 메시지나 새 Client Tool 결과를 한 요청에 섞으면 쓰기 전에 거절한다. `receive`, `agui::accept`, `agui::accept_with`, `respond_thread`, `agui::dispatch`도 위임 답을 해석할 때 같은 검사와 원자적 저장을 거친다.
 
 ```text
 요청 A     RUN_STARTED

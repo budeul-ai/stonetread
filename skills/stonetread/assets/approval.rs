@@ -2,8 +2,7 @@
 use std::sync::{Arc, Mutex};
 
 use serde_json::json;
-use stonetread::prelude::*;
-use stonetread::testing::ScriptedProvider;
+use stonetread::{GrantQuery, Remember, prelude::*, testing::ScriptedProvider};
 
 type Notes = Arc<Mutex<Vec<(String, String)>>>;
 
@@ -66,7 +65,7 @@ async fn main() -> stonetread::Result<()> {
     } else {
         Answer::reject(&question.id)
     };
-    let resumed = runtime.answer_run(&run.run_ref(), [answer], &actor).await?;
+    let resumed = run.answer([answer], &actor).await?;
     assert!(matches!(resumed.wait().await?.outcome, Outcome::Succeeded));
     let grants = runtime.grants(GrantQuery::new()).await?;
     let saved = notes.lock().expect("notes lock").clone();

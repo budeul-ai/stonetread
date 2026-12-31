@@ -1,7 +1,9 @@
 //! Compiled in a fresh Cargo project that renames the packaged SDK to `st`.
 use serde_json::json;
+use st::agui;
 use st::prelude::*;
 use st::testing::{ScriptedProvider, tool_context};
+use st::{GrantQuery, Outcome, Remember, TaskStatus};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 static WRITES: AtomicUsize = AtomicUsize::new(0);
@@ -57,6 +59,7 @@ async fn main() -> st::Result<()> {
         .build()
         .await?;
     let who = Author::user("reader");
+    let thread = ThreadId::from("room");
     let request = || RunRequest::new("room", "writer").requested_by(&who);
     let run = runtime.run(request()).await?;
     let Outcome::Interrupted(questions) = run.wait().await?.outcome else {
@@ -64,8 +67,19 @@ async fn main() -> st::Result<()> {
     };
     assert_eq!(WRITES.load(Ordering::SeqCst), 0);
     let answer = Answer::approve(&questions[0].id).remember(Remember::Thread);
-    let resumed = runtime.answer_run(&run.run_ref(), [answer], &who).await?;
+    let resumed = run.answer([answer], &who).await?;
     assert_eq!(resumed.wait().await?.text(), "saved");
+    // Reattach to the approved run through the installed transport module.
+    let mut events =
+        agui::subscribe_run_text(&runtime, &thread, &resumed.run_id, &who, None).await?;
+    let mut text = String::new();
+    while let Some(event) = events.next().await {
+        if let agui::RunTextEvent::Delta { delta, .. } = event? {
+            text.push_str(&delta);
+        }
+    }
+    assert_eq!(text, "saved");
+    assert_eq!(WRITES.load(Ordering::SeqCst), 1);
     assert_eq!(runtime.run(request()).await?.wait().await?.text(), "reused");
     let grants = runtime.grants(GrantQuery::new()).await?;
     assert_eq!(grants.len(), 1);
@@ -76,13 +90,18 @@ async fn main() -> st::Result<()> {
         panic!("revocation must require a new approval");
     };
     let answer = Answer::reject(&questions[0].id);
-    let declined = runtime.answer_run(&run.run_ref(), [answer], &who).await?;
+    let declined = run.answer([answer], &who).await?;
     assert_eq!(declined.wait().await?.text(), "declined");
     assert_eq!(WRITES.load(Ordering::SeqCst), 2);
     // Exercise the public task API from the actual archives and the registry.
-    let thread = ThreadId::from("room");
     let task = runtime
-        .start_task(&thread, "writer", &who, "audit", "Save a note")
+        .start_task(TaskRequest::new(
+            &thread,
+            "writer",
+            &who,
+            "audit",
+            "Save a note",
+        ))
         .await?;
     let questions = tokio::time::timeout(
         std::time::Duration::from_secs(30),

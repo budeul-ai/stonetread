@@ -127,7 +127,7 @@ impl ToolGroup {
         Ok(self)
     }
 
-    /// Convert to ordinary server tools. Membership survives `.tools(..)` and `.skill_tool(..)`
+    /// Convert to ordinary server tools. Membership survives `.tools(..)` and `.skill_only(..)`
     /// even if only some members are registered. Unregistered members are never offered.
     #[must_use]
     pub fn into_tools(mut self) -> Vec<Tool> {
@@ -328,7 +328,7 @@ mod tests {
                 .clone()
                 .tool_group(group.clone().with_target(b).with_target(a.clone())),
             builder.clone().tools(wrapped.into_tools()),
-            builder.clone().skill_tool(conflict),
+            builder.clone().tool(conflict).skill_only("refund"),
         ] {
             let error = invalid.build().expect_err("conflicting targets");
             assert!(error.message().contains("conflicting execution targets"));

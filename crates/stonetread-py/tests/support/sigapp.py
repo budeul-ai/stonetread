@@ -9,7 +9,8 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.responses import StreamingResponse
 
-from stonetread import SSE_HEADERS, Agent, MemoryStore, Runtime
+from stonetread import Agent, MemoryStore, Runtime, agui
+from stonetread.agui import SSE_HEADERS
 from stonetread.testing import ScriptedProvider
 
 
@@ -32,4 +33,4 @@ app = FastAPI(lifespan=lifespan)
 
 @app.get("/events")
 async def events() -> StreamingResponse:
-    return StreamingResponse(app.state.runtime.sse("t-1"), media_type="text/event-stream", headers=SSE_HEADERS)
+    return StreamingResponse(agui.sse(app.state.runtime, "t-1"), media_type="text/event-stream", headers=SSE_HEADERS)

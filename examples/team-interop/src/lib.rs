@@ -272,7 +272,13 @@ impl Server {
             handle
         } else {
             self.runtime
-                .start_task(&grant.thread, LEAD, &grant.by, &msg.message_id, &text)
+                .start_task(stonetread::TaskRequest::new(
+                    &grant.thread,
+                    LEAD,
+                    &grant.by,
+                    &msg.message_id,
+                    &text,
+                ))
                 .await
                 .map_err(fault)?
         };

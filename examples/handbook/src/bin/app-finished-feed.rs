@@ -1,8 +1,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use stonetread::Store;
-use stonetread::prelude::*;
 use stonetread::testing::{ScriptedProvider, observers_delivered};
+use stonetread::{FinishedRun, ObserverError, RunObserver, prelude::*};
 
 #[derive(Clone, Default)]
 struct Feed {
@@ -88,7 +87,7 @@ async fn main() -> stonetread::Result<()> {
             &|_| vec![],
         )
         .await?;
-    runtime.cancel(&queued).await?;
+    runtime.run_handle(&queued).cancel().await?;
     runtime.test_control().tick_sweep().await;
     assert_eq!(feed.cancelled.lock().unwrap().as_ref(), Some(&queued));
     provider.assert_done();

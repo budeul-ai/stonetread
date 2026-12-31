@@ -43,12 +43,12 @@ impl TaskNode {
 /// rules. Declaration order breaks ties between otherwise runnable nodes.
 ///
 /// The graph never starts, persists, cancels or retries a task. The application
-/// commits reservations before submitting them with [`Runtime::start_task_with`](crate::Runtime::start_task_with).
+/// commits reservations before submitting them with [`Runtime::start_task`](crate::Runtime::start_task).
 /// Rebuild observations from those reservations and the latest [`TaskSnapshot`]s
 /// on each update or reconnect. A missing response is still a reservation.
 ///
 /// ```
-/// use stonetread::{TaskGraph, TaskNode, TaskObservation, TaskAction, TaskStatus};
+/// use stonetread::{task::TaskGraph, task::TaskNode, task::TaskObservation, task::TaskAction, TaskStatus};
 /// # fn example() -> stonetread::Result<()> {
 /// let graph = TaskGraph::new([
 ///     TaskNode::new("collect"),
@@ -360,7 +360,7 @@ impl TaskObservation {
         if parent_id.is_some()
             || id != root_id
             || id.is_empty()
-            || crate::TeamLink::root_of(id) != id
+            || crate::task::TeamLink::root_of(id) != id
         {
             return Err(Error::invalid_argument("expected a root task snapshot"));
         }

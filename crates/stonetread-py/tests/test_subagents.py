@@ -10,10 +10,26 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from stonetread import (
-    Agent, Collaboration, FinishedRun, InvalidArgumentError, InvalidIdError, MemoryStore, Message, MysqlStore,
-    RunStart, Runtime, Subagent, SubagentParent, TaskHandle, TaskInputObservation, TaskInputReceipt, TaskSnapshot, TeamLink, ThreadDeletedError,
-    ShutDownError, ToolContext, tool,
+    agui,
+    ExecutionLimits,
+    WorkerSettings,
+    Agent,
+    Collaboration,
+    FinishedRun,
+    MemoryStore,
+    Message,
+    RunStart,
+    Runtime,
+    Subagent,
+    SubagentParent,
+    TaskHandle,
+    TaskSnapshot,
+    ToolContext,
+    tool,
 )
+from stonetread.errors import InvalidArgumentError, InvalidIdError, ThreadDeletedError, ShutDownError
+from stonetread.store import MysqlStore
+from stonetread.task import TaskInputObservation, TaskInputReceipt, TeamLink
 from support.wait import wait_until
 from stonetread.testing import Call, Pause, Reply, ScriptedProvider, Text, observers_delivered
 
@@ -66,8 +82,8 @@ async def delegate(store: MemoryStore | MysqlStore) -> None:
             ]),
             Agent("worker", model="scripted:worker", tools=[evidence], context_sources=[track]),
         ],
-        observers={"history": observe}, subagent_timeout=60, max_subagents_per_step=2,
-        flush_interval=0.002,
+        observers={"history": observe}, worker=WorkerSettings(flush_interval=0.002),
+        limits=ExecutionLimits(subagent_timeout=60, max_subagents_per_step=2),
     ) as rt:
         handle = await rt.run("t", "lead", messages=[Message.user("Check.", author="user:sam")])
         try:
@@ -85,11 +101,11 @@ async def delegate(store: MemoryStore | MysqlStore) -> None:
         [done] = await rt.subagent_runs("t")
         assert done.run == pending.run and done.status == "succeeded"
         assert (await rt.thread_activity("t")).is_idle()
-        journal = await rt.run_messages(done.run)
+        journal = await rt.run_handle(done.run).messages()
         assert journal[-1].text == "Verified."
         assert journal[0].role == "developer" and "Check." in journal[0].text
         with pytest.raises(InvalidArgumentError):
-            await rt.run_messages(handle)
+            await handle.messages()
         [child] = [item for item in finished if item.agent == "worker"]
         [start] = started
         origin = child.subagent_parent
@@ -155,7 +171,7 @@ async def collaborate(store: MemoryStore | MysqlStore) -> None:
 
     def host() -> Runtime:
         return Runtime(
-            store=store, model_providers=[model], flush_interval=0.002, agents=[
+            store=store, model_providers=[model], worker=WorkerSettings(flush_interval=0.002), agents=[
                 lead, Agent("researcher", model="scripted:researcher", context_sources=[prepare]),
                 Agent("calendar", model="scripted:calendar", collaboration=Collaboration()),
             ],
@@ -222,7 +238,7 @@ async def test_cancelled_wait_does_not_stop_task_and_steering_is_addressed() -> 
     pause = Pause()
     model = ScriptedProvider([Reply(Call("list_agents")).pause_after(0, pause), Text("Revised.")])
     async with asyncio.timeout(20), Runtime(
-        store=MemoryStore(), model_providers=[model], flush_interval=0.002,
+        store=MemoryStore(), model_providers=[model], worker=WorkerSettings(flush_interval=0.002),
         agents=[Agent("lead", model="scripted", collaboration=Collaboration())],
     ) as rt:
         task = await rt.start_task("thread", "lead", "Review.", by="user:sam", request_id="req-1")
@@ -265,7 +281,7 @@ async def test_chat_launch_and_task_watch() -> None:
     agent = Agent("chat", model="scripted:chat", background_agent="research")
     assert agent.background_agent == "research"
     async with asyncio.timeout(25), Runtime(
-        store=MemoryStore(), model_providers=[model], flush_interval=0.002,
+        store=MemoryStore(), model_providers=[model], worker=WorkerSettings(flush_interval=0.002),
         agents=[agent, Agent("research", model="scripted:research", collaboration=Collaboration())],
     ) as rt:
         updates = rt.watch_tasks("room", by="user:sam")
@@ -294,7 +310,7 @@ async def test_chat_launch_and_task_watch() -> None:
 @pytest.mark.asyncio
 async def test_task_watch_checks_owner_and_reports_deletion_once() -> None:
     async with asyncio.timeout(10), Runtime(
-        store=MemoryStore(), model_providers=[ScriptedProvider()], flush_interval=0.002,
+        store=MemoryStore(), model_providers=[ScriptedProvider()], worker=WorkerSettings(flush_interval=0.002),
         agents=[Agent("lead", model="scripted", collaboration=Collaboration())],
     ) as rt:
         with pytest.raises(InvalidIdError):
@@ -348,7 +364,7 @@ async def test_cancelling_task_watch_closes_only_the_generator() -> None:
     pause = Pause()
     model = ScriptedProvider([Reply.text("Done.").pause_after(0, pause)])
     async with asyncio.timeout(15), Runtime(
-        store=MemoryStore(), model_providers=[model], flush_interval=0.002,
+        store=MemoryStore(), model_providers=[model], worker=WorkerSettings(flush_interval=0.002),
         agents=[Agent("lead", model="scripted", collaboration=Collaboration())],
     ) as rt:
         task = await rt.start_task("room", "lead", "Review.", by="user:sam", request_id="r1")
@@ -378,7 +394,7 @@ async def task_events(writer: MemoryStore | MysqlStore, reader: MemoryStore | My
     def runtime(store: MemoryStore | MysqlStore) -> Runtime:
         return Runtime(
             store=store, agents=[Agent("lead", model="scripted", collaboration=Collaboration())],
-            model_providers=[model], flush_interval=0.003, handle_signals=False,
+            model_providers=[model], worker=WorkerSettings(flush_interval=0.003), handle_signals=False,
         )
 
     async with asyncio.timeout(30), runtime(writer) as rt, runtime(reader) as observer:
@@ -389,8 +405,8 @@ async def task_events(writer: MemoryStore | MysqlStore, reader: MemoryStore | My
                 ("room", task.id, "user:pat"), ("other", task.id, "user:sam"), ("room", "unknown", "user:sam"),
             ]:
                 with pytest.raises(InvalidArgumentError, match="unknown task"):
-                    await observer.subscribe_task(thread, task_id, by=owner).open()
-            stream = await observer.subscribe_task("room", task.id, by="user:sam").open()
+                    await agui.subscribe_task(observer, thread, task_id, by=owner).open()
+            stream = await agui.subscribe_task(observer, "room", task.id, by="user:sam").open()
             seen = []
             async for part in stream:
                 seen.append(part)
@@ -398,7 +414,7 @@ async def task_events(writer: MemoryStore | MysqlStore, reader: MemoryStore | My
                     break
             assert seen[-1].event["delta"] == "Dr"
             await stream.aclose()
-            resume = await observer.subscribe_task("room", task.id, by="user:sam", after=seen[-1].seq).open()
+            resume = await agui.subscribe_task(observer, "room", task.id, by="user:sam", after=seen[-1].seq).open()
             with pytest.raises(TimeoutError):
                 await asyncio.wait_for(anext(resume), 0.04)
             await task.steer("Revise.", by="user:sam", message_id="edit")
@@ -407,13 +423,13 @@ async def task_events(writer: MemoryStore | MysqlStore, reader: MemoryStore | My
         seen.extend([f async for f in resume])
         assert "".join(f.event["delta"] for f in seen if f.event["type"] == "TEXT_MESSAGE_CONTENT") == "DraftRevised"
         assert (await task.wait()).status == "completed"
-        assert [f async for f in rt.subscribe_task("room", task.id, by="user:sam")] == seen
-        assert [f async for f in rt.subscribe_task("room", task.id, by="user:sam", after=seen[-1].seq)] == []
+        assert [f async for f in agui.subscribe_task(rt, "room", task.id, by="user:sam")] == seen
+        assert [f async for f in agui.subscribe_task(rt, "room", task.id, by="user:sam", after=seen[-1].seq)] == []
         with pytest.raises(InvalidArgumentError, match="invalid task cursor"):
-            await rt.subscribe_task("room", task.id, by="user:sam", after=2**64-1).open()
+            await agui.subscribe_task(rt, "room", task.id, by="user:sam", after=2**64-1).open()
         await rt.delete_thread("room")
         with pytest.raises(ThreadDeletedError):
-            await rt.subscribe_task("room", task.id, by="user:sam").open()
+            await agui.subscribe_task(rt, "room", task.id, by="user:sam").open()
     model.assert_done()
 
 
@@ -439,7 +455,7 @@ async def input_receipts(writer: MemoryStore | MysqlStore, reader: MemoryStore |
     def runtime(store: MemoryStore | MysqlStore) -> Runtime:
         return Runtime(
             store=store, agents=[Agent("lead", model="scripted", collaboration=Collaboration(max_messages=2))],
-            model_providers=[model], flush_interval=0.003, handle_signals=False,
+            model_providers=[model], worker=WorkerSettings(flush_interval=0.003), handle_signals=False,
         )
 
     async with asyncio.timeout(30), runtime(writer) as rt, runtime(reader) as other:
@@ -483,7 +499,7 @@ async def input_receipts(writer: MemoryStore | MysqlStore, reader: MemoryStore |
         finally:
             pause.release()
         assert (await peer.wait()).status == "completed"
-        usage = await rt.task_usage("room", task.id, by=by)
+        usage = await task.usage(by=by)
         assert len(usage.run_ids) == 2
         event = await peer.deliver_event(by=by, source="checks", event_id="e1", reference="report_1")
         assert event == TaskInputReceipt("scheduled", 1, usage.run_ids[1])

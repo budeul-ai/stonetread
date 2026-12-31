@@ -381,7 +381,7 @@ impl TaskHandle {
             .reconcile_retry(
                 target,
                 observation,
-                self.inner.settings.client_tool_timeout,
+                self.inner.settings.limits.client_tool_timeout,
                 &plan,
             )
             .await?;

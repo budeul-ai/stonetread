@@ -2,7 +2,9 @@
 use super::*;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use stonetread::AnswerKind;
+use stonetread::agui;
 use stonetread::testing::ScriptedToolset;
+use stonetread::{ErrorCode, GrantQuery, NewGrant, ToolOutcomeReason};
 
 async fn grant_options(app: App) {
     for ask in [false, true] {
@@ -32,10 +34,10 @@ async fn grant_options(app: App) {
             };
             for reuse in [false, true] {
                 let id = format!("ask-{ask}-grant-{grant}-reuse-{reuse}");
-                let options = TaskOptions::new().reuse_thread_grants(reuse);
+                let request = app.mail(&id).reuse_thread_grants(reuse);
                 app.script("mail", [send(&id), Reply::text("Done")]);
                 let before = app.sent().len();
-                let task = app.task(&rt, &id, options).await;
+                let task = rt.start_task(request).await.unwrap();
                 if ask && !(reuse && grant) {
                     let q = app.question(&task).await;
                     assert_eq!(q.remember.is_some(), reuse);
@@ -70,20 +72,15 @@ async fn grant_options(app: App) {
 
 async fn remember_on_the_originating_thread(app: App) {
     let rt = app.builder(&app.store).build().await.unwrap();
-    let reuse = TaskOptions::new().reuse_thread_grants(true);
-    let unattended = reuse.clone().refuse_questions(true);
     app.script("mail", [send("one"), Reply::text("Sent")]);
     let msg = Message::user("Make a delivery").id("user-request");
-    let task = rt
-        .start_task_for_message(&app.thread, "mail", &app.user, msg.clone(), reuse)
-        .await
-        .unwrap();
+    let request = TaskRequest::for_message(&app.thread, "mail", &app.user, msg);
+    let reuse = request.clone().reuse_thread_grants(true);
+    let task = rt.start_task(reuse.clone()).await.unwrap();
     let q = app.question(&task).await;
     assert!(q.remember.is_some());
-    for changed in [unattended.clone(), TaskOptions::new()] {
-        let retry = rt
-            .start_task_for_message(&app.thread, "mail", &app.user, msg.clone(), changed)
-            .await;
+    for changed in [reuse.refuse_questions(true), request] {
+        let retry = rt.start_task(changed).await;
         assert_eq!(retry.err().unwrap().code(), ErrorCode::InvalidArgument);
     }
     app.answer(&rt, Answer::approve(&q.id).remember(Remember::Thread))
@@ -100,24 +97,32 @@ async fn remember_on_the_originating_thread(app: App) {
     // A worker allowed to reuse the requester's grant cannot use it for someone else.
     app.script("mail", [send("other"), Reply::text("Done")]);
     let other = rt
-        .start_task_with(
-            &app.thread,
-            "mail",
-            &Author::user("other"),
-            "other",
-            "Send",
-            unattended.clone(),
+        .start_task(
+            stonetread::TaskRequest::new(
+                &app.thread,
+                "mail",
+                &Author::user("other"),
+                "other",
+                "Send",
+            )
+            .reuse_thread_grants(true)
+            .refuse_questions(true),
         )
         .await
         .unwrap();
     completed(&other).await;
     assert_eq!(app.sent().len(), 1);
     app.script("mail", [send("two"), Reply::text("Done")]);
-    completed(&app.task(&rt, "second", unattended.clone()).await).await;
+    let unattended = |id: &str| {
+        app.mail(id)
+            .reuse_thread_grants(true)
+            .refuse_questions(true)
+    };
+    completed(&rt.start_task(unattended("second")).await.unwrap()).await;
     assert_eq!(app.sent().len(), 2);
     rt.revoke_grant(grants[0].id, &app.user).await.unwrap();
     app.script("mail", [send("three"), Reply::text("Done")]);
-    let denied = app.task(&rt, "third", unattended).await;
+    let denied = rt.start_task(unattended("third")).await.unwrap();
     completed(&denied).await;
     assert_eq!(app.sent().len(), 2);
     assert_eq!(
@@ -145,7 +150,7 @@ async fn view_before_answer(app: App) {
         .await
         .unwrap();
     app.script("mail", [send("private"), Reply::text("Done")]);
-    let task = app.task(&rt, "audit", TaskOptions::new()).await;
+    let task = rt.start_task(app.mail("audit")).await.unwrap();
     let q = app.question(&task).await;
     let auditor = Author::user("auditor");
     let outsider = Author::user("outsider");
@@ -209,13 +214,13 @@ async fn account_owner_gets_only_the_question(app: App) {
         .await
         .unwrap();
     let task = rt
-        .start_task(
+        .start_task(stonetread::TaskRequest::new(
             &app.thread,
             "notes",
             &app.user,
             "private-task",
             "Post notes",
-        )
+        ))
         .await
         .unwrap();
     let questions = task.wait_for_questions(&owner).await.unwrap().unwrap();
@@ -224,7 +229,10 @@ async fn account_owner_gets_only_the_question(app: App) {
     assert_eq!(q.requested_by.as_ref(), Some(&app.user));
     assert_eq!(app.questions(&rt).await, []);
     assert_eq!(
-        rt.snapshot(&app.thread).await.unwrap().pending_questions,
+        agui::snapshot(&rt, &app.thread)
+            .await
+            .unwrap()
+            .pending_questions,
         []
     );
     assert_eq!(
@@ -262,7 +270,7 @@ async fn approval_does_not_override_a_changed_gate(app: App) {
         .await
         .unwrap();
     app.script("mail", [send("review"), Reply::text("Blocked")]);
-    let task = app.task(&rt, "policy", TaskOptions::new()).await;
+    let task = rt.start_task(app.mail("policy")).await.unwrap();
     let q = app.question(&task).await;
     blocked.store(true, Ordering::SeqCst);
     app.answer(&rt, Answer::approve(q.id)).await;
@@ -278,7 +286,7 @@ async fn approval_does_not_override_a_changed_gate(app: App) {
 async fn closed_thread_declines_an_answer_without_running(app: App) {
     let rt = app.builder(&app.store).build().await.unwrap();
     app.script("mail", [send("private")]);
-    let task = app.task(&rt, "private", TaskOptions::new()).await;
+    let task = rt.start_task(app.mail("private")).await.unwrap();
     let q = app.question(&task).await;
     rt.archive_thread(&app.thread).await.unwrap();
     assert_eq!(
@@ -308,7 +316,10 @@ async fn expired_parent_cannot_create_a_grant(app: App) {
     let rt = app
         .builder(&app.store)
         .manual_ticks()
-        .operation_timeout(Duration::from_secs(60))
+        .limits(stonetread::ExecutionLimits {
+            operation_timeout: Some(Duration::from_secs(60)),
+            ..stonetread::ExecutionLimits::default()
+        })
         .agent(
             agent("lead")
                 .collaboration(Collaboration::new())
@@ -333,13 +344,9 @@ async fn expired_parent_cannot_create_a_grant(app: App) {
         app.script("research", [wait()]);
         app.script("mail", [send("private")]);
         let root = rt
-            .start_task_with(
-                &app.thread,
-                "lead",
-                &app.user,
-                id,
-                "Work",
-                TaskOptions::new().reuse_thread_grants(true),
+            .start_task(
+                stonetread::TaskRequest::new(&app.thread, "lead", &app.user, id, "Work")
+                    .reuse_thread_grants(true),
             )
             .await
             .unwrap();
@@ -373,12 +380,9 @@ async fn expired_parent_cannot_create_a_grant(app: App) {
         } else {
             let approve = Answer::approve(&q.id).remember(Remember::Thread);
             let result = if id == "by-run" {
-                rt.answer_run(
-                    &RunRef::standalone_child(scope, &q.run_id),
-                    [approve],
-                    &app.user,
-                )
-                .await
+                rt.run_handle(&RunRef::standalone_child(scope, &q.run_id))
+                    .answer([approve], &app.user)
+                    .await
             } else {
                 rt.answer(&app.thread, [approve], &app.user).await
             };
@@ -395,7 +399,13 @@ async fn expired_parent_cannot_create_a_grant(app: App) {
         }
         rt.test_control().tick_sweep().await;
         assert_eq!(root.wait().await.unwrap().status, TaskStatus::Expired);
-        let usage = rt.task_usage(&app.thread, child, &app.user).await.unwrap();
+        let usage = rt
+            .task_handle(&app.thread, child)
+            .await
+            .unwrap()
+            .usage(&app.user)
+            .await
+            .unwrap();
         assert_eq!(usage.run_ids, [q.run_id]);
         assert!(app.sent().is_empty());
     }

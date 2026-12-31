@@ -37,6 +37,7 @@ pub(crate) struct LoopParts {
     pub(crate) models: ModelRegistry,
     pub(crate) agents: HashMap<AgentKey, Agent>,
     pub(crate) resolver: Option<Arc<dyn AgentResolver>>,
+    pub(crate) agent_policy: Option<Arc<stonetread_core::agent::AgentPolicyFn>>,
     pub(crate) tool_only_resolver: bool,
     pub(crate) gate: Option<Arc<AppGateFn>>,
     pub(crate) visibility: crate::questions::QuestionVisibility,
@@ -290,7 +291,7 @@ impl Live {
     }
 
     pub(crate) fn question_timeout(&self) -> Option<Duration> {
-        self.owned.settings.question_timeout
+        self.owned.settings.limits.question_timeout
     }
 }
 

@@ -17,7 +17,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .store(MemoryStore::new())
         .model_provider(provider.clone())
         .agent(Agent::builder("assistant").model("scripted").build()?)
-        .flush_interval(Duration::from_millis(1))
+        .worker(WorkerSettings {
+            flush_interval: Duration::from_millis(1),
+            ..WorkerSettings::default()
+        })
         .build()
         .await?;
     let thread = ThreadId::generate();
@@ -37,7 +40,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .message(Message::user("작년 것도").author("user:1")),
         )
         .await?;
-    assert_eq!(more.status, RunStatus::Queued);
+    assert_eq!(more.status, Some(RunStatus::Queued));
     answering.release();
 
     assert_eq!(first.wait().await?.text(), "지난주 회의록은 셋입니다.");

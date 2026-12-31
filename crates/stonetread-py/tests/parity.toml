@@ -3,6 +3,14 @@
 # `python -m support.parity --write` (from tests/) brings it up to date.
 
 [[pair]]
+python = "crates/stonetread-py/tests/test_run_progress.py::test_approvals_memory"
+rust = "crates/stonetread/tests/run_progress.rs::approvals_memory"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_run_progress.py::test_approvals_mysql"
+rust = "crates/stonetread/tests/run_progress.rs::approvals_mysql"
+
+[[pair]]
 python = "crates/stonetread-py/tests/test_delegated_approvals.py::test_steering_and_answers_share_the_key"
 rust = "crates/stonetread/tests/delegated_approvals/keyed.rs::steering_and_answers_share_the_key"
 
@@ -41,6 +49,18 @@ rust = "crates/stonetread/tests/tool_effects.rs::tool_effects_are_bound_to_the_o
 [[pair]]
 python = "crates/stonetread-py/tests/test_tool_effects.py::test_old_records_and_invalid_effects"
 rust = "crates/stonetread/tests/tool_effects.rs::historical"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_execution_policy.py::test_fixed_and_dynamic_share_one_policy"
+rust = "crates/stonetread/tests/execution_policy.rs::fixed_and_dynamic_share_one_policy"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_execution_policy.py::test_recheck_changed_resources_before_dispatch"
+rust = "crates/stonetread/tests/execution_policy.rs::recheck_changed_resources_before_dispatch"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_execution_policy.py::test_approval_does_not_reuse_resource_authorization"
+rust = "crates/stonetread/tests/execution_policy.rs::approval_does_not_reuse_resource_authorization"
 
 [[pair]]
 python = "crates/stonetread-py/tests/test_runtime.py::test_agent_tool_limits_require_positive_integer_counts_and_tool_names"
@@ -439,6 +459,26 @@ python = "crates/stonetread-py/tests/test_example_skills_and_toolsets.py::test_t
 rust = "crates/stonetread/tests/example_skills_and_toolsets.rs::the_mcp_toolsets_of_the_page_build"
 
 [[pair]]
+python = "crates/stonetread-py/tests/test_runtime.py::test_grouped_settings_keep_defaults_and_identify_invalid_fields"
+rust = "crates/stonetread/tests/runtime_settings.rs::defaults_unbounded_and_zero_are_distinct"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_definitions.py::test_publication_uses_only_the_authorized_batch"
+rust = "crates/stonetread/tests/agent_validator.rs::publication_uses_only_the_authorized_batch"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_definitions.py::test_memory_install"
+rust = "crates/stonetread/tests/definition_install.rs::memory_install"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_definitions.py::test_mysql_install"
+rust = "crates/stonetread/tests/definition_install.rs::mysql_install"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_definitions.py::test_preflight_shares_runtime_definition_settings_without_starting_a_worker"
+rust = "crates/stonetread/tests/runtime_settings.rs::validator_uses_definition_settings_without_a_worker_or_store"
+
+[[pair]]
 python = "crates/stonetread-py/tests/test_runtime.py::test_a_runtime_without_a_store_is_invalid_argument"
 rust = "crates/stonetread/tests/runtime.rs::a_runtime_without_a_store_is_invalid_argument"
 
@@ -531,8 +571,8 @@ python = "crates/stonetread-py/tests/test_runtime.py::test_run_handle_of_an_unkn
 rust = "crates/stonetread/tests/runtime.rs::run_handle_of_an_unknown_run_is_run_not_found"
 
 [[pair]]
-python = "crates/stonetread-py/tests/test_runtime.py::test_run_handle_status_is_the_status_at_the_read"
-rust = "crates/stonetread/tests/runtime.rs::run_handle_status_is_the_status_at_the_read"
+python = "crates/stonetread-py/tests/test_runtime.py::test_a_reattached_handle_never_caches_status"
+rust = "crates/stonetread/tests/runtime.rs::a_reattached_handle_never_caches_status"
 
 [[pair]]
 python = "crates/stonetread-py/tests/test_runtime.py::test_a_handle_made_on_another_runtime_waits_to_the_result"
@@ -791,6 +831,10 @@ python = "crates/stonetread-py/tests/test_respond.py::test_respond_run_replays_o
 rust = "crates/stonetread/tests/sdk_response.rs::replay_after_pruning_restores_only_the_requested_runs_material"
 
 [[rust_only]]
+rust = "crates/stonetread/tests/execution_policy.rs::tool_only_checks_before_execution"
+why = "The standalone ToolInvocation entry point is currently exposed by the Rust SDK."
+
+[[rust_only]]
 rust = "crates/stonetread/tests/example_client_tools.rs::the_client_tool_clock_does_not_run_while_an_interrupt_is_open"
 why = "moves the clock (feature testing)"
 
@@ -828,7 +872,7 @@ why = "prunes events with the store's own method"
 
 [[rust_only]]
 rust = "crates/stonetread/tests/example_server.rs::the_same_request_sent_twice_is_answered_once"
-why = "Replays the same request through the multi-agent HTTP route and counts routed runs; the Python replay test calls the single-agent Runtime.respond API directly."
+why = "Replays the same request through the multi-agent HTTP route and counts routed runs; the Python replay test calls the single-agent agui.respond API directly."
 
 [[rust_only]]
 rust = "crates/stonetread/tests/example_server.rs::post_runs_takes_a_long_threads_request"
@@ -1326,6 +1370,10 @@ rust = "crates/stonetread/tests/example_skills_and_toolsets.rs::skill_approval_r
 python = "crates/stonetread-py/tests/test_skill_toolset.py::test_skill_permission_inventory_resolves_pinned_keys"
 rust = "crates/stonetread/tests/example_skills_and_toolsets.rs::skill_permission_inventory_resolves_pinned_keys"
 
+[[pair]]
+python = "crates/stonetread-py/tests/test_skill_toolset.py::test_one_catalog_registration_supports_defaults_and_shared_skill_members"
+rust = "crates/stonetread/tests/tool_registration.rs::fixed_and_declarative_agents_keep_defaults_and_share_exact_references"
+
 [[python_only]]
 python = "crates/stonetread-py/tests/test_skill_toolset.py::test_guarded_skill_files_require_activation_and_observe_content_changes"
 why = "Exercises Skill.from_dir keyword binding, the Python question view and the file loader against the engine’s active version check."
@@ -1581,3 +1629,43 @@ why = "The Rust test instruments the event page reads of a custom store."
 [[pair]]
 python = "crates/stonetread-py/tests/test_skill_toolset.py::test_static_skill_document_matches_directory"
 rust = "crates/stonetread-core/src/skill.rs::stored_document_matches_directory_and_registration_keeps_content"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_definitions.py::test_declared_selectors_and_tool_origins_need_no_connection"
+rust = "crates/stonetread/tests/tool_requirements.rs::selector_becomes_a_connection_only_after_host_binding"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_background.py::test_published_chat_uses_the_declared_lead"
+rust = "crates/stonetread/tests/background_agent.rs::published_chat_uses_the_declared_lead"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_background.py::test_host_layer_requires_current_authorization"
+rust = "crates/stonetread/tests/background_agent.rs::host_layer_requires_current_authorization"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_background.py::test_background_agent_is_explicit_and_unambiguous"
+rust = "crates/stonetread/tests/background_agent.rs::background_agent_is_explicit_and_unambiguous"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_background.py::test_task_lead_policy_alone_does_not_authorize_foreground_tools"
+rust = "crates/stonetread/tests/background_agent.rs::unsupported_turns_and_missing_admission_never_offer_commands"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_background.py::test_dynamic_background_policy"
+rust = "crates/stonetread/tests/teams/background.rs::dynamic_background_policy"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_background.py::test_host_changes_before_commit"
+rust = "crates/stonetread/tests/teams/background.rs::host_changes_before_commit"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_background.py::test_memory_origins"
+rust = "crates/stonetread/tests/task_origin.rs::memory_origins"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_background.py::test_mysql_origins"
+rust = "crates/stonetread/tests/task_origin.rs::mysql_origins"
+
+[[pair]]
+python = "crates/stonetread-py/tests/test_background.py::test_continuation_preserves_origin_and_publication_identity"
+rust = "crates/stonetread/tests/task_origin.rs::memory_origins"

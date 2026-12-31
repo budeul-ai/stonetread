@@ -20,7 +20,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .model("scripted:reviewer")
                 .build()?,
         )
-        .flush_interval(Duration::from_millis(1))
+        .worker(WorkerSettings {
+            flush_interval: Duration::from_millis(1),
+            ..WorkerSettings::default()
+        })
         .build()
         .await?;
     let thread = ThreadId::generate();

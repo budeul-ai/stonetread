@@ -249,7 +249,7 @@ let more = runtime
             .message(Message::user("작년 것도").author("user:1")),
     )
     .await?;
-assert_eq!(more.status, RunStatus::Queued);
+assert_eq!(more.status, Some(RunStatus::Queued));
 answering.release();
 
 assert_eq!(first.wait().await?.text(), "지난주 회의록은 셋입니다.");

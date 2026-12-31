@@ -112,7 +112,7 @@ agent = Agent("notes", model="scripted", skills=list(skills.values()))
 
 ```rust
 let text = "/meeting-notes 오늘 회의를 정리해 줘";
-let mut request = RunRequest::new("notes-chat", "notes").message(Message::user(text));
+let mut request = RunRequest::new("notes-chat", "notes").message(text);
 if let Some(name) = text
     .split_whitespace()
     .next()

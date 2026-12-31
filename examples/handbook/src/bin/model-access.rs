@@ -5,10 +5,8 @@ use std::sync::{
 };
 
 use anyhow::ensure;
-use stonetread::ModelProvider;
 use stonetread::model::{ModelError, ModelRequest, ModelStream, ModelToolContext};
-use stonetread::prelude::*;
-use stonetread::testing::ScriptedProvider;
+use stonetread::{ModelProvider, prelude::*, testing::ScriptedProvider};
 
 struct LoanDesk {
     reader: Author,
@@ -80,7 +78,7 @@ async fn main() -> anyhow::Result<()> {
         .run(
             RunRequest::new(&desk.room, "librarian")
                 .requested_by(&desk.reader)
-                .message(Message::user("When is my loan due?")),
+                .message("When is my loan due?"),
         )
         .await?
         .wait()

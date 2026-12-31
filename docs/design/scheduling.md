@@ -10,7 +10,7 @@
 | --- | --- | --- |
 | 접수 | 대화에 같은 Run ID가 있음 | 기존 실행을 반환한다. 별도 실행을 원하는 요청은 고유한 ID를 사용한다. |
 | 접수 | 같은 대화·Agent·요청자에게 대기 Run이 있음 | 기존 대기 Run에 합친다. 선택한 Skill은 합집합, 화면 도구는 마지막에 명시한 목록을 쓴다. 새로 지정한 Run ID는 `merged` 행으로 남는다. |
-| 시작 | 실행 범위가 열려 있고 실행 중인 Run이 없으며 이 Agent가 차단 질문을 기다리지 않음 | 선행 조건도 풀렸다면 시작할 수 있다. 대화별 동시 실행 수는 1이다. 서로 다른 대화는 워커의 `max_concurrent_runs` 범위에서 병행한다. 기본값은 64다. |
+| 시작 | 실행 범위가 열려 있고 실행 중인 Run이 없으며 이 Agent가 차단 질문을 기다리지 않음 | 선행 조건도 풀렸다면 시작할 수 있다. 대화별 동시 실행 수는 1이다. 서로 다른 대화는 워커의 `worker.max_concurrent_runs` 범위에서 병행한다. 기본값은 64다. |
 | 모델 호출 직전 | 같은 요청자·Agent의 일반 대기 Run이 있고 실행 중 입력 읽기가 켜짐 | 별도 선행 조건·지정 Skill·이어가기 작업이 없을 때만 실행 중인 Run으로 병합한다. |
 | 마지막 답변 작성 중 | 새 입력을 읽을 모델 단계가 남지 않음 | 대기 Run은 따로 실행한다. 아직 읽지 않은 질문 답변은 종료 트랜잭션에서 읽을 Run을 확보한다. |
 
@@ -174,6 +174,8 @@ async def plan_release(ctx: ToolContext, version: str) -> str:
 **Rust**
 
 ```rust
+use stonetread::agui;
+
 async fn messages(
     State(rt): State<Runtime>,
     Extension(user): Extension<Author>,

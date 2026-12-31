@@ -243,7 +243,7 @@ async fn settle(inner: &Inner, team: &mut Team, id: &str, run: &RunRecord, now: 
     if run.status == RunStatus::Succeeded {
         let result = inner
             .health
-            .with_deadline(crate::handle::finished_run(&*inner.store, run, false))
+            .with_deadline(crate::handle::finished_run(&inner.reads(), run, false))
             .await?;
         team.finish_turn(id, result.text(), now)
     } else {
@@ -403,7 +403,8 @@ async fn advance(inner: &Arc<Inner>, row: &TeamRecord, team: &mut Team, now: i64
         let run = if let Some(run) = run {
             run
         } else {
-            if inner.settings.operation_max_tokens.is_some() && (settling || !team.stops.is_empty())
+            if inner.settings.limits.operation_max_tokens.is_some()
+                && (settling || !team.stops.is_empty())
             {
                 continue;
             }

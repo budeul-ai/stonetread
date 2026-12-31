@@ -149,7 +149,7 @@ async fn an_expired_retry_question_says_nobody_answered() {
         .then_call("t", json!({}))
         .then_text("아무도 답하지 않았습니다");
     let h = Setup::new(2)
-        .settings(|settings| settings.question_timeout = Some(Duration::from_secs(600)))
+        .settings(|settings| settings.limits.question_timeout = Some(Duration::from_secs(600)))
         .agents(Parts::new(&model).agent(agent("a").tool(tool.approval()).build().unwrap()))
         .memory()
         .await;
@@ -196,7 +196,7 @@ async fn approval_with_timeout(
 ) -> (Harness, ExecutionScope, QuestionId, ScriptedProvider) {
     let model = ScriptedProvider::new().then(reply);
     let h = Setup::new(1)
-        .settings(move |settings| settings.question_timeout = question_timeout)
+        .settings(move |settings| settings.limits.question_timeout = question_timeout)
         .agents(Parts::new(&model).agent(agent("a").tool(tool).build().unwrap()))
         .memory()
         .await;
@@ -252,7 +252,7 @@ async fn an_expired_waiting_ask_user_is_read_by_the_agents_next_run() {
         .then_call("ask_user", json!({"question": "언제?", "wait": true}))
         .then_text("답이 없었네요");
     let h = Setup::new(1)
-        .settings(|settings| settings.question_timeout = Some(Duration::from_secs(60)))
+        .settings(|settings| settings.limits.question_timeout = Some(Duration::from_secs(60)))
         .agents(Parts::new(&model).agent(agent("a").tool(ask_user()).build().unwrap()))
         .memory()
         .await;
@@ -318,7 +318,7 @@ async fn a_question_that_does_not_wait_expires_and_its_card_closes() {
         .then_call("plan", json!({}))
         .then_text("물어 두었습니다");
     let h = Setup::new(1)
-        .settings(|settings| settings.question_timeout = Some(Duration::from_secs(60)))
+        .settings(|settings| settings.limits.question_timeout = Some(Duration::from_secs(60)))
         .agents(Parts::new(&model).agent(agent("a").tool(tool).build().unwrap()))
         .memory()
         .await;
@@ -361,7 +361,7 @@ async fn a_new_interrupt_stops_the_clock_and_the_last_one_closing_starts_it_agai
         ],
     );
     let h = Setup::new(1)
-        .settings(|settings| settings.client_tool_timeout = Duration::from_secs(60))
+        .settings(|settings| settings.limits.client_tool_timeout = Duration::from_secs(60))
         .agents(
             Parts::new(&model)
                 .agent(agent_own("a").build().unwrap())
@@ -880,7 +880,7 @@ async fn an_absorbed_request_with_client_tools_replaces_the_queued_runs() {
             )
             .await
             .unwrap();
-        assert_eq!(queued.status, RunStatus::Queued);
+        assert_eq!(queued.status, Some(RunStatus::Queued));
         let mut again = ask(&t, "a").message(mine("그리고")).requested_by(minsu());
         if let Some(tools) = absorbed.clone() {
             again = again.client_tools(tools);

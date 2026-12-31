@@ -1,6 +1,6 @@
 //! What the help desk does with finished runs, and who may answer what.
 
-use stonetread::prelude::*;
+use stonetread::{FinishedRun, ObserverError, PendingQuestion, RunObserver, ToolCall, prelude::*};
 
 use crate::shop::{FeedItem, Shop};
 
@@ -90,7 +90,8 @@ impl Handoff {
         // A user who explicitly requested both agents already owns an ops step.
         // This applies even when support just resumed from a client tool call.
         if let Some(plan) = runtime
-            .dispatch_for_run(&RunRef::new(thread, run.run_id.clone()))
+            .run_handle(&RunRef::new(thread, run.run_id.clone()))
+            .dispatch()
             .await
             .map_err(ObserverError::from_error)?
             && plan

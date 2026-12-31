@@ -4,6 +4,7 @@ use super::{
     wait, waiting,
 };
 use stonetread::prelude::*;
+use stonetread::{ErrorCode, ExecutionScope, TaskSnapshot, TaskStatus};
 
 async fn lookup_by_request(store: Shared, clock: ClockOffset) {
     let model = ScriptedProvider::new()
@@ -31,13 +32,12 @@ async fn lookup_by_request(store: Shared, clock: ClockOffset) {
     let active = start(&first, &t).await;
     waiting(&active).await;
     let answered = first
-        .start_task_for_message(
+        .start_task(TaskRequest::for_message(
             &t,
             "quick",
             &by,
             Message::user("File this note").id("note-2"),
-            TaskOptions::new(),
-        )
+        ))
         .await
         .unwrap();
     assert_eq!(answered.wait().await.unwrap().status, TaskStatus::Completed);

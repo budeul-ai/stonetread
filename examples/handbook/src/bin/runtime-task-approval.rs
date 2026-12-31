@@ -4,7 +4,6 @@ use std::time::Duration;
 
 use anyhow::{Context, ensure};
 use serde_json::{Value, json};
-use stonetread::ToolCallStatus;
 use stonetread::prelude::*;
 use stonetread::testing::{Reply, ScriptedProvider};
 
@@ -44,15 +43,14 @@ async fn main() -> anyhow::Result<()> {
         .await?;
     let thread = ThreadId::generate();
     let owner = Author::user("sam");
-    let task = rt
-        .start_task(
-            &thread,
-            "mail",
-            &owner,
-            "minutes-1",
-            "두 사람에게 회의록 보내기",
-        )
-        .await?;
+    let request = TaskRequest::new(
+        &thread,
+        "mail",
+        &owner,
+        "minutes-1",
+        "두 사람에게 회의록 보내기",
+    );
+    let task = rt.start_task(request).await?;
 
     let questions = tokio::time::timeout(Duration::from_secs(10), task.wait_for_questions(&owner))
         .await??

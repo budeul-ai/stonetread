@@ -7,6 +7,7 @@ pub mod sse;
 
 use std::future::Future;
 use std::time::Duration;
+use stonetread::agui;
 
 use serde_json::{Value, json};
 use stonetread::agui::RunAgentInput;
@@ -22,12 +23,20 @@ pub fn scripted_agent(key: &str, tools: Vec<stonetread::Tool>) -> Agent {
         .expect("a test agent builds")
 }
 
+/// Keep the short write cycle when a test overrides other worker fields.
+pub fn test_worker() -> stonetread::WorkerSettings {
+    stonetread::WorkerSettings {
+        flush_interval: Duration::from_millis(2),
+        ..stonetread::WorkerSettings::default()
+    }
+}
+
 /// A builder on `store` and `provider`, with a 2 ms write cycle.
 pub fn builder(store: &MemoryStore, provider: &ScriptedProvider) -> RuntimeBuilder {
     Runtime::builder()
         .store(store.clone())
         .model_provider(provider.clone())
-        .flush_interval(Duration::from_millis(2))
+        .worker(test_worker())
 }
 
 /// A tool that asks for approval on every call and returns "done".
@@ -154,10 +163,13 @@ pub async fn server_turn() -> tokio::sync::MutexGuard<'static, ()> {
 
 /// Waits until the thread has no run that is running, through the Runtime only.
 pub async fn wait_idle_of(runtime: &Runtime, thread: &ThreadId) {
-    let mut frames = runtime
-        .subscribe(thread, stonetread::Subscribe::join().until_idle())
-        .await
-        .expect("a subscription");
+    let mut frames = agui::subscribe(
+        runtime,
+        thread,
+        stonetread::agui::Subscribe::join().until_idle(),
+    )
+    .await
+    .expect("a subscription");
     within("the thread to be idle", async {
         while let Some(frame) = frames.next().await {
             frame.expect("the subscription stays readable until the thread is idle");

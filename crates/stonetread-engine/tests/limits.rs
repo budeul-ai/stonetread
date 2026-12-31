@@ -49,7 +49,11 @@ async fn an_observer_name_beyond_its_limit_is_refused_at_build() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_worker_name_beyond_its_limit_is_refused_at_build() {
     let settings = EngineSettings {
-        worker_name: "w".repeat(129),
+        worker: stonetread_engine::WorkerSettings {
+            name: "w".repeat(129),
+            ..stonetread_engine::WorkerSettings::default()
+        },
+
         ..EngineSettings::default()
     };
     let refused = builder().settings(settings).start().await;

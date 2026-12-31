@@ -15,6 +15,10 @@ use std::time::Duration;
 use serde_json::json;
 use stonetread::prelude::*;
 use stonetread::testing::{Pause, Reply, ScriptedProvider, observers_delivered};
+use stonetread::{
+    ErrorCode, FinishedRun, ObserverError, RunObserver, RunStatus, SubagentContext,
+    callbacks::BoxFuture,
+};
 use stonetread::{Role, SubagentParent};
 use support::builder;
 
@@ -87,8 +91,11 @@ async fn runtime(
                 .build()?,
         )
         .observer("app", finished)
-        .subagent_timeout(Duration::from_mins(15))
-        .max_subagents_per_step(4)
+        .limits(stonetread::ExecutionLimits {
+            subagent_timeout: Duration::from_mins(15),
+            max_subagents_per_step: 4,
+            ..stonetread::ExecutionLimits::default()
+        })
         .build()
         .await
 }
@@ -139,7 +146,7 @@ async fn a_lead_hands_a_task_to_a_researcher_and_reads_its_answer() -> stonetrea
     let activity = runtime.thread_activity(&thread).await?;
     assert!(activity.subagents_pending);
     assert!(!activity.is_idle());
-    let held = runtime.run_messages(&task.run).await?;
+    let held = runtime.run_handle(&task.run).messages().await?;
     assert_eq!(held.len(), 2, "the background, then the task");
     assert_eq!(held[0].message.role, Role::Developer);
     assert!(
@@ -160,7 +167,7 @@ async fn a_lead_hands_a_task_to_a_researcher_and_reads_its_answer() -> stonetrea
         result.text(),
         "ACME made 10 billion in 2025, says its annual report."
     );
-    let child = runtime.run_handle(&task.run).await?.wait().await?;
+    let child = runtime.run_handle(&task.run).wait().await?;
     assert_eq!(child.text(), "10 billion, from the 2025 annual report.");
     let noted = noted.lock().unwrap().clone().unwrap();
     assert_eq!(noted.run_id(), &handle.run_ref().run_id);
@@ -195,7 +202,7 @@ async fn a_lead_hands_a_task_to_a_researcher_and_reads_its_answer() -> stonetrea
     );
 
     // A conversation's run is read with `stored_messages`.
-    let refused = runtime.run_messages(&handle.run_ref()).await.unwrap_err();
+    let refused = handle.messages().await.unwrap_err();
     assert_eq!(refused.code(), ErrorCode::InvalidArgument);
     runtime.shutdown().await;
     provider.assert_done();
@@ -207,15 +214,24 @@ async fn the_builder_refuses_settings_out_of_range_and_the_engines_observer_name
     let provider = ScriptedProvider::new();
     let refusals = [
         builder(&MemoryStore::new(), &provider)
-            .max_subagents_per_step(0)
+            .limits(stonetread::ExecutionLimits {
+                max_subagents_per_step: 0,
+                ..stonetread::ExecutionLimits::default()
+            })
             .build()
             .await,
         builder(&MemoryStore::new(), &provider)
-            .max_subagents_per_step(65)
+            .limits(stonetread::ExecutionLimits {
+                max_subagents_per_step: 65,
+                ..stonetread::ExecutionLimits::default()
+            })
             .build()
             .await,
         builder(&MemoryStore::new(), &provider)
-            .subagent_timeout(Duration::from_millis(500))
+            .limits(stonetread::ExecutionLimits {
+                subagent_timeout: Duration::from_millis(500),
+                ..stonetread::ExecutionLimits::default()
+            })
             .build()
             .await,
         builder(&MemoryStore::new(), &provider)

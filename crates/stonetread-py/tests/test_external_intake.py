@@ -10,16 +10,33 @@ from typing import Any
 import pytest
 
 from stonetread import (
-    MAX_OUTPUT_PAGE_SCAN, AcceptedMessage, Agent, Author, ExternalMessage, InvalidArgumentError,
-    InvalidIdError, MemoryStore, Message, MysqlStore, OutputCursor, OutputMessage, OutputPage,
-    RunNotFoundError, RunRef, Runtime, ThreadDeletedError, ThreadNotFoundError, ToolCall,
+    agui,
+    WorkerSettings,
+    AcceptedMessage,
+    Agent,
+    Author,
+    ExternalMessage,
+    MemoryStore,
+    Message,
+    RunRef,
+    Runtime,
+    ToolCall,
 )
+from stonetread.errors import (
+    InvalidArgumentError,
+    InvalidIdError,
+    RunNotFoundError,
+    ThreadDeletedError,
+    ThreadNotFoundError,
+)
+from stonetread.output import MAX_OUTPUT_PAGE_SCAN, OutputCursor, OutputMessage, OutputPage
+from stonetread.store import MysqlStore
 from stonetread.testing import Pause, Reply, ScriptedProvider, Text
 
 
 def host(store: MemoryStore | MysqlStore, model: ScriptedProvider) -> Runtime:
     return Runtime(
-        store=store, model_providers=[model], handle_signals=False, flush_interval=0.001,
+        store=store, model_providers=[model], handle_signals=False, worker=WorkerSettings(flush_interval=0.001),
         agents=[Agent("assistant", model="scripted"), Agent("reviewer", model="scripted")],
     )
 
@@ -38,7 +55,7 @@ async def deliveries(left: MemoryStore | MysqlStore, right: MemoryStore | MysqlS
         assert a.message_seq == b.message_seq == 1
         assert a.run.run_ref == b.run.run_ref and a.run.run_id != event.request_key
         assert (await a.run.wait()).text == "first"
-        assert await second.dispatch_for_run(b.run) is None
+        assert await b.run.dispatch() is None
         await first.shutdown()
         replay = await second.accept_message("t", "assistant", event, by=Author("user:sam", name="New"))
         assert replay.replayed and replay.message_seq == 1
@@ -183,17 +200,18 @@ async def test_accept_agui_commits_once_without_a_stream() -> None:
         "tools": [], "context": [], "forwardedProps": {}, "state": {},
     }
     async with asyncio.timeout(5), host(MemoryStore(), model) as rt:
-        await rt.accept_agui("t", "assistant", MappingProxyType(body), by="user:sam")
-        await rt.accept_agui("t", "assistant", json.dumps(body), by="user:sam")
-        await rt.accept_agui("t", "assistant", json.dumps(body).encode(), by="user:sam")
-        async for event in rt.subscribe("t", beginning=True, until_idle=True):
+        await agui.accept(rt, "t", "assistant", MappingProxyType(body), by="user:sam")
+        await agui.accept(rt, "t", "assistant", json.dumps(body), by="user:sam")
+        await agui.accept(rt, "t", "assistant", json.dumps(body).encode(), by="user:sam")
+        async for event in agui.subscribe(rt, "t", beginning=True, until_idle=True):
             if event.event["type"] == "RUN_FINISHED" and (await rt.read_output_page("t")).messages:
                 break
         [message] = (await rt.read_output_page("t")).messages
         assert message.text == "response"
-        assert await rt.dispatch_for_run(RunRef(None, "independent")) is None
         with pytest.raises(RunNotFoundError):
-            await rt.dispatch_for_run(RunRef("t", "missing"))
+            await rt.run_handle(RunRef(None, "independent")).current_status()
+        with pytest.raises(RunNotFoundError):
+            await rt.run_handle(RunRef("t", "missing")).current_status()
         with pytest.raises(TypeError):
-            await rt.dispatch_for_run("bad-ref")  # type: ignore[arg-type]
+            rt.run_handle("bad-ref")  # type: ignore[arg-type]
     model.assert_done()

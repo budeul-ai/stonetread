@@ -10,10 +10,26 @@ from typing import Any
 import pytest
 
 from stonetread import (
-    Agent, AguiRunOptions, Author, Collaboration, InvalidArgumentError, InvalidIdError,
-    MemoryStore, Message, MysqlStore, OutputSpeed, RunUsage, Runtime, Skill, Subagent,
-    TaskUsage, ThreadUsage, Usage,
+    agui,
+    WorkerSettings,
+    Agent,
+    Author,
+    Collaboration,
+    MemoryStore,
+    Message,
+    OutputSpeed,
+    RunUsage,
+    RunRef,
+    Runtime,
+    Skill,
+    Subagent,
+    TaskUsage,
+    ThreadUsage,
+    Usage,
 )
+from stonetread.agui import AguiRunOptions
+from stonetread.errors import InvalidArgumentError, InvalidIdError, RunNotFoundError
+from stonetread.store import MysqlStore
 from stonetread.testing import Call, Pause, Reply, ScriptedProvider, Text
 
 
@@ -34,33 +50,33 @@ async def tracked_admission(store: MemoryStore | MysqlStore) -> None:
     with pytest.raises(TypeError, match="skills"):
         AguiRunOptions(skills="brief")
     async with asyncio.timeout(10), Runtime(
-        store=store, model_providers=[model], agents=[agent], flush_interval=0.002,
+        store=store, model_providers=[model], agents=[agent], worker=WorkerSettings(flush_interval=0.002),
     ) as rt:
         with pytest.raises(InvalidArgumentError):
-            await rt.accept_agui_with("other", "lead", request, by=owner, options=options)
+            await agui.accept_with(rt, "other", "lead", request, by=owner, options=options)
         with pytest.raises(InvalidIdError):
-            await rt.accept_agui_with("t", "lead", request, by=owner, options=AguiRunOptions(starts_after="bad id"))
+            await agui.accept_with(rt, "t", "lead", request, by=owner, options=AguiRunOptions(starts_after="bad id"))
         assert await rt.stored_messages("t") == []
-        ids = await rt.accept_agui_with("t", "lead", MappingProxyType(request), by=owner, options=options)
+        ids = await agui.accept_with(rt, "t", "lead", MappingProxyType(request), by=owner, options=options)
         assert ids == ["client-run"]
         for body in (json.dumps(request), json.dumps(request).encode()):
-            assert await rt.accept_agui_with("t", "lead", body, by=owner, options=options) == ids
-        result = await (await rt.run_handle("t", ids[0])).wait()
+            assert await agui.accept_with(rt, "t", "lead", body, by=owner, options=options) == ids
+        result = await rt.run_handle(RunRef("t", ids[0])).wait()
         assert result.text == "Summary."
         for after, body in ((None, json.dumps(request)), (0, json.dumps(request).encode())):
-            stream = await rt.respond_with("t", "lead", body, by=owner, after=after, options=options)
+            stream = await agui.respond_with(rt, "t", "lead", body, by=owner, after=after, options=options)
             frames = [frame async for frame in stream]
             assert frames[-1].event["type"] == "RUN_FINISHED"
             assert frames[-1].event["runId"] == ids[0]
             assert (frames[-1].seq is None) == (after is None)
             assert "".join(f.event.get("delta", "") for f in frames) == result.text
             with pytest.raises(InvalidArgumentError):
-                await rt.respond_with("t", "lead", request, by=owner, after=after)
+                await agui.respond_with(rt, "t", "lead", request, by=owner, after=after)
         assert len(model.requests) == 1
         assert model.requests[0].instructions.count("Always cite the ledger.") == 1
         assert "pick_date" in model.requests[0].tool_names
         with pytest.raises(InvalidArgumentError):
-            await rt.accept_agui_with("t", "lead", request, by=owner)
+            await agui.accept_with(rt, "t", "lead", request, by=owner)
         assert len(await rt.stored_messages("t")) == 2
     model.assert_done()
 
@@ -102,7 +118,7 @@ async def usage_report(store: MemoryStore | MysqlStore) -> None:
     lead = Agent("lead", model="scripted:lead", collaboration=Collaboration(),
                  subagents=[Subagent("worker", "Collect evidence.")])
     async with asyncio.timeout(30), Runtime(
-        store=store, model_providers=[model], flush_interval=0.002,
+        store=store, model_providers=[model], worker=WorkerSettings(flush_interval=0.002),
         agents=[lead, Agent("worker", model="scripted:worker")],
     ) as rt:
         run = await rt.run("t", "lead", messages=[Message.user("Private question", author=owner)])
@@ -114,6 +130,11 @@ async def usage_report(store: MemoryStore | MysqlStore) -> None:
         child = first.runs[1]
         assert child.parent_run_id == run.run_id and child.task_id is None
         assert child.status == "succeeded" and child.steps == 1 and isinstance(child.usage, Usage)
+        parent = await run.progress(by=owner)
+        assert parent.origin == run.run_ref and parent.current.run_id == first.runs[-1].run_id
+        assert parent.usage == total([r.usage for r in first.runs if r.kind == "thread" and r.usage is not None])
+        with pytest.raises(RunNotFoundError):
+            await rt.run_handle(RunRef("t", child.run_id)).progress(by=owner)
         root = await rt.start_task("t", "lead", "Private research", by=owner, request_id="r1")
         try:
             await pause.entered()
@@ -121,17 +142,19 @@ async def usage_report(store: MemoryStore | MysqlStore) -> None:
             assert pending.active
             [worker] = [r for r in pending.runs if r.kind == "team" and r.agent == "worker"]
             assert worker.status == "running" and worker.usage is None
+            with pytest.raises(RunNotFoundError):
+                await rt.run_handle(RunRef("t", worker.run_id)).progress(by=owner)
             assert (await rt.thread_usage("t", by="user:lee")) == ThreadUsage("t", Usage(), False, (), ())
             for by, task_id in [("user:lee", root.id), (owner, "missing")]:
                 with pytest.raises(InvalidArgumentError):
-                    await rt.task_usage("t", task_id, by=by)
+                    await (await rt.task_handle("t", task_id)).usage(by=by)
         finally:
             pause.release()
         assert (await root.wait()).status == "completed"
         view = await rt.thread_usage("t", by=owner)
         assert not view.active and "Private" not in repr(view)
         assert view.usage == total([r.usage for r in view.runs if r.usage is not None])
-        report = await rt.task_usage("t", root.id, by=owner)
+        report = await root.usage(by=owner)
         assert isinstance(report, TaskUsage) and report in view.tasks
         [subtask] = [task for task in view.tasks if task.parent_id == root.id]
         assert worker.task_id == subtask.task_id and subtask.root_id == root.id

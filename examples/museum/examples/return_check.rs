@@ -2,12 +2,11 @@
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 use stonetread::model::{ChatMessage, ModelError, ModelProvider, ModelRequest, ModelStream};
-use stonetread::prelude::*;
-use stonetread::testing::ScriptedProvider;
-use stonetread::time::UtcDateTime;
+use stonetread::store::{RetryTarget, ToolObservation};
 use stonetread::{
-    RetryTarget, ToolCallStatus, ToolObservation, Toolset, ToolsetCall, ToolsetCallError,
-    ToolsetListing, ToolsetOutput, ToolsetTool,
+    CallOrigin, ToolCallId, ToolConnection, ToolOutcomeReason, Toolset, ToolsetCall,
+    ToolsetCallError, ToolsetListing, ToolsetOutput, ToolsetTool, prelude::*,
+    testing::ScriptedProvider, time::UtcDateTime,
 };
 
 const LOAN: &str = "L-17";
@@ -221,13 +220,13 @@ async fn main() -> stonetread::Result<()> {
     let thread = ThreadId::generate();
     let first = open(store.clone(), &desk, LocalModel).await?;
     let task = first
-        .start_task(
+        .start_task(stonetread::TaskRequest::new(
             &thread,
             "desk",
             &owner,
             "return-17",
             "Return folio F-18 on loan L-17",
-        )
+        ))
         .await?;
     let approval = task
         .wait_for_questions(&owner)
@@ -330,7 +329,13 @@ async fn a_new_call_id_cannot_return_the_same_loan_twice() -> stonetread::Result
         .then_text("Checked the register. No second return was sent.");
     let rt = open(MemoryStore::new(), &desk, model.clone()).await?;
     let task = rt
-        .start_task(&thread, "desk", &owner, "repeat", "Return the folio")
+        .start_task(stonetread::TaskRequest::new(
+            &thread,
+            "desk",
+            &owner,
+            "repeat",
+            "Return the folio",
+        ))
         .await?;
     let approval = task
         .wait_for_questions(&owner)
@@ -408,7 +413,13 @@ async fn a_curator_delegates_the_return_without_inheriting_the_desk_account()
     let thread = ThreadId::generate();
     let first = open(store.clone(), &desk, model.clone()).await?;
     let lead = first
-        .start_task(&thread, "curator", &owner, "return-18", "Check the loan")
+        .start_task(stonetread::TaskRequest::new(
+            &thread,
+            "curator",
+            &owner,
+            "return-18",
+            "Check the loan",
+        ))
         .await?;
     let approval = lead
         .wait_for_questions(&owner)

@@ -1,6 +1,5 @@
 //! A library desk reads the newest notes first. Only the host sees catalog metadata.
-use stonetread::prelude::*;
-use stonetread::testing::ScriptedProvider;
+use stonetread::{output::MessageCursor, prelude::*, testing::ScriptedProvider};
 
 #[tokio::main]
 async fn main() -> stonetread::Result<()> {

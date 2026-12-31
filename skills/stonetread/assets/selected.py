@@ -14,10 +14,10 @@ def delivery_count() -> str:
 
 async def main() -> None:
     weekly = Skill("weekly", "Weekly delivery report", "Include a count for this week.",
-                   tools=["delivery_count"])
+                   tool_refs=["delivery_count"])
     catalog = AgentCatalog(
         models={"local": ("scripted", "desk")},
-        skill_tools=[delivery_count],
+        tools=[delivery_count], skill_only=["delivery_count"],
         skills=[weekly],
     )
     store = MemoryStore()
@@ -32,15 +32,16 @@ async def main() -> None:
         role = AgentSpec.from_yaml(
             "key: desk\nmodel: local\ninstructions: Help with deliveries.\nskills: [weekly]"
         )
-        await definitions.create(await runtime.check_agent(role), by="editor")
+        validator = await runtime.validator()
+        await definitions.create(await validator.check(role), by="editor")
         hello = await runtime.start_task("desk", "desk", "Hello", by="sam", request_id="hello")
         assert (await hello.wait()).status == "completed"
         request = Message.user("Weekly count", id="week-4")
-        report = await runtime.start_task_for_message(
+        report = await runtime.start_task(
             "desk", "desk", request, by="sam", skills=["weekly"],
         )
         assert (await report.wait()).status == "completed"
-        replay = await runtime.start_task_for_message(
+        replay = await runtime.start_task(
             "desk", "desk", request, by="sam", skills=["weekly"],
         )
         assert replay.id == report.id

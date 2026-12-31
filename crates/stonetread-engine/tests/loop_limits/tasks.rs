@@ -6,7 +6,7 @@ use stonetread_core::{
     ToolCallStatus::{Denied, Succeeded},
     Usage,
 };
-use stonetread_engine::{TaskEvent, TaskHandle, TaskOptions};
+use stonetread_engine::{TaskEvent, TaskHandle};
 use stonetread_model_provider::scripted::{Pause, Reply, ScriptedProvider};
 
 fn wait_for_event() -> Reply {
@@ -66,13 +66,13 @@ async fn task_tool_limits_span_event_turns_on_another_worker(backend: Backend) {
     let first = h
         .a()
         .engine
-        .start_task(
-            &"limits".into(),
-            "lead".into(),
+        .start_task(stonetread_engine::TaskRequest::new(
+            "limits",
+            "lead",
             &person("sam"),
             "first",
             "work",
-        )
+        ))
         .await
         .unwrap();
     let resumed = wake_on_peer(&h, &first).await;
@@ -123,8 +123,8 @@ async fn task_limits_share_one_history_read(backend: Backend) {
     let Some(h) = Setup::new(2)
         .agents(one(&model, lead))
         .settings(|s| {
-            s.operation_max_tokens = Some(28);
-            s.operation_timeout = Some(std::time::Duration::from_mins(5));
+            s.limits.operation_max_tokens = Some(28);
+            s.limits.operation_timeout = Some(std::time::Duration::from_mins(5));
         })
         .on(backend)
         .await
@@ -134,7 +134,13 @@ async fn task_limits_share_one_history_read(backend: Backend) {
     let first = h
         .a()
         .engine
-        .start_task(&"usage".into(), "lead".into(), &person("sam"), "aa", "work")
+        .start_task(stonetread_engine::TaskRequest::new(
+            "usage",
+            "lead",
+            &person("sam"),
+            "aa",
+            "work",
+        ))
         .await
         .unwrap();
     h.b().store.forget();
@@ -172,7 +178,7 @@ async fn task_model_budget_counts_compaction_before_an_event_wait(backend: Backe
         .unwrap();
     let Some(h) = Setup::new(2)
         .agents(one(&model, lead))
-        .settings(|s| s.operation_max_model_calls = Some(2))
+        .settings(|s| s.limits.operation_max_model_calls = Some(2))
         .on(backend)
         .await
     else {
@@ -186,13 +192,15 @@ async fn task_model_budget_counts_compaction_before_an_event_wait(backend: Backe
     let task = h
         .a()
         .engine
-        .start_task_with(
-            &"compact".into(),
-            "lead".into(),
-            &person("sam"),
-            "compact",
-            "work",
-            TaskOptions::new().inherit_context(true),
+        .start_task(
+            stonetread_engine::TaskRequest::new(
+                "compact",
+                "lead",
+                &person("sam"),
+                "compact",
+                "work",
+            )
+            .inherit_context(true),
         )
         .await
         .unwrap();
@@ -254,7 +262,7 @@ async fn followup_on_the_same_instance_has_its_own_tool_limit(backend: Backend) 
         .unwrap();
     let Some(h) = Setup::new(1)
         .agents(one(&model, lead).agent(worker))
-        .settings(|s| s.operation_max_model_calls = Some(16))
+        .settings(|s| s.limits.operation_max_model_calls = Some(16))
         .on(backend)
         .await
     else {
@@ -264,7 +272,13 @@ async fn followup_on_the_same_instance_has_its_own_tool_limit(backend: Backend) 
     let root = h
         .a()
         .engine
-        .start_task(&thread, "lead".into(), &person("sam"), "one", "Save twice")
+        .start_task(stonetread_engine::TaskRequest::new(
+            &thread,
+            "lead",
+            &person("sam"),
+            "one",
+            "Save twice",
+        ))
         .await
         .unwrap();
     pause.entered().await;

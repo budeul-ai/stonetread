@@ -53,13 +53,25 @@ async fn scenario() -> stonetread::Result<()> {
     let first = desk(ledger.clone(), &model, &pickups).await?;
     let crate_id = "loan-18-crate";
     let packing = first
-        .start_task(&exhibition, "shipping", &by, crate_id, "Arrange pickup")
+        .start_task(stonetread::TaskRequest::new(
+            &exhibition,
+            "shipping",
+            &by,
+            crate_id,
+            "Arrange pickup",
+        ))
         .await?;
     assert!(packing.wait_for_questions(&by).await?.is_some());
     // The shipping desk kept the loan reference but lost the task ID.
     drop(packing);
     let survey = first
-        .start_task(&exhibition, "shipping", &by, "survey", "Record condition")
+        .start_task(stonetread::TaskRequest::new(
+            &exhibition,
+            "shipping",
+            &by,
+            "survey",
+            "Record condition",
+        ))
         .await?;
     assert_eq!(survey.wait().await?.status, TaskStatus::Completed);
     first.shutdown().await;

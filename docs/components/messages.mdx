@@ -63,13 +63,15 @@ if let Some(cursor) = page.next {
 <TabItem value="rust" label="Rust">
 
 ```rust
+use stonetread::agui;
+
 let note = Message::user("배포일은 금요일로 정했습니다.")
     .id("note-7")
     .author("user:editor");
 runtime.append(&thread, [note.clone()]).await?;
 runtime.append(&thread, [note.clone()]).await?;
 let saved = runtime.stored_messages(&thread).await?;
-let screen = runtime.snapshot(&thread).await?;
+let screen = agui::snapshot(&runtime, &thread).await?;
 assert_eq!(saved.len(), 1);
 assert_eq!(saved[0].id.as_str(), "note-7");
 assert_eq!(screen.messages.len(), 1);
@@ -82,11 +84,13 @@ println!("{} → {}", saved[0].id, saved[0].text());
 <TabItem value="python" label="Python">
 
 ```python
+from stonetread import agui
+
 note = Message.user("배포일은 금요일로 정했습니다.", id="note-7", author="user:editor")
 await runtime.append("meeting-42", [note])
 await runtime.append("meeting-42", [note])
 saved = await runtime.stored_messages("meeting-42")
-screen = await runtime.snapshot("meeting-42")
+screen = await agui.snapshot(runtime, "meeting-42")
 assert len(saved) == 1 and saved[0].id == "note-7"
 assert len(screen["messages"]) == 1
 print(f"{saved[0].id} → {saved[0].text}")

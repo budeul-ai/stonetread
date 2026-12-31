@@ -4,11 +4,18 @@ use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use stonetread::testing::ScriptedToolset;
 use stonetread::{Ask, RememberOffer};
+use stonetread::{
+    ErrorCode, Grant, GrantQuery, NewGrant, QuestionKind, ToolOutcomeReason, ToolTarget,
+};
 
 both!("stg_qa_resource"; lifecycle, scope, recheck, recovery, account_owner);
 
-fn options() -> TaskOptions {
-    TaskOptions::new().reuse_resource_grants(true)
+fn inspect(app: &App, id: &str) -> TaskRequest {
+    TaskRequest::new(&app.thread, "records", &app.user, id, "Inspect")
+}
+
+fn approved_resource(app: &App, id: &str) -> TaskRequest {
+    inspect(app, id).reuse_resource_grants(true)
 }
 
 #[derive(Clone)]
@@ -102,18 +109,16 @@ impl Service {
     }
 }
 
-async fn task(app: &App, rt: &Runtime, id: &str, options: TaskOptions) -> TaskHandle {
+async fn task(app: &App, rt: &Runtime, request: TaskRequest) -> TaskHandle {
     app.script(
         "records",
         [Reply::call("inspect", json!({})), Reply::text("done")],
     );
-    rt.start_task_with(&app.thread, "records", &app.user, id, "Inspect", options)
-        .await
-        .unwrap()
+    rt.start_task(request).await.unwrap()
 }
 
 async fn remember(app: &App, rt: &Runtime, id: &str) -> Grant {
-    let first = task(app, rt, id, options()).await;
+    let first = task(app, rt, approved_resource(app, id)).await;
     let q = app.question(&first).await;
     assert!(q.remember.as_ref().is_some_and(RememberOffer::is_resource));
     app.answer(rt, Answer::approve(&q.id).remember(Remember::Thread))
@@ -134,7 +139,7 @@ async fn lifecycle(app: App) {
     };
     let first = service.runtime(&app, &app.store, "connection-1").await;
     let peer = service.runtime(&app, &app.peer, "connection-1").await;
-    let active = task(&app, &first, "first", options()).await;
+    let active = task(&app, &first, approved_resource(&app, "first")).await;
     let q = app.question(&active).await;
     let offer = q.remember.as_ref().unwrap();
     assert!(offer.is_resource());
@@ -180,17 +185,17 @@ async fn lifecycle(app: App) {
             .unwrap();
     assert_eq!(expected, *offer);
     assert_eq!(grant.granted_by, app.user);
-    let unattended = || options().refuse_questions(true);
-    completed(&task(&app, &rt, "again", unattended()).await).await;
+    let unattended = |id: &str| approved_resource(&app, id).refuse_questions(true);
+    completed(&task(&app, &rt, unattended("again")).await).await;
     assert_eq!(service.calls(), 2);
     app.clock.advance(Duration::from_secs(61));
-    completed(&task(&app, &rt, "expired", unattended()).await).await;
+    completed(&task(&app, &rt, unattended("expired")).await).await;
     assert_eq!(service.calls(), 2);
     let renewed = remember(&app, &rt, "renew").await;
-    completed(&task(&app, &rt, "renewed", unattended()).await).await;
+    completed(&task(&app, &rt, unattended("renewed")).await).await;
     assert_eq!(service.calls(), 4);
     rt.revoke_grant(renewed.id, &app.user).await.unwrap();
-    completed(&task(&app, &rt, "revoked", unattended()).await).await;
+    completed(&task(&app, &rt, unattended("revoked")).await).await;
     assert_eq!(service.calls(), 4);
     app.finish(rt).await;
 }
@@ -232,12 +237,12 @@ async fn scope(app: App) {
     let rt = service.runtime(&app, &app.store, "connection-1").await;
     let grant = remember(&app, &rt, "grant").await;
     check_manual_grants(&app, &rt, &grant).await;
-    let unattended = || options().refuse_questions(true);
-    for (id, opts) in [
-        ("default", TaskOptions::new()),
-        ("broad", TaskOptions::new().reuse_thread_grants(true)),
+    let unattended = |id: &str| approved_resource(&app, id).refuse_questions(true);
+    for request in [
+        inspect(&app, "default"),
+        inspect(&app, "broad").reuse_thread_grants(true),
     ] {
-        let q = task(&app, &rt, id, opts).await;
+        let q = task(&app, &rt, request).await;
         let ask = app.question(&q).await;
         assert!(ask.remember.is_none());
         app.answer(&rt, Answer::reject(&ask.id)).await;
@@ -274,10 +279,10 @@ async fn scope(app: App) {
         ),
     ] {
         app.script(agent, [Reply::call(tool, json!({})), Reply::text("done")]);
-        let t = rt
-            .start_task_with(&thread, agent, &by, id, "Inspect", unattended())
-            .await
-            .unwrap();
+        let request = TaskRequest::new(thread, agent, &by, id, "Inspect")
+            .reuse_resource_grants(true)
+            .refuse_questions(true);
+        let t = rt.start_task(request).await.unwrap();
         completed(&t).await;
         assert_eq!(
             t.tool_outcomes(&by).await.unwrap()[0].status,
@@ -315,12 +320,12 @@ async fn scope(app: App) {
         ),
     ] {
         *service.policy.lock().unwrap() = policy;
-        completed(&task(&app, &rt, id, unattended()).await).await;
+        completed(&task(&app, &rt, unattended(id)).await).await;
     }
     *service.policy.lock().unwrap() = Policy::default();
     rt.shutdown().await;
     let rt = service.runtime(&app, &app.peer, "connection-2").await;
-    completed(&task(&app, &rt, "connection", unattended()).await).await;
+    completed(&task(&app, &rt, unattended("connection")).await).await;
     assert_eq!(service.calls(), 1);
     app.finish(rt).await;
 }
@@ -328,7 +333,7 @@ async fn scope(app: App) {
 async fn recheck(app: App) {
     let service = Service::default();
     let rt = service.runtime(&app, &app.store, "connection").await;
-    let q = task(&app, &rt, "first", options()).await;
+    let q = task(&app, &rt, approved_resource(&app, "first")).await;
     let pending = app.question(&q).await;
     service.policy.lock().unwrap().revision = "new";
     app.answer(&rt, Answer::approve(pending.id)).await;
@@ -336,7 +341,7 @@ async fn recheck(app: App) {
     assert_eq!(service.calls(), 0);
     remember(&app, &rt, "remember").await;
     service.policy.lock().unwrap().change_on_use = true;
-    let t = task(&app, &rt, "changed", options()).await;
+    let t = task(&app, &rt, approved_resource(&app, "changed")).await;
     completed(&t).await;
     assert_eq!(
         t.tool_outcomes(&app.user).await.unwrap()[0].status,
@@ -355,7 +360,10 @@ async fn recheck(app: App) {
         .unwrap();
     assert!(!send.is_resource());
     app.script("mail", [super::send("one"), Reply::text("done")]);
-    let mail = app.task(&rt, "mail", options()).await;
+    let mail = rt
+        .start_task(app.mail("mail").reuse_resource_grants(true))
+        .await
+        .unwrap();
     let ask = app.question(&mail).await;
     assert!(ask.remember.is_none());
     app.answer(&rt, Answer::reject(ask.id)).await;
@@ -369,7 +377,7 @@ async fn recovery(app: App) {
     let rt = service.runtime(&app, &app.store, "connection").await;
     remember(&app, &rt, "remember").await;
     service.policy.lock().unwrap().unknown = true;
-    let t = task(&app, &rt, "unknown", options()).await;
+    let t = task(&app, &rt, approved_resource(&app, "unknown")).await;
     let prompt = app.question(&t).await;
     assert_eq!(prompt.kind, QuestionKind::Retry);
     assert!(prompt.remember.is_none());
@@ -413,7 +421,10 @@ async fn account_owner(app: App) {
             [Reply::call("docs__get", json!({})), Reply::text("done")],
         );
         let task = rt
-            .start_task_with(&app.thread, "reader", &app.user, id, "Read", options())
+            .start_task(
+                stonetread::TaskRequest::new(&app.thread, "reader", &app.user, id, "Read")
+                    .reuse_resource_grants(true),
+            )
             .await
             .unwrap();
         if id != "repeat" {

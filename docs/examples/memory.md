@@ -264,9 +264,9 @@ async def notices(start: RunStart) -> ContextAddition:
 let revision_id = "minutes-42-v1";
 let request = RunRequest::threadless("writer")
     .run_id(revision_id)
-    .message(Message::user("회의 원문: 금요일에 배포한다."));
+    .message("회의 원문: 금요일에 배포한다.");
 runtime.run(request.clone()).await?;
-let reopened = runtime.run_handle(&RunRef::threadless(revision_id)).await?;
+let reopened = runtime.run_handle(&RunRef::threadless(revision_id));
 let result = reopened.wait().await?;
 ```
 
@@ -278,10 +278,10 @@ let result = reopened.wait().await?;
 revision_id = "minutes-42-v1"
 source = [Message.user("회의 원문: 금요일에 배포한다.")]
 await runtime.run(agent="writer", threadless=True, run_id=revision_id, messages=source)
-reopened = await runtime.run_handle(run_id=revision_id)
+reopened = runtime.run_handle(RunRef(None, revision_id))
 result = await reopened.wait()
 ```
 
 [전체 코드](../../examples/handbook/python/runtime-standalone.py)
 
-예제는 `minutes-42-v1 → 금요일에 배포합니다.`를 출력한다. 편집 앱은 성공한 결과의 텍스트를 문서 초안으로 저장할 수 있다. 독립 작업에는 thread ID가 없으므로, 도구는 작업의 run ID를 사용한다. 승인이 필요하면 Rust는 `answer_run`에 run 참조를, Python은 `answer`에 handle 또는 참조를 넘긴다. 같은 Store에 연결한 다른 워커가 후속 작업도 열 수 있도록 반환된 handle의 실행 범위와 run ID를 보관한다. [독립 작업에 다시 접속하기](../components/runtime.mdx)
+예제는 `minutes-42-v1 → 금요일에 배포합니다.`를 출력한다. 편집 앱은 성공한 결과의 텍스트를 문서 초안으로 저장할 수 있다. 독립 작업에는 thread ID가 없으므로, 도구는 작업의 run ID를 사용한다. 승인이 필요하면 원 실행 핸들에서 Rust는 `run.answer(answers, &actor).await?`, Python은 `await run.answer(answers, by=actor)`를 호출한다. 같은 Store에 연결한 다른 워커가 후속 작업도 열 수 있도록 반환된 handle의 실행 범위와 run ID를 보관한다. [독립 작업에 다시 접속하기](../components/runtime.mdx)

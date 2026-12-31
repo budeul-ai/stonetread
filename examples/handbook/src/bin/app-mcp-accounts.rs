@@ -1,5 +1,4 @@
-use stonetread::mcp::McpToolset;
-use stonetread::prelude::*;
+use stonetread::{mcp::McpToolset, prelude::*};
 
 fn main() -> anyhow::Result<()> {
     // 로컬에서 Agent 구성을 검사한다. 자격 증명은 실제 요청을 보낼 때 조회한다.

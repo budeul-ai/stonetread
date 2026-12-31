@@ -12,7 +12,7 @@ def publish_report() -> str:
 
 async def main() -> None:
     binding = SkillToolset(Skill("reports", "보고서를 게시한다.", "publish_report를 호출한다."), tools=[publish_report])
-    agent = Agent("office", model="scripted", toolsets=[binding])
+    agent = Agent("office", model="scripted", skills=[binding])
     assert agent.skill_toolsets[0].tools == ["publish_report"]
     model = ScriptedProvider([
         Call("read_skill", {"name": "reports"}), Call("publish_report"),

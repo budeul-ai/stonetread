@@ -1,8 +1,10 @@
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
-use stonetread::prelude::*;
-use stonetread::testing::ScriptedProvider;
+use stonetread::{
+    AgentResolver, ContextAddition, ContextError, ContextSource, Instruction, RecentRuns,
+    prelude::*, testing::ScriptedProvider,
+};
 
 const PROJECT_THREADS: [&str; 2] = ["t-a", "t-b"];
 
@@ -120,7 +122,7 @@ async fn main() -> stonetread::Result<()> {
         ("t-b", "행사 예산은 얼마야?"),
     ] {
         let run = runtime
-            .run(RunRequest::new(thread, "instance:aa").message(Message::user(prompt)))
+            .run(RunRequest::new(thread, "instance:aa").message(prompt))
             .await?;
         let result = run.wait().await?;
         assert_eq!(result.outcome, Outcome::Succeeded);

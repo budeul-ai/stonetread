@@ -1,10 +1,8 @@
 //! Route a model request without sending task IDs in a prompt.
 //! `cargo run --manifest-path examples/handbook/Cargo.toml --bin task-model`
 use anyhow::ensure;
-use stonetread::ModelProvider;
 use stonetread::model::{ModelError, ModelRequest, ModelStream, ModelToolContext};
-use stonetread::prelude::*;
-use stonetread::testing::ScriptedProvider;
+use stonetread::{ModelProvider, prelude::*, testing::ScriptedProvider};
 
 struct Inventory {
     ordinary: ScriptedProvider,
@@ -57,9 +55,8 @@ async fn main() -> anyhow::Result<()> {
         .run(RunRequest::new(&room, "desk").message(Message::user(question).author(&owner)))
         .await?;
     ensure!(run.wait().await?.outcome == Outcome::Succeeded);
-    let task = runtime
-        .start_task(&room, "desk", &owner, "inventory-1", question)
-        .await?;
+    let request = TaskRequest::new(&room, "desk", &owner, "inventory-1", question);
+    let task = runtime.start_task(request).await?;
     ensure!(task.wait().await?.result.as_deref() == Some("Stock checked"));
     runtime.shutdown().await;
     println!("The same question used the ordinary and task routes.");

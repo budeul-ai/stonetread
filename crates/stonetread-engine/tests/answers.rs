@@ -116,7 +116,7 @@ async fn an_answer_lets_the_queued_run_of_the_same_person_carry_on() {
         .run(ask(&t, "a").requested_by(person("1")))
         .await
         .unwrap();
-    assert_eq!(queued.status, RunStatus::Queued);
+    assert_eq!(queued.status, Some(RunStatus::Queued));
     let carrying = h
         .a()
         .engine
@@ -240,7 +240,7 @@ async fn the_carrying_run_starts_only_when_every_blocking_question_of_the_agent_
         .answer(&t, vec![approve(&c1)], &person("1"))
         .await
         .unwrap();
-    assert_eq!(carrying.status, RunStatus::Queued);
+    assert_eq!(carrying.status, Some(RunStatus::Queued));
     let again = h
         .a()
         .engine
@@ -919,7 +919,7 @@ async fn hook_timeout_refuses_stalled_answer_checks_without_recording_input() {
     let hold = Hold::new();
     let policy = hold.clone();
     let h = Setup::new(1)
-        .settings(|s| s.hook_timeout = Some(Duration::from_millis(20)))
+        .settings(|s| s.limits.hook_timeout = Some(Duration::from_millis(20)))
         .may_answer(std::sync::Arc::new(move |_, _, _| {
             let policy = policy.clone();
             Box::pin(async move {

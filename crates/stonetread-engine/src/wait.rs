@@ -16,7 +16,7 @@ pub(crate) struct Waiter<'a> {
 
 impl<'a> Waiter<'a> {
     pub(crate) fn runs(inner: &'a Inner) -> Self {
-        Self::new(inner, inner.settings.flush_interval, WAIT_POLL_MAX)
+        Self::new(inner, inner.settings.worker.flush_interval, WAIT_POLL_MAX)
     }
 
     pub(crate) fn tasks(inner: &'a Inner) -> Self {
@@ -42,7 +42,9 @@ impl<'a> Waiter<'a> {
     /// Only for repeatable reads. A multi-task wait bounds each root
     /// separately so one slow tree cannot starve the others.
     pub(crate) async fn read<T>(&self, read: impl Future<Output = Result<T>>) -> Result<Option<T>> {
-        self.retryable(within_store_deadline(self.inner.settings.store_write_timeout, read).await)
+        self.retryable(
+            within_store_deadline(self.inner.settings.worker.store_write_timeout, read).await,
+        )
     }
 
     /// For a probe with application callbacks, only time out its store reads.

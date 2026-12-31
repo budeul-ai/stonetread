@@ -7,6 +7,8 @@ mod support;
 use serde_json::json;
 use support::within;
 
+use stonetread::agui;
+use stonetread::agui::Subscribe;
 use stonetread::prelude::*;
 use stonetread::testing::ScriptedProvider;
 
@@ -52,7 +54,7 @@ async fn main() -> stonetread::Result<()> {
 async fn quickstart_block_2(runtime: &Runtime, thread: ThreadId) -> stonetread::Result<()> {
     use stonetread::agui::Event;
 
-    let mut frames = runtime.subscribe(&thread, Subscribe::beginning().until_idle()).await?;
+    let mut frames = agui::subscribe(runtime, &thread, Subscribe::beginning().until_idle()).await?;
     runtime
         .run(RunRequest::new(&thread, "assistant").message(Message::user("서울 날씨 어때?")))
         .await?;
@@ -84,7 +86,7 @@ mod screen {
     async fn sse_reply(
         runtime: &Runtime, thread: &ThreadId, request: &agui::RunAgentInput, user: &Author,
     ) -> stonetread::Result<agui::Sse> {
-        let events = runtime.respond(thread, "assistant", request, user, None).await?;
+        let events = agui::respond(runtime, thread, "assistant", request, user, None).await?;
         Ok(agui::sse(events))
     }
 
@@ -187,9 +189,8 @@ async fn a_subscription_from_the_beginning_ends_when_the_thread_is_idle() -> sto
     let runtime = quickstart_runtime(&provider).await?;
     let thread = ThreadId::generate();
 
-    let mut frames = runtime
-        .subscribe(&thread, Subscribe::beginning().until_idle())
-        .await?;
+    let mut frames =
+        agui::subscribe(&runtime, &thread, Subscribe::beginning().until_idle()).await?;
     let run = runtime
         .run(RunRequest::new(&thread, "assistant").message(Message::user("서울 날씨 어때?")))
         .await?;

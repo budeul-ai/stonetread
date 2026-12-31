@@ -129,10 +129,11 @@ impl RunRequest {
         self
     }
 
-    /// A message to store with the request.
+    /// Append user text or a complete message. Supply a [`Message`] with an
+    /// explicit ID, author or metadata when the host needs those values.
     #[must_use]
-    pub fn message(mut self, message: Message) -> Self {
-        self.messages.push(message);
+    pub fn message(mut self, message: impl Into<Message>) -> Self {
+        self.messages.push(message.into());
         self
     }
 
@@ -320,6 +321,15 @@ impl AguiRunOptions {
 /// start the run or carry it on.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct StoredRunRequest {
+    /// Unique public message bound by the input transaction. A merged or ambiguous
+    /// request has no source. This does not grant access to the message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<crate::TaskSource>,
+    /// The root reserved by each foreground tool call in this physical run.
+    /// Only the team admission transaction may add entries. A continuation
+    /// starts with an empty map, even when it inherits the original input.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub task_roots: std::collections::BTreeMap<ToolCallId, String>,
     /// Address of an asynchronous team task.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub team: Option<crate::TeamLink>,
@@ -752,6 +762,27 @@ mod tests {
     }
 
     #[test]
+    fn string_input_is_user_text_and_explicit_messages_keep_identity() {
+        let original = Message::user("explicit").id("kept").author("user:sam");
+        let request = RunRequest::threadless("desk")
+            .run_id("visit")
+            .message("first")
+            .message(String::from("second"))
+            .message(original.clone());
+        request.validate().unwrap();
+        let messages = request.messages;
+        assert_eq!(request.scope.standalone_root(), request.run_id.as_ref());
+        assert_ne!(messages[0].id, messages[1].id);
+        for message in &messages[..2] {
+            assert_eq!(message.role, Role::User);
+            assert!(message.author.is_none());
+        }
+        assert_eq!(messages[0].text(), "first");
+        assert_eq!(messages[1].text(), "second");
+        assert_eq!(messages[2], original);
+    }
+
+    #[test]
     fn empty_client_tools_given_offer_none_and_not_given_inherits() {
         let thread = ExecutionScope::from("t-1");
         assert_eq!(RunRequest::new(&thread, "assistant").client_tools, None);
@@ -822,6 +853,8 @@ mod tests {
     #[test]
     fn a_stored_run_request_round_trips_through_json_in_its_stored_shape() {
         let request = StoredRunRequest {
+            source: None,
+            task_roots: std::collections::BTreeMap::new(),
             team: None,
             dispatch_id: None,
             client_tools: Some(vec![

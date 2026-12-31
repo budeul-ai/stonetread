@@ -1,5 +1,6 @@
 //! Earlier ordered tools can invalidate a resource after the batch has resumed.
 use super::*;
+use stonetread::{GrantQuery, QuestionKind, ToolOutcomeReason};
 
 both!("stg_qa_resource"; first_approval, explicit_retry, expires_in_batch, revoked_in_batch);
 
@@ -19,13 +20,9 @@ async fn pair(app: &App, rt: &Runtime) -> TaskHandle {
             Reply::text("Done"),
         ],
     );
-    rt.start_task_with(
-        &app.thread,
-        "records",
-        &app.user,
-        "batch",
-        "Inspect",
-        options(),
+    rt.start_task(
+        stonetread::TaskRequest::new(&app.thread, "records", &app.user, "batch", "Inspect")
+            .reuse_resource_grants(true),
     )
     .await
     .unwrap()
@@ -142,8 +139,14 @@ async fn grant_lost(app: App, revoke: bool) {
         .open();
     let rt = app
         .builder(&app.store)
-        .lease_duration(Duration::from_secs(180))
-        .operation_timeout(Duration::from_secs(300))
+        .worker(stonetread::WorkerSettings {
+            lease_duration: Duration::from_secs(180),
+            ..crate::support::test_worker()
+        })
+        .limits(stonetread::ExecutionLimits {
+            operation_timeout: Some(Duration::from_secs(300)),
+            ..stonetread::ExecutionLimits::default()
+        })
         .agent(
             agent("records")
                 .collaboration(Collaboration::new())
@@ -181,7 +184,7 @@ async fn grant_lost(app: App, revoke: bool) {
             .is_none()
     );
     assert_eq!(service.calls(), 1);
-    let fresh = task(&app, &rt, "fresh", options()).await;
+    let fresh = task(&app, &rt, approved_resource(&app, "fresh")).await;
     let ask = app.question(&fresh).await;
     assert_eq!(ask.kind, QuestionKind::Approval);
     app.answer(&rt, Answer::reject(ask.id)).await;

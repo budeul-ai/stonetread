@@ -1,16 +1,8 @@
 import asyncio
 from unittest import TestCase
 
-from stonetread import (
-    Agent,
-    Answer,
-    MemoryStore,
-    Message,
-    QuestionNotPendingError,
-    Runtime,
-    ToolContext,
-    tool,
-)
+from stonetread import WorkerSettings, Agent, Answer, MemoryStore, Message, Runtime, ToolContext, tool
+from stonetread.errors import QuestionNotPendingError
 from stonetread.testing import Call, ScriptedProvider, Text
 
 
@@ -47,7 +39,7 @@ async def main():
         model_providers=[provider],
         agents=[Agent("assistant", model="scripted", tools=[send_mail])],
         data={"mailer": mailer},
-        flush_interval=0.001,  # 테스트가 쓰기 주기를 오래 기다리지 않게
+        worker=WorkerSettings(flush_interval=0.001),  # 테스트가 쓰기 주기를 오래 기다리지 않게
     ) as runtime:
         # 1. run이 승인 질문을 남기고 끝난다. 메일은 아직 나가지 않았다.
         run = await runtime.run(

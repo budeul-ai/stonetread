@@ -63,7 +63,7 @@ pub const MAX_EVENT_TYPE_LEN: usize = 48;
 /// `VARCHAR(255) utf8mb4`).
 pub const MAX_ACCOUNT_LEN: usize = 255;
 
-/// The longest lease owner (a process's `worker_name`), in bytes (`st_runs.lease_owner`,
+/// The longest lease owner (a process's worker name), in bytes (`st_runs.lease_owner`,
 /// `VARCHAR(128)`).
 pub const MAX_LEASE_OWNER_LEN: usize = 128;
 
@@ -263,14 +263,14 @@ pub fn check_toolset_account(label: &str) -> Result<()> {
     check_account(label)
 }
 
-/// A lease owner (a process's `worker_name`): 1 to [`MAX_LEASE_OWNER_LEN`] bytes of printable
+/// A lease owner (a process's worker name): 1 to [`MAX_LEASE_OWNER_LEN`] bytes of printable
 /// ASCII without spaces. `INVALID_ARGUMENT` otherwise.
 pub fn check_lease_owner(owner: &str) -> Result<()> {
     if is_key(owner, MAX_LEASE_OWNER_LEN) {
         Ok(())
     } else {
         Err(Error::invalid_argument(format!(
-            "a lease owner (`worker_name`) must be 1 to {MAX_LEASE_OWNER_LEN} printable ASCII \
+            "a lease owner must be 1 to {MAX_LEASE_OWNER_LEN} printable ASCII \
              characters without spaces, not `{}`",
             shown(owner)
         )))

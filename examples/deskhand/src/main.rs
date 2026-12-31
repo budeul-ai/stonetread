@@ -14,7 +14,10 @@ use deskhand::agents::DeskConfig;
 use deskhand::model::{DirectiveModel, Recorder};
 use deskhand::server::{self, App};
 use deskhand::shop::Shop;
-use stonetread::prelude::*;
+use stonetread::{
+    Compaction, ContextPolicy, ModelSpec, OutputSpeed, SummaryPolicy, prelude::*, shutdown_signal,
+    store::MysqlStore,
+};
 
 struct Args {
     port: u16,
@@ -114,18 +117,21 @@ async fn main() -> anyhow::Result<()> {
         OutputSpeed::Unlimited
     };
     let runtime = builder
-        .worker_name(&a.worker)
-        .lease_duration(Duration::from_secs(a.lease_secs))
-        .shutdown_timeout(Duration::from_secs(a.shutdown_secs))
-        .client_tool_timeout(Duration::from_secs(env_or(
-            "DESKHAND_CLIENT_TOOL_SECS",
-            120,
-        )))
-        .max_attempts(env_or("DESKHAND_MAX_ATTEMPTS", 5))
-        .observer_retry_for(Duration::from_secs(env_or(
-            "DESKHAND_OBSERVER_RETRY_SECS",
-            24 * 60 * 60,
-        )))
+        .worker(WorkerSettings {
+            name: a.worker.clone(),
+            lease_duration: Duration::from_secs(a.lease_secs),
+            shutdown_timeout: Duration::from_secs(a.shutdown_secs),
+            max_attempts: env_or("DESKHAND_MAX_ATTEMPTS", 5),
+            observer_retry_for: Duration::from_secs(env_or(
+                "DESKHAND_OBSERVER_RETRY_SECS",
+                24 * 60 * 60,
+            )),
+            ..WorkerSettings::default()
+        })
+        .limits(ExecutionLimits {
+            client_tool_timeout: Duration::from_secs(env_or("DESKHAND_CLIENT_TOOL_SECS", 120)),
+            ..ExecutionLimits::default()
+        })
         .output_speed(speed)
         // WORKAROUND(D26): operations.md builds ContextPolicy as a struct literal; the type is
         // #[non_exhaustive] now (with a third field), so only its builder methods compile.

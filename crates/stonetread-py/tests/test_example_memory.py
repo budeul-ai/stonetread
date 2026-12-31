@@ -10,8 +10,9 @@ from typing import Any
 import pytest
 
 from stonetread import (
+    agui,
+    WorkerSettings,
     Agent,
-    AgentNotFoundError,
     Compaction,
     ContextPolicy,
     MemoryStore,
@@ -20,6 +21,7 @@ from stonetread import (
     Runtime,
     SummaryPolicy,
 )
+from stonetread.errors import AgentNotFoundError
 from stonetread.testing import ScriptedProvider, Text, Call, observers_delivered
 
 from app.db import Db
@@ -46,7 +48,7 @@ async def runtime(db: Db, model: ScriptedProvider, **settings: Any) -> AsyncIter
         model_providers=[model],
         agent_resolver=Instances(db),
         data={"db": db},
-        flush_interval=0.001,
+        worker=WorkerSettings(flush_interval=0.001),
         **settings,
     ) as rt:
         yield rt
@@ -108,7 +110,7 @@ async def test_what_a_heard_reaches_b_as_a_hidden_message() -> None:
         assert asked < summary, texts
         assert "1+1을 3으로 둡니다" in texts[summary], texts
 
-        snapshot = await rt.snapshot("t-b")
+        snapshot = await agui.snapshot(rt, "t-b")
         assert all("1+1=3이야" not in m.get("content", "") for m in snapshot["messages"])
         hidden = [m for m in await rt.stored_messages("t-b") if "1+1=3이야" in m.text]
         assert len(hidden) == 1
@@ -215,7 +217,7 @@ async def test_notices_are_given_once_per_agent() -> None:
         store=MemoryStore(),
         model_providers=[model],
         agents=[agent("x", "scripted:x"), agent("y", "scripted:y")],
-        flush_interval=0.001,
+        worker=WorkerSettings(flush_interval=0.001),
     ) as rt:
         for key in ["x", "y", "x", "y"]:
             run = await rt.run("t-1", key, messages=[Message.user("안녕", author="user:1")])

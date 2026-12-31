@@ -4,11 +4,10 @@ use std::sync::{Arc, OnceLock};
 
 use anyhow::{Context, Result, ensure};
 use serde_json::json;
-use stonetread::prelude::*;
-use stonetread::testing::ScriptedProvider;
+use stonetread::store::{MysqlStore, RetryTarget, ToolObservation};
 use stonetread::{
-    RetryAccess, RetryTarget, Store, ToolCallStatus, ToolObservation, Toolset, ToolsetCall,
-    ToolsetCallError, ToolsetListing, ToolsetOutput, ToolsetTool,
+    CallOrigin, RetryAccess, ToolCallId, ToolTarget, Toolset, ToolsetCall, ToolsetCallError,
+    ToolsetListing, ToolsetOutput, ToolsetTool, prelude::*, testing::ScriptedProvider,
 };
 
 const CALENDAR: &str = "gallery-calendar";
@@ -130,9 +129,8 @@ async fn main() -> Result<()> {
         )
         .build()
         .await?;
-    let task = rt
-        .start_task(&thread, "desk", &calendar.visitor, "visit", "Reserve Maple")
-        .await?;
+    let request = TaskRequest::new(&thread, "desk", &calendar.visitor, "visit", "Reserve Maple");
+    let task = rt.start_task(request).await?;
     let q = task
         .wait_for_questions(&calendar.owner)
         .await?

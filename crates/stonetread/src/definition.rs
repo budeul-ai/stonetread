@@ -2,10 +2,12 @@
 mod directory;
 pub use directory::AgentDir;
 pub use stonetread_core::definition::{
-    AgentCatalog, AgentCatalogBuilder, AgentIssue, AgentLayer, AgentRead, AgentRevision,
-    AgentSource, AgentSpec, AgentSpecError, AgentStore, AgentUses, CandidateRef, CheckedAgent,
-    ModelRef, Reference, RunDefinition, RunDefinitionRead, SkillRef, SpecParams, SpecResult,
-    StoredAgent, SubagentRef, ToolRef, ToolsetRef, ToolsetRequest,
+    AgentCatalog, AgentCatalogBuilder, AgentIssue, AgentLayer, AgentRead, AgentResources,
+    AgentRevision, AgentSource, AgentSpec, AgentSpecError, AgentStore, CandidateRef,
+    CatalogInventory, CatalogMember, CatalogSkill, CatalogTool, CatalogToolset, CheckedAgent,
+    MAX_DEFINITION_BYTES, ModelRef, Reference, RunDefinition, RunDefinitionRead, SkillRef,
+    SpecParams, SpecResult, StoredAgent, SubagentRef, ToolRef, ToolRequirements, ToolSelection,
+    ToolsetRef, ToolsetRequest, ToolsetSelection,
 };
 pub use stonetread_store::MemoryAgents;
 #[cfg(feature = "mysql")]
@@ -28,16 +30,59 @@ type Layer = Arc<
         + Send
         + Sync,
 >;
-type Policy =
-    Arc<dyn Fn(RunStart, AgentUses) -> BoxFuture<'static, Result<(), ResolveError>> + Send + Sync>;
 
 #[derive(Default)]
 pub(crate) struct Config {
     pub catalog: Option<AgentCatalog>,
     pub source: Option<Arc<dyn AgentSource>>,
     pub layer: Option<Layer>,
-    pub authorize: Option<Policy>,
     pub duplicate: bool,
+}
+
+/// Validate publishable drafts without running a worker, a model or a tool.
+///
+/// Construct one with [`crate::RuntimeBuilder::build_validator`] or reuse a
+/// runtime's registrations with [`Runtime::validator`]. The host authorizes
+/// publication and rechecks access before execution.
+#[derive(Clone)]
+pub struct AgentValidator(pub(crate) Arc<Definitions>);
+
+impl AgentValidator {
+    /// Check the draft and look up its dynamic direct delegates in the configured source.
+    pub async fn check(&self, spec: AgentSpec) -> SpecResult<CheckedAgent> {
+        self.validate(spec, None).await
+    }
+
+    /// Check a complete batch of direct dynamic delegates without source reads.
+    ///
+    /// Supply one trusted, authorized summary for each dynamic direct delegate,
+    /// including delegates with descriptions on the parent. Omit static agents.
+    /// Missing, duplicate and extra entries are errors, even for an empty batch.
+    /// Summaries never grant execution rights or pin future revisions.
+    pub async fn check_with_candidates(
+        &self,
+        spec: AgentSpec,
+        candidates: Vec<CandidateRef>,
+    ) -> SpecResult<CheckedAgent> {
+        self.validate(spec, Some(candidates)).await
+    }
+
+    async fn validate(
+        &self,
+        spec: AgentSpec,
+        candidates: Option<Vec<CandidateRef>>,
+    ) -> SpecResult<CheckedAgent> {
+        let (_, tools) = self
+            .0
+            .prepare(
+                &spec,
+                candidates,
+                AgentCatalog::prepare_with_tools,
+                |tools| &tools.resources,
+            )
+            .await?;
+        Ok(CheckedAgent::from_validated(spec, tools))
+    }
 }
 
 pub(crate) struct Definitions {
@@ -68,16 +113,24 @@ impl Definitions {
                 "agent_source and agent_resolver cannot be combined",
             ));
         }
-        if config.source.is_none() && (config.layer.is_some() || config.authorize.is_some()) {
+        if config.source.is_none() && config.layer.is_some() {
             return Err(crate::Error::invalid_argument(
-                "agent_layer and agent_policy require agent_source",
+                "source_layer requires agent_source",
             ));
         }
         if config.catalog.is_none() && config.source.is_none() {
             return Ok(None);
         }
         config.catalog.get_or_insert_with(AgentCatalog::default);
-        let keys = fixed.iter().map(|a| a.key().clone()).collect();
+        let mut keys = BTreeSet::new();
+        for agent in fixed {
+            if !keys.insert(agent.key().clone()) {
+                return Err(crate::Error::invalid_argument(format!(
+                    "two agents have the key `{}`",
+                    agent.key()
+                )));
+            }
+        }
         let definitions = Arc::new(Self {
             config,
             models,
@@ -145,7 +198,7 @@ impl Definitions {
             if !keys.insert(item.spec.key.clone()) {
                 return Err(AgentSpecError::one("key", "DUPLICATE_AGENT", item.spec.key));
             }
-            self.prepare(item.spec, Some(source), None).await?;
+            self.prepare_agent(&item.spec, None).await?;
         }
         Ok(())
     }
@@ -160,12 +213,29 @@ impl Definitions {
             .map_err(|e| AgentSpecError::one("model", "INVALID_MODEL", e))
     }
 
-    async fn prepare(
+    // Execution and startup need the union alone. Only publication collects origins.
+    async fn prepare_agent(
         &self,
-        spec: AgentSpec,
-        source: Option<&dyn AgentSource>,
+        spec: &AgentSpec,
         candidates: Option<Vec<CandidateRef>>,
-    ) -> SpecResult<(CheckedAgent, AgentBuilder)> {
+    ) -> SpecResult<(AgentBuilder, AgentResources)> {
+        self.prepare(spec, candidates, AgentCatalog::prepare, |resources| {
+            resources
+        })
+        .await
+    }
+
+    async fn prepare<T>(
+        &self,
+        spec: &AgentSpec,
+        candidates: Option<Vec<CandidateRef>>,
+        bind: impl FnOnce(
+            &AgentCatalog,
+            &AgentSpec,
+            Option<(&DataMap, bool)>,
+        ) -> SpecResult<(AgentBuilder, T)>,
+        resources: fn(&T) -> &AgentResources,
+    ) -> SpecResult<(AgentBuilder, T)> {
         spec.validate()?;
         if self.keys.contains(&spec.key) {
             return Err(AgentSpecError::one(
@@ -179,25 +249,17 @@ impl Definitions {
             .catalog
             .as_ref()
             .ok_or_else(|| AgentSpecError::invalid("missing catalog"))?;
-        let mut effective = spec.clone();
-        let mut errors = Vec::new();
-        let prepared = catalog.prepare(&spec, Some((&self.data, self.strict)));
-        if let Err(e) = &prepared {
-            errors.extend(e.issues.clone());
-        }
-        if let ModelRef::Named { provider, name } = prepared
-            .as_ref()
-            .map_or(&spec.model, |(_, uses)| &uses.model)
-            && let Err(e) = self.validate_model(&format!("{provider}:{name}"))
-        {
-            errors.extend(e.issues);
-        }
+        // Fill in delegation descriptions before binding tools so both draft
+        // checks and execution prepare the catalog once. Keep the submitted
+        // definition intact for publication.
+        let mut effective = std::borrow::Cow::Borrowed(spec);
+        let mut delegation_errors = Vec::new();
         let mut batch = candidates.map(candidate_descriptions).transpose()?;
-        for (i, child) in effective.subagents.iter_mut().enumerate() {
+        for (i, child) in spec.subagents.iter().enumerate() {
             if !self.keys.contains(&child.key) {
                 let description = if let Some(rows) = &mut batch {
                     rows.remove(&child.key)
-                } else if let Some(src) = source {
+                } else if let Some(src) = self.config.source.as_deref() {
                     self.lookup(src, &child.key)
                         .await?
                         .map(|r| r.spec.description)
@@ -206,10 +268,10 @@ impl Definitions {
                 };
                 if let Some(description) = description {
                     if child.description.is_none() {
-                        child.description = description;
+                        effective.to_mut().subagents[i].description = description;
                     }
                 } else {
-                    errors.push(AgentIssue {
+                    delegation_errors.push(AgentIssue {
                         path: format!("subagents[{i}].key"),
                         code: "UNKNOWN_AGENT".into(),
                         message: child.key.to_string(),
@@ -217,12 +279,12 @@ impl Definitions {
                     continue;
                 }
             }
-            if child
+            if effective.subagents[i]
                 .description
                 .as_ref()
                 .is_none_or(|s| s.trim().is_empty())
             {
-                errors.push(AgentIssue {
+                delegation_errors.push(AgentIssue {
                     path: format!("subagents[{i}].description"),
                     code: "MISSING_DESCRIPTION".into(),
                     message: "supply a delegation description".into(),
@@ -232,16 +294,29 @@ impl Definitions {
         if batch.is_some_and(|rows| !rows.is_empty()) {
             return Err(AgentSpecError::invalid("unexpected dynamic candidate"));
         }
-        if !errors.is_empty() {
-            return Err(AgentSpecError { issues: errors });
+        let mut errors = Vec::new();
+        let runtime = Some((&self.data, self.strict));
+        let prepared = bind(catalog, &effective, runtime);
+        if let Err(e) = &prepared {
+            errors.extend(e.issues.clone());
         }
-        let (builder, uses) = if spec == effective {
-            prepared?
+        if let ModelRef::Named { provider, name } = prepared
+            .as_ref()
+            .ok()
+            .and_then(|(_, result)| resources(result).model.as_ref())
+            .unwrap_or(&effective.model)
+            && let Err(e) = self.validate_model(&format!("{provider}:{name}"))
+        {
+            errors.extend(e.issues);
+        }
+        errors.extend(delegation_errors);
+        if errors.is_empty() {
+            prepared
         } else {
-            catalog.prepare(&effective, Some((&self.data, self.strict)))?
-        };
-        Ok((CheckedAgent::from_validated(spec, uses), builder))
+            Err(AgentSpecError { issues: errors })
+        }
     }
+
     async fn assemble(&self, start: &RunStart) -> Result<Agent, ResolveError> {
         let source = self
             .config
@@ -255,60 +330,14 @@ impl Definitions {
             .read(start.agent(), async { source.get_for_run(start).await })
             .await?
             .ok_or_else(|| ResolveError::not_found(start.agent()))?;
-        let (checked, mut builder) = self
-            .prepare(row.spec.clone(), Some(source), candidates)
-            .await?;
-        let mut uses = checked.uses().clone();
-        if let Some(authorize) = &self.config.authorize {
-            // Definitions can change between attempts. Check the actual model receiving
-            // the pinned context as well as the one in the newly published definition.
-            if let Some(model) = start.restored_model() {
-                let restored = self.models.resolve(model)?;
-                let pinned = ModelRef::Named {
-                    provider: restored.provider.name().to_owned(),
-                    name: restored.model,
-                };
-                if pinned != uses.model {
-                    let mut previous = uses.clone();
-                    previous.model = pinned;
-                    authorize(start.clone(), previous).await?;
-                }
-            }
-            authorize(start.clone(), uses.clone()).await?;
-        }
+        start.freeze_assembly()?;
+        let (mut builder, resources) = self.prepare_agent(&row.spec, candidates).await?;
+        start.authorize_resources(&resources, &self.models).await?;
         if let Some(layer) = &self.config.layer {
             builder = layer(start.clone(), row.clone()).await?.apply(builder);
             let agent = builder.clone().build()?;
             self.validate_model(agent.model())?;
-            if let Some(authorize) = &self.config.authorize {
-                let resolved = self.models.resolve(agent.model())?;
-                uses.model = ModelRef::Named {
-                    provider: resolved.provider.name().into(),
-                    name: resolved.model,
-                };
-                uses.tools
-                    .extend(agent.tools().iter().map(|t| t.name().to_owned()));
-                uses.skills
-                    .extend(agent.skills().iter().map(|s| s.name().to_owned()));
-                uses.preloaded_skills.extend(
-                    agent
-                        .skills()
-                        .iter()
-                        .filter(|s| s.is_preloaded())
-                        .map(|s| s.name().to_owned()),
-                );
-                for set in agent.toolsets() {
-                    uses.members.entry(set.name().into()).or_default();
-                    uses.toolsets.insert(set.name().into());
-                    if let Some(account) = set.account() {
-                        uses.accounts.insert(account.into());
-                        uses.connections.insert(set.name().into(), account.into());
-                    }
-                }
-                if &uses != checked.uses() {
-                    authorize(start.clone(), uses.clone()).await?;
-                }
-            }
+            start.authorize_agent(&agent, &self.models).await?;
         }
         let catalog = self
             .config
@@ -318,25 +347,11 @@ impl Definitions {
         let builder = catalog.connect(builder, &row.spec, start).await?;
         tracing::debug!(agent=%start.agent(),revision=%row.revision,attempt=start.attempt(),"agent definition resolved");
         let agent = builder.definition_revision(row.revision).build()?;
-        // Resolve implicit account selectors before listing tools or invoking the model.
-        if let Some(authorize) = &self.config.authorize {
-            let mut changed = false;
-            for set in agent.toolsets() {
-                if let Some(id) = set.account()
-                    && uses.connections.get(set.name()).is_none_or(|old| old != id)
-                {
-                    uses.connections.insert(set.name().into(), id.into());
-                    uses.accounts.insert(id.into());
-                    changed = true;
-                }
-            }
-            if changed {
-                authorize(start.clone(), uses).await?;
-            }
-        }
+        // The engine checks the connected agent at its common resolution boundary.
         Ok(agent)
     }
 }
+
 fn valid_revision(id: &str) -> bool {
     !id.is_empty() && id.len() <= 256
 }
@@ -385,20 +400,12 @@ impl Runtime {
         defs.lookup(source, key).await
     }
 
-    /// Check names, data, permissions, providers and direct delegation targets without connecting.
-    pub async fn check_agent(&self, spec: AgentSpec) -> SpecResult<CheckedAgent> {
-        let defs = self
-            .definitions()
-            .ok_or_else(|| AgentSpecError::invalid("configure catalog or agent_source first"))?;
-        defs.prepare(spec, defs.config.source.as_deref(), None)
-            .await
-            .map(|(checked, _)| checked)
-    }
-    /// The source used to resolve dynamic agents, if configured. Hosts can
-    /// mount administration without maintaining a second source or connection.
-    #[must_use]
-    pub fn agent_source(&self) -> Option<Arc<dyn AgentSource>> {
-        self.definitions()?.config.source.clone()
+    /// Reuse this runtime's registered resources and source for draft validation.
+    pub fn validator(&self) -> SpecResult<AgentValidator> {
+        self.definitions()
+            .cloned()
+            .map(AgentValidator)
+            .ok_or_else(|| AgentSpecError::invalid("configure catalog or agent_source first"))
     }
 
     #[must_use]

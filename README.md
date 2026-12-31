@@ -16,6 +16,8 @@
 
 </div>
 
+**[0.4.5 breaks the previous API](https://github.com/budeul-ai/stonetread/blob/v0.4.5/docs/development/upgrade-0.4.5.md).** A Cargo requirement such as `"0.4"` can select this release during an update. Pin `stonetread = "=0.4.4"` or `stonetread==0.4.4` until you migrate.
+
 StoneTread runs conversations and background jobs on one Rust engine. Stream a single
 request or a shared room over AG-UI. With MySQL, another worker can resume a run after
 a restart. Your app authenticates participants and decides who can approve an action.
@@ -29,6 +31,12 @@ a restart. Your app authenticates participants and decides who can approve an ac
 
 The Rust crate includes MySQL and the tool macros. Enable `mcp` or `openai-responses` as needed.
 [Python wheels](https://pypi.org/project/stonetread/#files) support Linux x86_64 and macOS arm64, including free-threaded CPython.
+
+Start Rust programs with `use stonetread::prelude::*;` and Python programs with
+`from stonetread import Agent, MemoryStore, Runtime`. The Rust prelude includes
+`AgentStore` for publishing definitions. In Python, import it from `stonetread.definition`.
+See [the public import paths](docs/design/api.md#imports) and the runnable
+[Rust](examples/handbook/src/bin/import-paths.rs) and [Python](examples/handbook/python/import-paths.py) examples.
 
 ## Agent definitions
 
@@ -72,7 +80,7 @@ answer = (
     if approve
     else Answer.reject(question.id)
 )
-resumed = await runtime.answer(run, [answer], by=actor)
+resumed = await run.answer([answer], by=actor)
 ```
 
 Save the [complete program](skills/stonetread/assets/approval.py) as `approval.py` and run it with [uv](https://docs.astral.sh/uv/).
@@ -111,7 +119,7 @@ let answer = if approve {
 } else {
     Answer::reject(&question.id)
 };
-let resumed = runtime.answer_run(&run.run_ref(), [answer], &actor).await?;
+let resumed = run.answer([answer], &actor).await?;
 ```
 
 Create a binary with Tokio and JSON support. This example uses `MemoryStore`, so it can skip the default MySQL feature.

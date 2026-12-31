@@ -6,12 +6,16 @@ Check who may read the thread and use the selected agent. Enable the role as a t
 
 | Application intent | Rust | Python |
 | --- | --- | --- |
-| Admit a public question with its private task | `start_task_for_message` and `TaskOptions` | `start_task_for_message(..., by=actor, skills=["weekly"])` |
-| Submit a private instruction | `start_task_with` and a stable request ID | `start_task(..., by=actor, request_id=key)` |
+| Admit a public question with its private task | `start_task(TaskRequest::for_message(&thread, agent, &actor, message).skill("weekly"))` | `start_task(thread, agent, message, by=actor, skills=["weekly"])` |
+| Submit a private instruction | `start_task(TaskRequest::new(&thread, agent, &actor, key, text))` | `start_task(..., by=actor, request_id=key)` |
 | Recover the original task after a lost response | `task_for_request` then `task_handle` | `task_for_request` then `task_handle` |
 | Read changes for the requester | `watch_tasks(&thread, &by).await?` | `await rt.watch_tasks(thread, by=actor)` |
 
 Replays use the same requester, thread, agent, question or instruction, key and options. Do not restart a task because a watcher disconnected. Check pending questions, tool outcomes and the final status. Use `publish_result` only for a result that everyone in the destination may read.
+
+## Model-initiated tasks
+
+Use `background_agent` to offer the existing conversation commands. For published roles or dynamic leads, add `background_task_policy`. Resolve the trusted requester, origin, logical lead and current permissions before selecting a private task request. The SDK checks this decision again before admission. Use a stable input key to cap duplicate calls at one root. Leading a dynamic task also requires `task_lead_policy` or a registered lead. Filter listings and authorize each targeted command against the actual stored lead. Keep task completion, publication and confirmation of external effects separate.
 
 ## Enable collaboration
 

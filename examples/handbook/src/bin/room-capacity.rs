@@ -1,7 +1,6 @@
 use serde_json::json;
 use std::collections::BTreeMap;
-use stonetread::prelude::*;
-use stonetread::testing::ScriptedProvider;
+use stonetread::{prelude::*, testing::ScriptedProvider};
 
 type Rooms = BTreeMap<String, u32>;
 
@@ -34,8 +33,7 @@ async fn main() -> stonetread::Result<()> {
         .await?;
 
     let thread = ThreadId::from("office-chat");
-    let request = RunRequest::new(&thread, "office")
-        .message(Message::user("소나무 회의실에 몇 명까지 들어가?"));
+    let request = RunRequest::new(&thread, "office").message("소나무 회의실에 몇 명까지 들어가?");
     let result = runtime.run(request).await?.wait().await?;
     assert!(
         model.requests()[1]

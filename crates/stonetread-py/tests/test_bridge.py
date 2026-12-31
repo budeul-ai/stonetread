@@ -19,6 +19,8 @@ from typing import Any
 import pytest
 
 from stonetread import (
+    agui,
+    WorkerSettings,
     Agent,
     Answer,
     ContextAddition,
@@ -29,14 +31,13 @@ from stonetread import (
     PendingQuestion,
     RunStart,
     Runtime,
-    ShutDownError,
     Skill,
     ToolCall,
     ToolContext,
-    ToolStopped,
     _native,
     tool,
 )
+from stonetread.errors import ShutDownError, ToolStopped
 from stonetread.testing import Call, ScriptedProvider, Text, observers_delivered, tool_context
 
 from app.testing import Hold
@@ -58,7 +59,7 @@ async def runtime(*script: Text | Call, end: bool = True, **settings: Any) -> As
     tools = settings.pop("tools", [])
     agents = [] if "agent_resolver" in settings else [Agent("a", model="scripted", tools=tools, **agent_settings)]
     async with Runtime(
-        store=MemoryStore(), model_providers=[model], agents=agents, flush_interval=0.001, **settings
+        store=MemoryStore(), model_providers=[model], agents=agents, worker=settings.pop("worker", WorkerSettings(flush_interval=0.001)), **settings
     ) as rt:
         yield rt, model
     if end:
@@ -432,11 +433,11 @@ async def test_a_blocking_def_tool_does_not_delay_a_stream() -> None:
         Agent("slow", model="scripted:slow", tools=[blocking]),
         Agent("fast", model="scripted:fast", tools=[chatty]),
     ]
-    async with Runtime(store=MemoryStore(), model_providers=[model], agents=agents, flush_interval=0.001) as rt:
+    async with Runtime(store=MemoryStore(), model_providers=[model], agents=agents, worker=WorkerSettings(flush_interval=0.001)) as rt:
         stamps: list[float] = []
 
         async def consume() -> None:
-            async for _ in rt.subscribe("t-fast", beginning=True, until_idle=True):
+            async for _ in agui.subscribe(rt, "t-fast", beginning=True, until_idle=True):
                 stamps.append(time.perf_counter())
 
         slow = await rt.run("t-slow", "slow", messages=[Message.user("느리게", author="user:1")])
@@ -549,7 +550,7 @@ async def test_a_stopped_run_trips_ctx_is_cancelled_and_ctx_cancelled() -> None:
     async with runtime(Call("waits", {}), tools=[waits]) as (rt, _):
         run = await rt.run("t-1", "a", messages=[Message.user("해 줘", author="user:1")])
         await hold.entered()
-        await rt.cancel(run)
+        await run.cancel()
         result = await run.wait()
     assert result.outcome == "cancelled"
     assert seen == {"is_cancelled": True}
@@ -574,7 +575,7 @@ async def test_a_def_tool_notices_a_stop_through_ctx_is_cancelled() -> None:
     async with runtime(Call("careful", {}), tools=[careful]) as (rt, _):
         run = await rt.run("t-1", "a", messages=[Message.user("해 줘", author="user:1")])
         await wait_until(started.is_set)
-        await rt.cancel(run)
+        await run.cancel()
         result = await run.wait()
     assert result.outcome == "cancelled"
     assert seen == {"noticed": True}
@@ -635,7 +636,7 @@ async def test_shutdown_cancels_an_async_tool_still_running_after_shutdown_timeo
             raise
         return "never"
 
-    made = runtime(Call("stubborn", {}), tools=[stubborn], shutdown_timeout=0.2)
+    made = runtime(Call("stubborn", {}), tools=[stubborn], worker=WorkerSettings(flush_interval=0.001, shutdown_timeout=0.2))
     async with made as (rt, _):
         await rt.run("t-1", "a", messages=[Message.user("해 줘", author="user:1")])
         await hold.entered()
@@ -657,7 +658,7 @@ async def test_shutdown_ends_the_wait_for_a_def_tool_that_does_not_stop() -> Non
         finished.append("done")
         return "late"
 
-    made = runtime(Call("stubborn", {}), tools=[stubborn], shutdown_timeout=0.2)
+    made = runtime(Call("stubborn", {}), tools=[stubborn], worker=WorkerSettings(flush_interval=0.001, shutdown_timeout=0.2))
     async with made as (rt, _):
         await rt.run("t-1", "a", messages=[Message.user("해 줘", author="user:1")])
         await wait_until(entered.is_set)
@@ -806,7 +807,7 @@ async def test_a_hook_that_never_returns_is_cancelled_when_the_run_is_stopped(wh
     async with made as (rt, model):
         run = await rt.run("t-1", "a", messages=[Message.user("해 줘", author="user:1")])
         await asyncio.wait_for(entered.wait(), 5)
-        await rt.cancel(run)
+        await run.cancel()
         assert (await asyncio.wait_for(run.wait(), 5)).outcome == "cancelled"
         await wait_until(lambda: seen.get("cancelled"))
     model.assert_done()
@@ -824,7 +825,7 @@ async def held_runtime(hold: Hold, **settings: Any) -> tuple[Runtime, ScriptedPr
     model = ScriptedProvider([Call("held", {}), Text("끝")])
     rt = Runtime(
         store=MemoryStore(), model_providers=[model], agents=[Agent("a", model="scripted", tools=[held])],
-        flush_interval=0.001, handle_signals=False, **settings,
+        worker=WorkerSettings(flush_interval=0.001), handle_signals=False, **settings,
     )
     await rt.start()
     run = await rt.run("t-1", "a", messages=[Message.user("해 줘", author="user:1")])

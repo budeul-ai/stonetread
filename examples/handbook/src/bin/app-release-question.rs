@@ -1,6 +1,5 @@
 use serde_json::json;
-use stonetread::prelude::*;
-use stonetread::testing::ScriptedProvider;
+use stonetread::{Question, prelude::*, testing::ScriptedProvider};
 
 /// 릴리스 노트의 수신자를 묻고 준비를 계속한다.
 #[tool]

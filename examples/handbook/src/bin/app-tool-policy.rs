@@ -1,7 +1,6 @@
 use serde_json::json;
 use std::time::Duration;
-use stonetread::prelude::*;
-use stonetread::testing::ScriptedProvider;
+use stonetread::{GrantQuery, Remember, agui, prelude::*, testing::ScriptedProvider};
 
 async fn runtime_with(
     provider: &ScriptedProvider,
@@ -13,7 +12,10 @@ async fn runtime_with(
         .model_provider(provider.clone())
         .agent(agent)
         .data(data)
-        .flush_interval(Duration::from_millis(1))
+        .worker(WorkerSettings {
+            flush_interval: Duration::from_millis(1),
+            ..WorkerSettings::default()
+        })
         .build()
         .await?)
 }
@@ -95,14 +97,11 @@ async fn gate_refuses_without_asking() -> Result<(), Box<dyn std::error::Error>>
     let runtime = runtime_with(&provider, agent, bank.clone()).await?;
     let thread = ThreadId::generate();
 
-    let result = runtime
-        .run(
-            RunRequest::new(&thread, "assistant")
-                .message(Message::user("민수에게 2천만 원 보내 줘").author("user:1")),
-        )
-        .await?
-        .wait()
+    let message = Message::user("민수에게 2천만 원 보내 줘").author("user:1");
+    let run = runtime
+        .run(RunRequest::new(&thread, "assistant").message(message))
         .await?;
+    let result = run.wait().await?;
 
     // 묻지 않고 거절했다. run은 끝까지 갔고, 열린 질문이 없고, 돈은 나가지 않았다.
     assert!(matches!(result.outcome, Outcome::Succeeded));
@@ -134,30 +133,27 @@ async fn only_the_requester_may_approve() -> Result<(), Box<dyn std::error::Erro
     let thread = ThreadId::generate();
 
     // requested_by를 주지 않았다. 사람 메시지의 글쓴이(user:1)가 시킨 사람이 된다.
-    let result = runtime
-        .run(
-            RunRequest::new(&thread, "assistant")
-                .message(Message::user("팀에 회의 취소 메일 보내 줘").author("user:1")),
-        )
-        .await?
-        .wait()
+    let message = Message::user("팀에 회의 취소 메일 보내 줘").author("user:1");
+    let run = runtime
+        .run(RunRequest::new(&thread, "assistant").message(message))
         .await?;
+    let result = run.wait().await?;
     let Outcome::Interrupted(asks) = &result.outcome else {
         panic!("승인에서 멈춰야 한다: {:?}", result.outcome);
     };
 
     // 시킨 사람이 아닌 user:2가 승인한다. 기본 규칙으로는 시킨 사람(user:1)만 답할 수 있다.
-    let refused = runtime
-        .answer(&thread, [Answer::approve(&asks[0].id)], &Author::user("2"))
+    let refused = run
+        .answer([Answer::approve(&asks[0].id)], &Author::user("2"))
         .await;
     assert_eq!(refused.unwrap_err().code(), ErrorCode::AnswerNotAllowed);
     // 아무것도 저장되지 않았다. 질문은 열려 있고 메일은 나가지 않았다.
-    assert_eq!(runtime.snapshot(&thread).await?.pending_questions.len(), 1);
+    let pending = agui::snapshot(&runtime, &thread).await?.pending_questions;
+    assert_eq!(pending.len(), 1);
     assert_eq!(mailer.0.lock().unwrap().len(), 0);
 
     // 시킨 사람이 답하면 받는다.
-    runtime
-        .answer(&thread, [Answer::approve(&asks[0].id)], &Author::user("1"))
+    run.answer([Answer::approve(&asks[0].id)], &Author::user("1"))
         .await?
         .wait()
         .await?;
@@ -183,14 +179,11 @@ async fn remembered_approval_skips_the_second_question() -> Result<(), Box<dyn s
     let me = Author::user("1");
 
     // 여기서도 메시지의 글쓴이(user:1)가 시킨 사람이다. 기억한 승인은 그 사람의 일에 맞는다.
-    let result = runtime
-        .run(
-            RunRequest::new(&thread, "assistant")
-                .message(Message::user("feature와 fix를 push해 줘").author("user:1")),
-        )
-        .await?
-        .wait()
+    let message = Message::user("feature와 fix를 push해 줘").author("user:1");
+    let run = runtime
+        .run(RunRequest::new(&thread, "assistant").message(message))
         .await?;
+    let result = run.wait().await?;
     let Outcome::Interrupted(asks) = &result.outcome else {
         panic!("첫 push에서 물어야 한다: {:?}", result.outcome);
     };
@@ -198,13 +191,8 @@ async fn remembered_approval_skips_the_second_question() -> Result<(), Box<dyn s
     let offer = asks[0].remember.as_ref().expect("저장소별 동의");
     assert_eq!(offer.key, "github.push:acme/site");
     assert_eq!(offer.upto, Remember::Thread);
-    let resumed = runtime
-        .answer(
-            &thread,
-            [Answer::approve(&asks[0].id).remember(Remember::Thread)],
-            &me,
-        )
-        .await?;
+    let answer = Answer::approve(&asks[0].id).remember(Remember::Thread);
+    let resumed = run.answer([answer], &me).await?;
     let result = resumed.wait().await?;
 
     // 두 번째 push는 같은 키(github.push:acme/site)라서 묻지 않고 실행했다.

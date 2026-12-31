@@ -44,7 +44,7 @@ async fn a_request_stores_its_messages_and_starts_at_once_in_an_idle_thread() {
         .run(ask(&t, "a").message(said("1", "hi")))
         .await
         .unwrap();
-    assert_eq!(handle.status, RunStatus::Running);
+    assert_eq!(handle.status, Some(RunStatus::Running));
     let record = h.run(&handle.run_ref()).await;
     assert_eq!(record.status, RunStatus::Running);
     assert_eq!(record.lease_owner.as_deref(), Some("pod-a"));
@@ -68,7 +68,7 @@ async fn another_agents_run_queues_behind_the_running_run() {
     let t = thread("t");
     let (_a, hold) = held(&h, 0, &t, "a").await;
     let b = h.a().engine.run(ask(&t, "b")).await.unwrap();
-    assert_eq!(b.status, RunStatus::Queued);
+    assert_eq!(b.status, Some(RunStatus::Queued));
     assert_eq!(h.run(&b.run_ref()).await.status, RunStatus::Queued);
     hold.release();
 }
@@ -76,7 +76,7 @@ async fn another_agents_run_queues_behind_the_running_run() {
 #[tokio::test]
 async fn dropping_a_start_in_flight_leaves_room_for_the_stored_request() {
     let h = Setup::new(1)
-        .settings(|settings| settings.max_concurrent_runs = 1)
+        .settings(|settings| settings.worker.max_concurrent_runs = 1)
         .memory()
         .await;
     let store_call = h.a().store.hold_next("start_run");
@@ -102,7 +102,7 @@ async fn the_engine_that_finishes_a_run_starts_the_next(backend: Backend) {
     let b_hold = Hold::new();
     h.body.script("b", vec![Act::Hold(b_hold.clone())]);
     let b = h.b().engine.run(ask(&t, "b")).await.unwrap();
-    assert_eq!(b.status, RunStatus::Queued);
+    assert_eq!(b.status, Some(RunStatus::Queued));
     hold.release();
     h.wait_status(&a.run_ref(), RunStatus::Succeeded).await;
     // No sweep ran on either engine: the finishing engine started it.
@@ -142,7 +142,7 @@ async fn a_second_request_of_the_same_agent_and_person_returns_the_queued_run() 
         .await
         .unwrap();
     assert_eq!(first.run_id, second.run_id);
-    assert_eq!(second.status, RunStatus::Queued);
+    assert_eq!(second.status, Some(RunStatus::Queued));
     let queued: Vec<_> = h
         .runs(&t)
         .await
@@ -180,7 +180,7 @@ async fn another_persons_request_queues_its_own_run() {
     assert_ne!(first.run_id, second.run_id);
     assert_eq!(
         (first.status, second.status),
-        (RunStatus::Queued, RunStatus::Queued)
+        (Some(RunStatus::Queued), Some(RunStatus::Queued))
     );
     hold.release();
 }
@@ -292,7 +292,7 @@ async fn a_carrying_run_drops_the_starts_after_of_a_later_request() {
         .answer(&t, vec![approve(&ToolCallId::from("b-c1"))], &person("1"))
         .await
         .unwrap();
-    assert_eq!(carrying.status, RunStatus::Queued);
+    assert_eq!(carrying.status, Some(RunStatus::Queued));
     let again = h
         .a()
         .engine
@@ -402,7 +402,7 @@ async fn the_running_run_merges_the_same_persons_queued_run_at_its_next_step() {
         )
         .await
         .unwrap();
-    assert_eq!(queued.status, RunStatus::Queued);
+    assert_eq!(queued.status, Some(RunStatus::Queued));
     let seq = h.messages(&t).await.last().unwrap().seq;
     hold.release();
     h.wait_status(&b.run_ref(), RunStatus::Succeeded).await;
@@ -536,7 +536,7 @@ async fn after_a_merge_the_same_person_can_queue_again() {
         .unwrap();
     assert_ne!(again.run_id, merged.run_id);
     assert_ne!(again.run_id, b.run_id);
-    assert_eq!(again.status, RunStatus::Queued);
+    assert_eq!(again.status, Some(RunStatus::Queued));
     after.release();
 }
 
@@ -585,7 +585,7 @@ async fn begin_step_without_merging_leaves_the_boundary_without_input() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_engine_starts_at_most_max_concurrent_runs() {
     let h = Setup::new(2)
-        .engine_settings(0, |settings| settings.max_concurrent_runs = 1)
+        .engine_settings(0, |settings| settings.worker.max_concurrent_runs = 1)
         .memory()
         .await;
     let (t1, t2) = (thread("t1"), thread("t2"));
@@ -593,7 +593,7 @@ async fn an_engine_starts_at_most_max_concurrent_runs() {
     let b_hold = Hold::new();
     h.body.script("b", vec![Act::Hold(b_hold.clone())]);
     let second = h.a().engine.run(ask(&t2, "b")).await.unwrap();
-    assert_eq!(second.status, RunStatus::Queued);
+    assert_eq!(second.status, Some(RunStatus::Queued));
     assert_eq!(h.a().control.held().len(), 1);
     h.b().tick_sweep().await;
     let record = h.run(&second.run_ref()).await;

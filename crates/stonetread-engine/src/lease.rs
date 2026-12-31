@@ -53,8 +53,8 @@ impl Lease {
     ) -> Self {
         Self {
             store,
-            owner: settings.worker_name.clone(),
-            duration: settings.lease_duration,
+            owner: settings.worker.name.clone(),
+            duration: settings.worker.lease_duration,
             clock,
             health,
             freeze,
@@ -412,7 +412,8 @@ mod tests {
         stopping.await.expect("shutdown");
         tokio::time::timeout(Duration::from_secs(5), async {
             while !engine
-                .store()
+                .inner
+                .reads()
                 .run(&run.run_ref())
                 .await
                 .expect("read run")

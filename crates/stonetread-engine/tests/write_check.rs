@@ -612,7 +612,7 @@ async fn b12_a_lost_reply_on_finish_is_already_applied(backend: Backend) {
     let next_hold = Hold::new();
     h.body.script("b", vec![Act::Hold(next_hold.clone())]);
     let queued = h.a().engine.run(ask(&t, "b")).await.unwrap();
-    assert_eq!(queued.status, RunStatus::Queued);
+    assert_eq!(queued.status, Some(RunStatus::Queued));
     h.a().store.fault_next("finish_run", Fault::AfterCommit);
     hold.release();
     let result = r.wait().await.unwrap();
@@ -812,7 +812,7 @@ crate::both!(
 );
 async fn a_timed_out_commit_reply_recovers_without_repeating_its_messages(backend: Backend) {
     let Some(h) = Setup::new(1)
-        .settings(|settings| settings.store_write_timeout = Duration::from_millis(200))
+        .settings(|settings| settings.worker.store_write_timeout = Duration::from_millis(200))
         .on(backend)
         .await
     else {
@@ -843,7 +843,7 @@ crate::both!(
 );
 async fn a_longer_retry_window_recovers_the_same_write_after_a_store_outage(backend: Backend) {
     let Some(h) = Setup::new(1)
-        .settings(|settings| settings.store_retry_for = Some(Duration::from_secs(6)))
+        .settings(|settings| settings.worker.store_retry_for = Some(Duration::from_secs(6)))
         .on(backend)
         .await
     else {
@@ -875,8 +875,8 @@ async fn an_unconfirmed_commit_at_the_retry_deadline_stops_new_claims() {
     let h = Setup::new(1)
         .auto()
         .settings(|settings| {
-            settings.store_write_timeout = Duration::from_millis(50);
-            settings.store_retry_for = Some(Duration::from_millis(100));
+            settings.worker.store_write_timeout = Duration::from_millis(50);
+            settings.worker.store_retry_for = Some(Duration::from_millis(100));
         })
         .memory()
         .await;

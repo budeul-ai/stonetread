@@ -9,19 +9,20 @@ from dataclasses import dataclass
 import pytest
 
 from stonetread import (
+    agui,
+    WorkerSettings,
     Agent,
     Answer,
     Author,
     MemoryStore,
     Message,
     PendingQuestion,
-    QuestionNotPendingError,
-    RememberNotOfferedError,
     RunHandle,
     RunResult,
     Runtime,
     tools,
 )
+from stonetread.errors import QuestionNotPendingError, RememberNotOfferedError
 from stonetread.testing import Call, ScriptedProvider, Text
 
 from app.bank import FakeBank
@@ -33,7 +34,7 @@ from support.wait import wait_idle, wait_until
 
 
 async def tools_block_2(runtime: Runtime, thread: str) -> None:
-    snapshot = await runtime.snapshot(thread)
+    snapshot = await agui.snapshot(runtime, thread)
     for q in snapshot["pendingQuestions"]:  # Rust의 GET /threads/{id}와 같은 camelCase JSON의 dict
         if q["kind"] == "retry":
             # 은행을 보고 이미 나갔으면 다시 보내지 않는다.
@@ -103,7 +104,7 @@ async def setup(*script: Text | Call) -> AsyncIterator[Setup]:
         model_providers=[model],
         agents=[agent],
         data={"mailer": mailer, "bank": bank, "git": git, "docs": docs},
-        flush_interval=0.001,
+        worker=WorkerSettings(flush_interval=0.001),
     ) as runtime:
         yield Setup(model, mailer, bank, git, docs, runtime)
     assert model.remaining == 0
@@ -223,7 +224,7 @@ async def test_remember_on_send_mail_is_remember_not_offered() -> None:
         asks = interrupts(await (await s.ask("t-1", "보내 줘")).wait())
         with pytest.raises(RememberNotOfferedError):
             await s.runtime.answer("t-1", [Answer.approve(asks[0].id, remember="thread")], by="user:1")
-        assert len((await s.runtime.snapshot("t-1"))["pendingQuestions"]) == 1
+        assert len((await agui.snapshot(s.runtime, "t-1"))["pendingQuestions"]) == 1
 
 
 @pytest.mark.asyncio
@@ -242,7 +243,7 @@ async def test_ask_user_without_waiting_goes_on() -> None:
         result = await (await s.ask("t-1", "릴리스 준비해 줘")).wait()
         assert result.outcome == "succeeded"
         assert result.text == "우선 준비하겠습니다"
-        pending = (await s.runtime.snapshot("t-1"))["pendingQuestions"]
+        pending = (await agui.snapshot(s.runtime, "t-1"))["pendingQuestions"]
         assert len(pending) == 1
         assert pending[0]["blocking"] is False
 
@@ -262,7 +263,7 @@ async def test_plan_release_posts_a_question_and_the_run_goes_on() -> None:
     async with setup(Call("plan_release", {"version": "1.4.0"}), Text("준비를 시작했습니다")) as s:
         result = await (await s.ask("t-1", "1.4.0 릴리스 준비해 줘")).wait()
         assert result.outcome == "succeeded"
-        pending = (await s.runtime.snapshot("t-1"))["pendingQuestions"]
+        pending = (await agui.snapshot(s.runtime, "t-1"))["pendingQuestions"]
         assert len(pending) == 1
         question = pending[0]["id"]
         assert question.endswith(":q1")

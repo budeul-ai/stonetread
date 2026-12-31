@@ -22,11 +22,16 @@ mod support;
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use stonetread::agui;
 
 use serde_json::json;
 use stonetread::agui::Event;
 use stonetread::prelude::*;
 use stonetread::testing::{Pause, Reply, ScriptedProvider, observers_delivered};
+use stonetread::{
+    FinishedRun, ObserverError, Outcome, RunObserver, RunStart, RunStatus, agui::Subscribe,
+    callbacks::BoxFuture, store::MysqlStore,
+};
 use support::{runs, wait_until, within};
 
 use app::{Db, Feed, Handoff, Instance, Instances};
@@ -61,7 +66,7 @@ async fn multi_agent_block_3(runtime: &Runtime, thread: ThreadId) -> stonetread:
     let waiting = runtime
         .run(RunRequest::new(&thread, "instance:search").requested_by(Author::user("minsu")))
         .await?;
-    assert_eq!(waiting.status, RunStatus::Queued);
+    assert_eq!(waiting.status, Some(RunStatus::Queued));
 
     // 민수의 두 번째 메시지. 민수가 시킨 검색봇의 run이 이미 줄 서 있으니 그 handle이 돌아온다.
     let again = runtime
@@ -171,7 +176,10 @@ async fn runtime_on(
         .observer("handoff", Handoff::new(db.clone()))
         .observer("seen", seen.clone())
         .data(db.clone())
-        .flush_interval(Duration::from_millis(1))
+        .worker(stonetread::WorkerSettings {
+            flush_interval: Duration::from_millis(1),
+            ..stonetread::WorkerSettings::default()
+        })
         .build()
         .await
         .unwrap()
@@ -216,14 +224,13 @@ fn texts(events: &[Event]) -> String {
     support::sse::shown_text(events)
 }
 
-async fn until_idle(runtime: &Runtime) -> stonetread::Subscription {
-    runtime
-        .subscribe(&thread(), Subscribe::join().until_idle())
+async fn until_idle(runtime: &Runtime) -> stonetread::agui::Subscription {
+    agui::subscribe(runtime, &thread(), Subscribe::join().until_idle())
         .await
         .unwrap()
 }
 
-async fn all(mut subscription: stonetread::Subscription) -> Vec<Event> {
+async fn all(mut subscription: stonetread::agui::Subscription) -> Vec<Event> {
     within("the stream to end", async {
         let mut events = Vec::new();
         while let Some(frame) = subscription.next().await {
@@ -268,7 +275,7 @@ async fn one_message_calling_two_agents_runs_them_in_turn_in_one_stream() {
     .await;
     within("search holds the thread", search.entered()).await;
     assert_eq!(handles.len(), 2);
-    assert_eq!(handles[1].status, RunStatus::Queued);
+    assert_eq!(handles[1].status, Some(RunStatus::Queued));
     search.release();
     let events = all(until_idle(&runtime).await).await;
     let text = texts(&events);
@@ -394,7 +401,7 @@ async fn another_persons_request_waits_its_turn() -> stonetread::Result<()> {
                 .message(Message::user("@검색봇 둘").author("user:minsu")),
         )
         .await?;
-    assert_eq!(second.status, RunStatus::Queued);
+    assert_eq!(second.status, Some(RunStatus::Queued));
     pause.release();
     assert_eq!(first.wait().await?.text(), "지영 님께");
     assert_eq!(second.wait().await?.text(), "민수 님께");
@@ -527,7 +534,10 @@ async fn starts_after_lets_the_summary_wait_for_the_search_and_its_approval()
                 .model("scripted:summary")
                 .build()?,
         )
-        .flush_interval(Duration::from_millis(1))
+        .worker(stonetread::WorkerSettings {
+            flush_interval: Duration::from_millis(1),
+            ..stonetread::WorkerSettings::default()
+        })
         .build()
         .await?;
     let app = app::App {
@@ -544,8 +554,7 @@ async fn starts_after_lets_the_summary_wait_for_the_search_and_its_approval()
 
     // The search asks for approval; the summary does not start meanwhile.
     wait_until("the approval", || async {
-        !runtime
-            .snapshot(&t)
+        !agui::snapshot(&runtime, &t)
             .await
             .unwrap()
             .pending_questions
@@ -555,7 +564,10 @@ async fn starts_after_lets_the_summary_wait_for_the_search_and_its_approval()
     tokio::time::sleep(Duration::from_millis(30)).await;
     assert!(model.requests_for("summary").is_empty());
 
-    let ask = runtime.snapshot(&t).await?.pending_questions.remove(0);
+    let ask = agui::snapshot(&runtime, &t)
+        .await?
+        .pending_questions
+        .remove(0);
     runtime
         .answer(&t, [Answer::approve(&ask.id)], &me.author())
         .await?
@@ -588,7 +600,7 @@ async fn cancel_thread_stops_running_and_queued_runs() -> stonetread::Result<()>
     );
     let seen = Seen::default();
     let runtime = runtime(&db, &model, &seen).await;
-    let mut watching = runtime.subscribe(&thread(), Subscribe::beginning()).await?;
+    let mut watching = agui::subscribe(&runtime, &thread(), Subscribe::beginning()).await?;
     let running = runtime
         .run(
             RunRequest::new(thread(), "instance:search")
@@ -646,7 +658,7 @@ async fn a_message_without_a_run_reaches_another_screen_in_a_wrapping_run() -> s
     let db = notes_thread().await;
     let model = ScriptedProvider::new();
     let runtime = runtime(&db, &model, &Seen::default()).await;
-    let mut screen = runtime.subscribe(&thread(), Subscribe::join()).await?;
+    let mut screen = agui::subscribe(&runtime, &thread(), Subscribe::join()).await?;
     runtime
         .append(
             &thread(),
@@ -701,7 +713,7 @@ async fn a_message_during_a_run_reaches_another_screen_as_custom_stonetread_mess
         )
         .await?;
     within("the model", pause.entered()).await;
-    let mut screen = runtime.subscribe(&thread(), Subscribe::join()).await?;
+    let mut screen = agui::subscribe(&runtime, &thread(), Subscribe::join()).await?;
     runtime
         .append(
             &thread(),

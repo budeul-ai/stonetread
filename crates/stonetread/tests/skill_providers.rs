@@ -6,9 +6,14 @@ use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
 };
-use stonetread::AgentCatalogBuilder;
+use stonetread::definition::AgentCatalogBuilder;
+use stonetread::definition::AgentStore;
 use stonetread::prelude::*;
 use stonetread::testing::{Reply, ScriptedProvider, ScriptedToolset};
+use stonetread::{
+    Outcome, ResolveError, SkillToolset, ToolsetPolicy,
+    definition::{AgentLayer, MemoryAgents},
+};
 
 const SPEC: &str = r"
 key: desk
@@ -58,19 +63,15 @@ fn references_reserve_one_skill_namespace_without_connecting() -> anyhow::Result
     let registry = provider().build()?;
     let spec = AgentSpec::from_yaml(SPEC)?;
     let uses = registry.check(&spec)?;
-    assert!(uses.accounts.is_empty() && uses.connections.is_empty());
-    assert_eq!(uses.toolsets.into_iter().collect::<Vec<_>>(), ["calendar"]);
+    assert!(uses.selectors.is_empty() && uses.connections.is_empty());
+    assert_eq!(uses.toolsets().collect::<Vec<_>>(), ["calendar"]);
     assert_eq!(
         uses.tools.into_iter().collect::<Vec<_>>(),
         ["calendar__book", "calendar__free"]
     );
     assert_eq!(
-        uses.members["calendar"]
-            .as_ref()
-            .expect("selected members")
-            .iter()
-            .collect::<Vec<_>>(),
-        ["book", "free"]
+        uses.members["calendar"],
+        ToolsetSelection::Selected(["book".into(), "free".into()].into())
     );
     let both = AgentSpec::from_yaml(format!("{SPEC}toolsets: [calendar]"))?;
     assert_eq!(
@@ -84,13 +85,13 @@ fn references_reserve_one_skill_namespace_without_connecting() -> anyhow::Result
     ))?;
     assert!(registry.check(&unbounded).is_err());
     assert!(desk("v1").build()?.check(&spec).is_err());
-    assert!(provider().skill_toolset_source(calendar()).build().is_err());
+    assert!(provider().toolset(calendar()).build().is_err());
     let legacy = Skill::builder("all")
         .description("Full access")
         .body("Full calendar")
         .build();
     let registry = provider()
-        .skill_toolset(SkillToolset::new(legacy).toolset(calendar()))
+        .skill(SkillToolset::new(legacy).toolset(calendar()))
         .build()?;
     let collision = AgentSpec::from_yaml(SPEC.replace("lookup, booking", "all, lookup"))?;
     assert_eq!(
@@ -122,7 +123,7 @@ async fn an_unavailable_source_cannot_fall_back_to_a_client_or_another_layer() -
             .store(MemoryStore::new())
             .catalog(registry)
             .agent_source(roles.clone())
-            .agent_layer(move |_, _| async move {
+            .source_layer(move |_, _| async move {
                 let layer = AgentLayer::new();
                 Ok(if add_layer {
                     layer.toolset(calendar())
@@ -133,7 +134,10 @@ async fn an_unavailable_source_cannot_fall_back_to_a_client_or_another_layer() -
             .build()
             .await?;
         roles
-            .create(runtime.check_agent(spec).await?, &Author::user("sam"))
+            .create(
+                runtime.validator()?.check(spec).await?,
+                &Author::user("sam"),
+            )
             .await?;
         let proposed = stonetread::model::ToolSpec::builder("calendar__free")
             .parameters(json!({"type":"object"}))
@@ -194,7 +198,13 @@ async fn inactive_calls_are_blocked_and_two_active_skills_share_a_single_member(
         .build()
         .await?;
     roles
-        .create(runtime.check_agent(AgentSpec::from_yaml(SPEC)?).await?, &by)
+        .create(
+            runtime
+                .validator()?
+                .check(AgentSpec::from_yaml(SPEC)?)
+                .await?,
+            &by,
+        )
         .await?;
     assert_eq!(attempts.load(Ordering::SeqCst), 0);
     let done = runtime
@@ -261,7 +271,9 @@ async fn explicit_defaults_and_skill_members_share_one_scoped_connection() -> an
     let spec = AgentSpec::from_yaml(format!(
         "{SPEC}toolsets: [{{use: calendar, account: first, tools: [free]}}]"
     ))?;
-    roles.create(runtime.check_agent(spec).await?, &by).await?;
+    roles
+        .create(runtime.validator()?.check(spec).await?, &by)
+        .await?;
     assert_eq!(count.load(Ordering::SeqCst), 0);
     let result = runtime
         .run(RunRequest::new("room", "desk").requested_by(&by))
@@ -319,7 +331,13 @@ async fn an_implicit_connection_is_authorized_before_the_model_request() -> anyh
         .await?;
     let by = Author::user("sam");
     roles
-        .create(runtime.check_agent(AgentSpec::from_yaml(SPEC)?).await?, &by)
+        .create(
+            runtime
+                .validator()?
+                .check(AgentSpec::from_yaml(SPEC)?)
+                .await?,
+            &by,
+        )
         .await?;
     let done = runtime
         .run(RunRequest::new("room", "desk").requested_by(&by))
@@ -379,7 +397,7 @@ async fn check_approval(variant: AgentSpec) -> anyhow::Result<()> {
         let thread = ThreadId::generate();
         let rt = runtime(registry).await?;
         roles
-            .create(rt.check_agent(variant.clone()).await?, &by)
+            .create(rt.validator()?.check(variant.clone()).await?, &by)
             .await?;
         let result = rt
             .run(

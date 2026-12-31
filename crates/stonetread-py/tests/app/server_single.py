@@ -10,7 +10,8 @@ from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, Request, Response
 from fastapi.responses import StreamingResponse
-from stonetread import Agent, MysqlStore, Runtime, SSE_HEADERS, StoneTreadError, qwen_cloud
+from stonetread import Agent, Runtime, StoneTreadError, qwen_cloud, agui
+from stonetread.store import MysqlStore
 
 
 @asynccontextmanager
@@ -35,15 +36,13 @@ async def run(
 ) -> StreamingResponse:
     await app.state.db.require_member(thread, me)
     runtime: Runtime = app.state.runtime
-    stream = await runtime.respond(thread, "assistant", await request.body(), by=me.author, after=after)
-    return StreamingResponse(stream.as_sse(), media_type="text/event-stream", headers=SSE_HEADERS)
+    stream = await agui.respond(runtime, thread, "assistant", await request.body(), by=me.author, after=after)
+    return StreamingResponse(stream.as_sse(), media_type="text/event-stream", headers=agui.SSE_HEADERS)
 
 
 @app.post("/threads/{thread}/messages", status_code=202)
 async def post_message(thread: str, request: Request, me: User = Depends(current_user)) -> Response:
     await app.state.db.require_member(thread, me)
     runtime: Runtime = app.state.runtime
-    received = await runtime.receive(thread, await request.body(), by=me.author)
-    if received.messages:
-        await runtime.run(thread, "assistant", client_tools=received.client_tools, requested_by=me.author)
+    await agui.accept(runtime, thread, "assistant", await request.body(), by=me.author)
     return Response(status_code=202)
