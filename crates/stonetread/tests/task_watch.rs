@@ -87,7 +87,7 @@ async fn selected(
     let requests = [ThreadId::generate(), thread.clone(), thread.clone()];
     let batch = observer.tasks_by_thread(&requests).await.unwrap();
     assert_eq!(batch.len(), requests.len());
-    assert_eq!(batch[0], []);
+    assert_eq!(batch[0], Vec::<stonetread::TaskSnapshot>::new());
     assert_eq!(batch[1], expected);
     assert_eq!(batch[2], expected);
 
