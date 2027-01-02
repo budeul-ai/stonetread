@@ -492,7 +492,7 @@ async fn long_approval_waits_do_not_reopen_private_runs(app: App) {
     // A separate reader with manual ticks records only the inbox reads.
     let reads = Arc::new(InboxReads {
         inner: app.peer.clone(),
-        private_reads: Default::default(),
+        private_reads: std::sync::atomic::AtomicUsize::new(0),
     });
     let cancel = Arc::new(AtomicBool::new(false));
     let withdraw = cancel.clone();
