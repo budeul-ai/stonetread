@@ -294,7 +294,7 @@ async fn check_latest(runtime: &Runtime, by: &Author) -> anyhow::Result<()> {
         );
     }
     assert_eq!(pages[2].messages[0].content, "latest");
-    assert!(pages[0].messages.is_empty());
+    assert_eq!(pages[0].messages, []);
     let older = pages[0].next.clone().unwrap();
     runtime.append(&hidden, [Message::user("newer")]).await?;
     assert_eq!(
@@ -347,7 +347,7 @@ async fn check_hidden_call(runtime: &Runtime, by: &Author) -> anyhow::Result<()>
     let tail = runtime
         .latest_message_pages(std::slice::from_ref(&thread), by)
         .await?;
-    assert!(tail[0].messages.is_empty());
+    assert_eq!(tail[0].messages, []);
     assert_eq!(
         tail[0],
         runtime

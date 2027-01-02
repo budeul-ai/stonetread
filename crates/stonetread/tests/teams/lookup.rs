@@ -130,7 +130,7 @@ async fn histories_by_thread(store: Shared, clock: ClockOffset) {
     assert_eq!(batch[37], runtime.tasks(&settled).await.unwrap());
     assert_eq!(batch[37].len(), 1);
     assert_eq!(batch.iter().filter(|rows| rows.is_empty()).count(), 97);
-    assert!(runtime.tasks_by_thread(&[]).await.unwrap().is_empty());
+    assert_eq!(runtime.tasks_by_thread(&[]).await.unwrap(), []);
     ids.push(settled);
     assert_eq!(
         runtime.tasks_by_thread(&ids).await.unwrap_err().code(),
