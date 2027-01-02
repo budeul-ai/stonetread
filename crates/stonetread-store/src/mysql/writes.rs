@@ -21,7 +21,7 @@ use stonetread_core::{
 use time::UtcDateTime;
 
 use super::rows::{self, RunRow};
-use super::tx::Tx;
+use super::tx::{LockedScope, Tx};
 use super::{MysqlStore, Res};
 use crate::rules::later;
 use crate::rules::{Miss, judge};
@@ -44,8 +44,8 @@ enum Write {
     Finish,
 }
 
-/// The thread row, then the write check; `Err(miss)` when the write does not happen. The same
-/// number of statements as the check first: the lock, the clock, the check, the run row.
+/// The thread row, then the write check; `Err(miss)` when the write does not happen. The
+/// scope lock still precedes both the fence and the database clock.
 async fn checked(
     store: &MysqlStore,
     run: &RunRef,
@@ -56,9 +56,9 @@ async fn checked(
     // A finish can open an approval. It must not race past an archive of
     // the owning conversation and leave a new orphaned question.
     let locked = if kind == Write::Local {
-        Tx::scope(store, &run.scope).await?
+        LockedScope::lock(store, &run.scope).await?
     } else {
-        Tx::linked_scope(store, &run.scope).await?
+        LockedScope::linked(store, &run.scope, false).await?
     };
     let Some(mut tx) = locked else {
         return Ok(Err(Miss::Lost));
@@ -72,7 +72,10 @@ async fn checked(
         .await;
     let done = match done {
         Ok(done) => done,
-        Err(error) => return tx.finish(Err(error.into())).await,
+        Err(error) => {
+            let _ = tx.conn.rollback().await;
+            return Err(error.into());
+        }
     };
     if done.rows_affected() == 0 {
         // W7: a run whose row was purged is lost, as is any other miss the row explains.
@@ -84,7 +87,7 @@ async fn checked(
         .fetch_optional(&mut *tx.conn)
         .await;
         // The check changed nothing, but the thread row and its search are held: let go.
-        tx.abandon().await?;
+        tx.conn.rollback().await?;
         let found = found?.and_then(|(attempt, write_seq, status)| {
             Some((attempt, write_seq, RunStatus::parse(&status)?))
         });
@@ -94,16 +97,18 @@ async fn checked(
     }
     // F7: the fenced writes read the run's ids, keys, agent, requester, attempt, status and
     // sequence marks, never its request or snapshot.
-    let Some(found) = tx.run_lean(&run.run_id).await? else {
-        let _ = tx.finish(Ok(())).await;
-        return Ok(Err(Miss::Lost));
-    };
-    Ok(Ok((tx, found)))
+    Ok(tx
+        .run(store, &run.run_id, rows::LEAN_RUN_COLUMNS)
+        .await?
+        .ok_or(Miss::Lost))
 }
 
 /// The answered questions that did not wait, of this run's agent, that no run has read and
 /// whose asking run had this run's requester: the input P1 and B2 read.
 async fn unread_answers(tx: &mut Tx, run: &RunRow) -> Res<Vec<(u64, QuestionId)>> {
+    if tx.scope.no_questions {
+        return Ok(Vec::new());
+    }
     let requester = rows::author_column(run.run.requested_by.as_ref());
     let rows: Vec<(u64, String)> = sqlx::query_as(
         "SELECT q.id,q.question_key FROM st_questions q FORCE INDEX (ix_questions_unread)
@@ -179,13 +184,24 @@ pub(super) async fn prepare_run(
     tx.finish(result).await
 }
 
+/// Fenced rows omit requests. Load one only when a merge or a private
+/// authorization decision actually needs the persisted bindings.
+async fn load_request(tx: &mut Tx, record: &mut RunRow) -> Res<()> {
+    let Json(request) = sqlx::query_scalar("SELECT request FROM st_runs WHERE id=?")
+        .bind(record.id)
+        .fetch_one(&mut *tx.conn)
+        .await?;
+    record.run.request = request;
+    Ok(())
+}
+
 pub(super) async fn begin_step(
     store: &MysqlStore,
     run: &RunRef,
     fence: Fence,
     step: StepStart,
 ) -> Res<Fenced<StepInput>> {
-    let (mut tx, record) = match checked(store, run, fence, Write::Local).await? {
+    let (mut tx, mut record) = match checked(store, run, fence, Write::Local).await? {
         Ok(go) => go,
         Err(miss) => return Ok(miss.fenced()),
     };
@@ -194,12 +210,11 @@ pub(super) async fn begin_step(
         // B2, B3: only an ordinary queued turn of the same agent and requester.
         let merge = if step.merge_queued && record.run.request.dispatch_id.is_none() {
             let requester = rows::author_column(record.run.requested_by.as_ref());
-            tx.queued_run_of(&record.run.agent, &requester)
-                .await?
-                // A queued run with `continues` never sits beside a running run of its agent
-                // and requester through the trait (C1, C3 pick the running run first); the
-                // check stays as a safety net.
-                .filter(|queued| crate::rules::mergeable(&record.run, &queued.run))
+            let queued = tx.queued_run_of(&record.run.agent, &requester).await?;
+            if queued.is_some() {
+                load_request(&mut tx, &mut record).await?;
+            }
+            queued.filter(|queued| crate::rules::mergeable(&record.run, &queued.run))
         } else {
             None
         };
@@ -301,14 +316,9 @@ pub(super) async fn write_step(
         Err(miss) => return Ok(miss.fenced()),
     };
     let result: Res<_> = async {
-        let assistant = step
-            .messages
-            .iter()
-            .rev()
-            .find(|message| message.role == Role::Assistant)
-            .cloned();
+        let assistant = step.messages.iter().rposition(|message| message.role == Role::Assistant);
         if !step.tool_calls.is_empty() {
-            let Some(assistant) = &assistant else {
+            let Some(assistant) = assistant else {
                 // S1: the calls have no message to belong to.
                 return Err(Error::invalid_argument(
                     "tool calls need the assistant message that made them",
@@ -316,7 +326,7 @@ pub(super) async fn write_step(
                 .into());
             };
             // S1: calls belong to a new assistant message; one already stored (K4) takes none.
-            if tx.message_seq(assistant).await?.is_some() {
+            if tx.message_seq(&step.messages[assistant]).await?.is_some() {
                 return Err(Error::invalid_argument(
                     "tool calls need a new assistant message: this one is already stored",
                 )
@@ -332,9 +342,8 @@ pub(super) async fn write_step(
         if let Some(assistant) = assistant
             && !step.tool_calls.is_empty()
         {
-            let Some(message_seq) = tx.message_seq(&assistant).await? else {
-                return Err(Error::store("the assistant message went missing").into());
-            };
+            // keep_messages returns one sequence for every input, including echoes.
+            let message_seq = message_seqs[assistant];
             for (at, call) in step.tool_calls.into_iter().enumerate() {
                 let ordinal = u16::try_from(at)
                     .map_err(|_| Error::invalid_argument("an assistant message made too many tool calls"))?;
@@ -411,11 +420,7 @@ pub(super) async fn start_tool_calls(
         } else if kind == Write::CheckOwner && tx.scope.parent_id.is_some() {
             // The normal write fence omits the request. Only a private batch
             // that can reuse authorization needs to recheck the owning wait.
-            let Json(request) = sqlx::query_scalar("SELECT request FROM st_runs WHERE id=?")
-                .bind(record.id)
-                .fetch_one(&mut *tx.conn)
-                .await?;
-            record.run.request = request;
+            load_request(&mut tx, &mut record).await?;
             tx.scope.deleted
                 || tx.scope.archived
                 || record.run.cancel_requested_at.is_some()
@@ -596,6 +601,7 @@ async fn insert_question(
     .execute(&mut *tx.conn)
     .await
     .map_err(|error| unique_key_error(error, "question", new.question_id.as_str()))?;
+    tx.scope.no_questions = false;
     Ok(())
 }
 
@@ -825,6 +831,9 @@ async fn finish_subagents(
     status: RunStatus,
     queued: &mut Vec<stonetread_core::RunId>,
 ) -> Res<Vec<stonetread_core::ThreadNews>> {
+    if tx.scope.no_questions {
+        return Ok(Vec::new());
+    }
     // F6: a run that failed or was stopped leaves no call parked.
     if matches!(status, RunStatus::Failed | RunStatus::Cancelled) {
         tx.close_parked(record.id).await?;
@@ -898,7 +907,11 @@ pub(super) async fn finish_run(
         let stopped = finish_subagents(&mut tx, &record, finish.status, &mut queued).await?;
         let moment = ThreadMoment {
             scope: tx.scope.key.clone(),
-            running_run: tx.running_run_key().await?,
+            running_run: if tx.scope.running_run_id == Some(record.id) {
+                Some(record.run.run_id.clone())
+            } else {
+                tx.running_run_key().await?
+            },
             open_interrupts: tx.open_interrupts().await?,
             news: stopped,
             finished_status: Some(finish.status),
@@ -1089,18 +1102,24 @@ pub(super) async fn outbox_rows(
 /// F3: the answers of the finishing run's agent that no run has read get the run that reads
 /// them (C3). The runs picked or made, once each.
 async fn queue_readers(tx: &mut Tx, finishing: &RunRow) -> Res<Vec<stonetread_core::RunId>> {
-    let unread = tx
-        .questions_where(
-            "q.agent_key = ? AND q.blocking = 0 AND q.status = 'answered' AND q.read_by_run_id IS NULL",
-            &[finishing.run.agent.as_str()],
-        )
-        .await?;
+    if tx.scope.no_questions {
+        return Ok(Vec::new());
+    }
+    // C3 needs only the asking run id. No question payload, run key
+    // translation or history scan; keep the question id order.
+    let unread: Vec<u64> = sqlx::query_scalar(
+        "SELECT q.run_id FROM st_questions q FORCE INDEX (ix_questions_unread) \
+         JOIN st_runs a ON a.id = q.run_id AND a.scope_id = q.scope_id \
+         WHERE q.scope_id=? AND q.agent_key=? AND q.status='answered' AND q.blocking=0 \
+           AND q.read_by_run_id IS NULL ORDER BY q.id",
+    )
+    .bind(tx.scope.id)
+    .bind(finishing.run.agent.as_str())
+    .fetch_all(&mut *tx.conn)
+    .await?;
     let mut queued = Vec::new();
-    for (_, question) in unread {
-        let Some(asking) = tx.run(&question.run_id).await? else {
-            continue;
-        };
-        if let Some(reader) = tx.pick_reader(asking.id, Some(finishing.id)).await?
+    for asking in unread {
+        if let Some(reader) = tx.pick_reader(asking, Some(finishing.id)).await?
             && !queued.contains(&reader)
         {
             queued.push(reader);

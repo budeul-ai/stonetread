@@ -17,5 +17,5 @@ impl SubscriptionReads {
         self.inner.now().await
     }
 
-    forward_store_methods!((pub(crate) inner); subscription_reads, event_pages);
+    forward_store_methods!((pub(crate) inner); subscription_reads, event_pages, run_event_range);
 }

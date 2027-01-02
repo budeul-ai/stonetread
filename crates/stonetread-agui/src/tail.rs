@@ -227,6 +227,9 @@ struct Followed {
     /// only its head: no events read, no check, no seed.
     readers: usize,
     head: watch::Sender<Head>,
+    /// Registered before the first snapshot, so local deletion and wakeups
+    /// cannot be lost while that read is in flight.
+    initialized: bool,
     /// The last event read into `recent` (the head at follow time before the first read).
     known: u64,
     recent: Recent,
@@ -432,32 +435,35 @@ impl EventTailer {
         thread_id: &ExecutionScope,
         reads_events: bool,
     ) -> Result<Follow> {
-        if let Some(follow) = self.join_followed(thread_id, reads_events) {
-            return Ok(follow);
+        let (mut follow, needs_head) = self.register(thread_id, reads_events);
+        if needs_head {
+            let head = self
+                .inner
+                .store
+                .thread_heads(std::slice::from_ref(thread_id))
+                .await?
+                .pop();
+            follow.initialize(head);
         }
-        let head = self
-            .inner
-            .store
-            .thread_heads(std::slice::from_ref(thread_id))
-            .await?
-            .into_iter()
-            .next()
-            .map_or_default(head_of);
+        Ok(follow)
+    }
+
+    /// A reader that obtains its own fresh head can seed the first watch from
+    /// that same read. A pending registration is removed on error or cancellation.
+    pub(crate) fn register(
+        &self,
+        thread_id: &ExecutionScope,
+        reads_events: bool,
+    ) -> (Follow, bool) {
         let mut threads = self.inner.threads();
-        if let Some(followed) = threads.get_mut(thread_id) {
-            followed.followers += 1;
-            followed.readers += usize::from(reads_events);
-            return Ok(self.follow_handle(thread_id, followed.head.subscribe(), reads_events));
-        }
-        let known = head.last_event_seq;
-        let (sender, receiver) = watch::channel(head);
-        threads.insert(
-            thread_id.clone(),
-            Followed {
-                followers: 1,
-                readers: usize::from(reads_events),
-                head: sender,
-                known,
+        let followed = threads
+            .entry(thread_id.clone())
+            .or_insert_with(|| Followed {
+                followers: 0,
+                readers: 0,
+                head: watch::channel(Head::default()).0,
+                initialized: false,
+                known: 0,
                 recent: Recent::default(),
                 woken: false,
                 last_polled: None,
@@ -466,32 +472,17 @@ impl EventTailer {
                 gap: None,
                 gone: false,
                 idle: IdleWaiters::default(),
-            },
-        );
-        Ok(self.follow_handle(thread_id, receiver, reads_events))
-    }
-
-    fn join_followed(&self, thread_id: &ExecutionScope, reads_events: bool) -> Option<Follow> {
-        let mut threads = self.inner.threads();
-        let followed = threads.get_mut(thread_id)?;
+            });
         followed.followers += 1;
         followed.readers += usize::from(reads_events);
-        Some(self.follow_handle(thread_id, followed.head.subscribe(), reads_events))
-    }
-
-    fn follow_handle(
-        &self,
-        thread_id: &ExecutionScope,
-        head: watch::Receiver<Head>,
-        reads_events: bool,
-    ) -> Follow {
-        Follow {
+        let follow = Follow {
             thread_id: thread_id.clone(),
-            head,
+            head: followed.head.subscribe(),
             tailer: self.clone(),
             idle_since: None,
             reads_events,
-        }
+        };
+        (follow, !followed.initialized)
     }
 
     fn unfollow(&self, thread_id: &ExecutionScope, idle_waiter: bool, reader: bool) {
@@ -632,7 +623,7 @@ struct EventQuery {
 
 impl Followed {
     fn due(&self, now: Instant, idle_poll: Duration) -> bool {
-        if self.gone || self.retry.is_some_and(|(at, _)| now < at) {
+        if !self.initialized || self.gone || self.retry.is_some_and(|(at, _)| now < at) {
             return false;
         }
         let head = self.head.borrow();
@@ -653,6 +644,11 @@ impl Followed {
         now: Instant,
         cycle: u64,
     ) -> Option<Work> {
+        // A pending poll for the previous last follower can return after a
+        // new registration. Only its own initial read can seed the watch.
+        if !self.initialized {
+            return None;
+        }
         let pending = self.idle.pending.take();
         if head.last_event_seq > self.known {
             if self.readers > 0 {
@@ -903,7 +899,7 @@ fn take_in(inner: &Inner, read: Read) {
     let now = Instant::now();
     let thread_id = &read.job.thread_id;
     let mut threads = inner.threads();
-    let Some(followed) = threads.get_mut(thread_id) else {
+    let Some(followed) = threads.get_mut(thread_id).filter(|f| f.initialized) else {
         return;
     };
     followed.last_polled = Some(now);
@@ -1021,6 +1017,24 @@ pub(crate) struct Follow {
 }
 
 impl Follow {
+    /// The first completed snapshot wins. A concurrent follower still uses
+    /// its own snapshot for replay and never rewinds this shared watch.
+    pub(crate) fn initialize(&mut self, snapshot: Option<ThreadHead>) {
+        let mut threads = self.tailer.inner.threads();
+        if let Some(followed) = threads.get_mut(&self.thread_id)
+            && !followed.initialized
+        {
+            let head = snapshot.map_or_default(head_of);
+            followed.initialized = true;
+            followed.known = head.last_event_seq;
+            publish(followed, &head);
+            self.head.borrow_and_update();
+            if followed.woken {
+                self.tailer.inner.wake.notify_one();
+            }
+        }
+    }
+
     /// The thread's head as the tailer last read it.
     pub(crate) fn head(&self) -> Head {
         self.head.borrow().clone()
@@ -1161,6 +1175,33 @@ mod tests {
             .sum::<usize>();
         assert_eq!(bytes, recent.bytes, "the count of bytes kept is exact");
         (seqs.len(), bytes, seqs)
+    }
+
+    #[tokio::test]
+    async fn delayed_watch_initialization_never_rewinds_or_revives_a_thread() {
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        let thread = ExecutionScope::from("t-1");
+        let mut settings = TailerSettings::new(Duration::from_millis(5));
+        settings.manual = true;
+        let tailer = EventTailer::start(Arc::clone(&store), settings);
+        let (mut late, pending) = tailer.register(&thread, false);
+        assert!(pending);
+        write(store.as_ref(), &thread, "u1", 1, 1).await;
+        let (mut early, pending) = tailer.register(&thread, false);
+        assert!(pending);
+        let head = store
+            .thread_heads(std::slice::from_ref(&thread))
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        let end = head.last_event_seq;
+        tailer.mark_deleted(&thread);
+        early.initialize(Some(head));
+        late.initialize(None);
+        assert_eq!(late.head().last_event_seq, end);
+        assert!(late.head().tombstoned);
+        assert!(early.head().tombstoned);
     }
 
     #[tokio::test]

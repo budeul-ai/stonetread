@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.3
+
+- Rust callers can use `RunHandle::admitted_input()` to recognize a single newly stored public message in a conversation when its author matches the requester. Replayed and absorbed submissions expose no new input. See the [ticket example](examples/deskhand/examples/ticket_admission.rs).
+- Reduce redundant progress, subscription and MySQL message reads. Custom stores inherit the default event range read. Preserve deletion checks, isolation, durable replay and writer fencing.
+- Reuse locked state for MySQL writes. Validate queued delegate bindings before merging. No schema migration is required.
+- Optional local debug spans on the `stonetread_db` target distinguish writer barriers and background job polls and attempts. Statement logging remains disabled for framework-owned pools.
+
 ## 0.5.2
 
 - Identify a conversation instance conflict in Rust and Python without parsing a message. The error code remains `INVALID_ARGUMENT`. An unbound history cannot be reassigned.

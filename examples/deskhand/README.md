@@ -3,6 +3,16 @@
 StoneTread로 만든 온라인 가게의 팀 헬프 데스크 서버다.
 [Deskhand 예제 앱 가이드](../../docs/demos/deskhand.md)에 구성, 실행 방법, 검증 시나리오가 있다.
 
+## 재전송과 저장 비용 확인
+
+`cargo run --locked --example ticket_admission`은 외부 계정 없이 새 요청·재전송·담당자 변경 거절을 확인한다.
+`admitted_input()`은 대화에 새로 저장한 공개 사용자 메시지가 한 건이고 작성자가 요청자와 일치할 때 그 ID와 순번을 알려 준다.
+기존 실행을 다시 연결하거나 입력이 병합된 경우 저장된 실행을 확인한다. 이 값으로 접근을 허용하지 않는다.
+
+`stonetread_db` 대상의 로컬 디버그 span 중 `stonetread.db.writer`는 쓰기 요청부터 처리까지,
+`stonetread.db.job`은 백그라운드 큐 조회 또는 실행 한 번을 감싼다. 여러 실행의 공용 flush는 한 요청에 귀속하지 않는다.
+이 예제는 쓰기 구간을 표시한다. 내장 OTLP 레이어는 이 디버그 span을 전송하지 않는다.
+
 ## 주문 도구와 승인
 
 Ops의 주문 도구 여섯 개를 [`OpsTools`](src/tools.rs)에 묶고 [에이전트 설정](src/agents.rs)에서 `.tool_group(ops.into_group())`으로 등록한다. `flat_names = "preserve"`로 `refund_order` 등 시나리오가 사용하는 기존 이름을 유지한다. Support에는 이 그룹을 등록하지 않는다.

@@ -211,7 +211,16 @@ impl RunHandle {
     ) -> Result<RunProgress> {
         by.validate()?;
         let store = &self.inner.reads();
-        let row = read(store, &self.run_ref(), by, None).await?;
+        // As in the batched path, authorize before inspecting the chain and
+        // check the conversation tombstone once, after the last read. Keep the
+        // narrower run read here: a live run needs no question lookup.
+        let row = visibility::load_record(store, &self.run_ref())
+            .await?
+            .ok_or_else(|| Error::run_not_found(&self.scope, &self.run_id))?;
+        if !permitted(&row, by) {
+            store.ensure_visible(&row).await?;
+            return Err(Error::run_not_found(&self.scope, &self.run_id));
+        }
         self.follow(store, by, row, None, inspect).await
     }
 

@@ -172,7 +172,7 @@ impl Store for Waking {
 
     stonetread_core::forward_store_methods!((inner);
         run_state, sweeps, observers, grants, thread_admin, reads, progress_rows, public_messages, recheck_questions,
-        maintenance, event_pages
+        maintenance, event_pages, run_event_range
     );
 
     fn request_run<'a>(

@@ -165,6 +165,9 @@ pub(super) struct ScopeRow {
     pub(super) running_run_id: Option<u64>,
     pub(super) archived: bool,
     pub(super) deleted: bool,
+    /// Only true after a negative index probe under this scope's lock.
+    /// Inserting a question invalidates it; swapping scopes swaps the proof too.
+    pub(super) no_questions: bool,
 }
 
 /// One method's transaction in a conversation or a standalone root's scope.
@@ -183,6 +186,7 @@ pub(super) struct Tx {
 fn scope_row(row: &MySqlRow) -> Res<ScopeRow> {
     Ok(ScopeRow {
         id: row.try_get("id")?,
+        no_questions: false,
         key: ExecutionScope::from_storage_key(row.try_get("scope_key")?),
         parent_id: row.try_get("parent_scope_id")?,
         last_message_seq: row.try_get("last_message_seq")?,
@@ -210,26 +214,24 @@ pub(super) async fn clock(conn: &mut Transaction<'_, MySql>, offset: i64) -> Res
     Ok(now.into())
 }
 
-impl Tx {
-    /// Begins a transaction holding an existing execution scope, or returns `None`.
-    pub(super) async fn scope(store: &MysqlStore, scope: &ExecutionScope) -> Res<Option<Self>> {
+/// The scope and (when needed) its owner are locked before reading the clock.
+/// Fenced writes also acquire the run row before the first consistent read.
+pub(super) struct LockedScope {
+    pub(super) conn: Transaction<'static, MySql>,
+    pub(super) scope: ScopeRow,
+}
+
+impl LockedScope {
+    pub(super) async fn lock(store: &MysqlStore, key: &ExecutionScope) -> Res<Option<Self>> {
         let conn = store.pool.begin().await?;
-        Self::scope_in(store, conn, scope).await
+        Self::lock_in(conn, key).await
     }
 
     /// Starting, answering and expiring all serialize with the owning conversation's
     /// archive/delete. Only lock the parent in this first read. The private journal
-    /// itself is locked second, just as in admission and purge.
-    pub(super) async fn linked_scope(
-        store: &MysqlStore,
-        key: &ExecutionScope,
-    ) -> Res<Option<Self>> {
-        Self::linked_scope_for_input(store, key, false).await
-    }
-
-    /// A keyed answer writes a receipt on the owner, so serialize other
-    /// keyed submissions there before taking the journal lock.
-    pub(super) async fn linked_scope_for_input(
+    /// itself is locked second, just as in admission and purge. A keyed answer writes
+    /// a receipt on the owner, so serialize other keyed submissions there as well.
+    pub(super) async fn linked(
         store: &MysqlStore,
         key: &ExecutionScope,
         write_owner: bool,
@@ -238,7 +240,7 @@ impl Tx {
              FROM st_execution_scopes t JOIN st_execution_scopes p ON p.id = t.parent_scope_id \
              WHERE t.scope_key = ?";
         if key.standalone_root().is_none() {
-            return Self::scope(store, key).await;
+            return Self::lock(store, key).await;
         }
         let mut conn = store.pool.begin().await?;
         let mode = if write_owner {
@@ -251,18 +253,115 @@ impl Tx {
                 .bind(key.storage_key())
                 .fetch_optional(&mut *conn)
                 .await?;
-        let Some(mut tx) = Self::scope_in(store, conn, key).await? else {
+        let Some(mut locked) = Self::lock_in(conn, key).await? else {
             return Ok(None);
         };
-        if tx.scope.parent_id != owner.map(|row| row.0) {
-            tx.abandon().await?;
+        if locked.scope.parent_id != owner.map(|row| row.0) {
+            locked.conn.rollback().await?;
             return Err(Error::store("the private journal owner changed").into());
         }
         if let Some((_, archived, deleted)) = owner {
-            tx.scope.archived |= archived;
-            tx.scope.deleted |= deleted;
+            locked.scope.archived |= archived;
+            locked.scope.deleted |= deleted;
         }
-        Ok(Some(tx))
+        Ok(Some(locked))
+    }
+
+    async fn lock_in(
+        mut conn: Transaction<'static, MySql>,
+        scope: &ExecutionScope,
+    ) -> Res<Option<Self>> {
+        let found = sqlx::query(LOCK_SCOPE)
+            .bind(scope.storage_key())
+            .fetch_optional(&mut *conn)
+            .await?;
+        let Some(found) = found else {
+            // The lookup locked the gap where the row would be.
+            conn.rollback().await?;
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            conn,
+            scope: scope_row(&found)?,
+        }))
+    }
+
+    async fn timed(mut self, store: &MysqlStore) -> Res<Tx> {
+        let now = clock(&mut self.conn, store.clock.micros()).await?;
+        Ok(Tx {
+            conn: self.conn,
+            now,
+            scope: self.scope,
+        })
+    }
+
+    /// Read the run and database time in one statement *after* the scope lock
+    /// and any write fence. `UTC_TIMESTAMP` in `LOCK_SCOPE` would predate its wait.
+    pub(super) async fn run(
+        mut self,
+        store: &MysqlStore,
+        id: &RunId,
+        columns: &'static str,
+    ) -> Res<Option<(Tx, RunRow)>> {
+        let sql = format!(
+            "SELECT {columns}, UTC_TIMESTAMP(6) + INTERVAL ? MICROSECOND AS db_now, \
+             NOT EXISTS (SELECT 1 FROM st_questions q WHERE q.scope_id = r.scope_id) AS no_questions \
+             FROM st_runs r JOIN st_execution_scopes t ON t.id = r.scope_id \
+             WHERE r.scope_id = ? AND r.run_key = ?"
+        );
+        let result: Res<_> = async {
+            let row = sqlx::query(AssertSqlSafe(sql))
+                .bind(store.clock.micros())
+                .bind(self.scope.id)
+                .bind(id.as_str())
+                .fetch_optional(&mut *self.conn)
+                .await?;
+            let Some(row) = row else { return Ok(None) };
+            self.scope.no_questions = row.try_get("no_questions")?;
+            let now: time::OffsetDateTime = row.try_get("db_now")?;
+            Ok(Some((now.into(), rows::run_row(&row)?)))
+        }
+        .await;
+        let Ok(Some((now, run))) = result else {
+            self.conn.rollback().await?;
+            return result.map(|_| None);
+        };
+        Ok(Some((
+            Tx {
+                conn: self.conn,
+                now,
+                scope: self.scope,
+            },
+            run,
+        )))
+    }
+}
+
+impl Tx {
+    /// Begins a transaction holding an existing execution scope, or returns `None`.
+    pub(super) async fn scope(store: &MysqlStore, scope: &ExecutionScope) -> Res<Option<Self>> {
+        let Some(locked) = LockedScope::lock(store, scope).await? else {
+            return Ok(None);
+        };
+        locked.timed(store).await.map(Some)
+    }
+
+    pub(super) async fn linked_scope(
+        store: &MysqlStore,
+        key: &ExecutionScope,
+    ) -> Res<Option<Self>> {
+        Self::linked_scope_for_input(store, key, false).await
+    }
+
+    pub(super) async fn linked_scope_for_input(
+        store: &MysqlStore,
+        key: &ExecutionScope,
+        write_owner: bool,
+    ) -> Res<Option<Self>> {
+        let Some(locked) = LockedScope::linked(store, key, write_owner).await? else {
+            return Ok(None);
+        };
+        locked.timed(store).await.map(Some)
     }
 
     /// Lock a previously admitted private journal in a response transaction
@@ -278,28 +377,6 @@ impl Tx {
             .transpose()?
             .filter(|scope| scope.parent_id == Some(self.scope.id))
             .ok_or_else(|| Error::invalid_argument("unknown delegated run").into())
-    }
-
-    /// As [`scope`](Self::scope), in a transaction that has taken no lock yet.
-    pub(super) async fn scope_in(
-        store: &MysqlStore,
-        mut conn: Transaction<'static, MySql>,
-        scope: &ExecutionScope,
-    ) -> Res<Option<Self>> {
-        let found = sqlx::query(LOCK_SCOPE)
-            .bind(scope.storage_key())
-            .fetch_optional(&mut *conn)
-            .await?;
-        let Some(found) = found else {
-            // The lookup locked the gap where the row would be.
-            conn.rollback().await?;
-            return Ok(None);
-        };
-        let scope = scope_row(&found)?;
-        // Read after the lock: every later plain read sees what the thread's last writer
-        // committed.
-        let now = clock(&mut conn, store.clock.micros()).await?;
-        Ok(Some(Self { conn, now, scope }))
     }
 
     /// Locks or creates the execution scope, adding a conversation row only for named
@@ -346,8 +423,24 @@ impl Tx {
                 Error::store(format!("execution scope `{scope}` could not be created")).into(),
             );
         };
-        let scope = scope_row(&found)?;
-        let now = clock(&mut conn, store.clock.micros()).await?;
+        let mut scope = scope_row(&found)?;
+        // On application pools using repeatable read, avoid opening a snapshot
+        // ahead of a live writer's attempt check. A takeover locks only its run.
+        if scope.running_run_id.is_some() {
+            return LockedScope { conn, scope }.timed(store).await;
+        }
+        // Appends and requests tell the event plan about open interrupts.
+        // No question in this scope rules all of them out in the clock read.
+        let (now, empty): (time::OffsetDateTime, bool) = sqlx::query_as(
+            "SELECT UTC_TIMESTAMP(6) + INTERVAL ? MICROSECOND, \
+             NOT EXISTS (SELECT 1 FROM st_questions WHERE scope_id = ?)",
+        )
+        .bind(store.clock.micros())
+        .bind(scope.id)
+        .fetch_one(&mut *conn)
+        .await?;
+        scope.no_questions = empty;
+        let now = now.into();
         // A newly inserted row can still roll back. Readers cache its id only once they
         // see a committed row, which may be created by another process after a rollback.
         Ok(Self { conn, now, scope })
@@ -570,16 +663,27 @@ impl Tx {
         agent: &AgentKey,
         requested_by: &str,
     ) -> Res<Option<RunRow>> {
-        let mut found = self
-            .runs_where(
-                "r.status = 'queued' AND r.dispatch_key IS NULL AND r.agent_key = ? AND r.requested_by = ?",
-                &[agent.as_str(), requested_by],
-            )
+        // The generated ordinary_queue key excludes dispatch and non-queued
+        // rows. The unique lookup stays bounded as the thread grows.
+        let sql = format!(
+            "SELECT {RUN_COLUMNS} FROM st_runs r JOIN st_execution_scopes t ON t.id = r.scope_id \
+             WHERE r.ordinary_queue = ? AND r.agent_key = ? AND r.requested_by = ?"
+        );
+        let found = sqlx::query(AssertSqlSafe(sql))
+            .bind(self.scope.id)
+            .bind(agent.as_str())
+            .bind(requested_by)
+            .fetch_optional(&mut *self.conn)
             .await?;
-        Ok(found.pop())
+        found.as_ref().map(rows::run_row).transpose()
     }
 
-    pub(super) async fn insert_run(&mut self, run: &RunRecord, ids: RunLinks) -> Res<u64> {
+    pub(super) async fn insert_run(
+        &mut self,
+        run: &RunRecord,
+        ids: RunLinks,
+    ) -> Res<(u64, stonetread_core::StoredRunRequest)> {
+        let (json, stored) = super::request::request_data(&run.request)?;
         let done = sqlx::query(
             "INSERT INTO st_runs (scope_id, run_key, agent_key, continues_run_id, \
              starts_after_run_id, status, merged_into_run_id, requested_by, request, created_at, \
@@ -593,12 +697,12 @@ impl Tx {
         .bind(run.status.as_str())
         .bind(ids.merged_into)
         .bind(rows::author_column(run.requested_by.as_ref()))
-        .bind(Json(&run.request))
+        .bind(json)
         .bind(time::OffsetDateTime::from(self.now))
         .bind(run.finished_at.map(time::OffsetDateTime::from))
         .execute(&mut *self.conn)
         .await?;
-        Ok(done.last_insert_id())
+        Ok((done.last_insert_id(), stored))
     }
 
     // ---- messages and events ----
@@ -699,12 +803,31 @@ impl Tx {
 
     async fn keep(
         &mut self,
-        messages: Vec<Message>,
+        mut messages: Vec<Message>,
         run: Option<&RunRow>,
         server: bool,
     ) -> Res<Vec<Kept>> {
         if messages.is_empty() {
             return Ok(Vec::new());
+        }
+        // A normal turn writes one new message. Try the unique insert first.
+        // On collision InnoDB rolls back just that statement; use the same
+        // owner, role and file checks as an echoed batch, under the same lock.
+        if let [message] = messages.as_mut_slice()
+            && crate::rules::check_message_owner(message, run.is_some() || server, None).is_ok()
+            && self.insert_one(message, run.map(|row| row.id)).await?
+        {
+            return Ok(messages
+                .into_iter()
+                .map(|message| {
+                    Kept::Stored(Box::new(StoredMessage {
+                        seq: self.scope.last_message_seq,
+                        run_id: run.map(|run| run.run.run_id.clone()),
+                        created_at: self.now,
+                        message,
+                    }))
+                })
+                .collect());
         }
         let key = |message: &Message| {
             let agent = message
@@ -766,13 +889,49 @@ impl Tx {
         }
         self.insert_message_rows(rows, run.map(|run| run.id))
             .await?;
+        self.advance_messages(seq).await?;
+        Ok(kept)
+    }
+
+    async fn insert_one(&mut self, message: &mut Message, run_id: Option<u64>) -> Res<bool> {
+        message.tool_calls.clear();
+        let seq = self.scope.last_message_seq + 1;
+        let result = sqlx::query(
+            "INSERT INTO st_messages (scope_id, seq, message_key, run_id, role, author, \
+                 in_context, visible, for_agent_key, body, created_at) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(self.scope.id)
+        .bind(seq)
+        .bind(message.id.as_str())
+        .bind(run_id)
+        .bind(message.role.as_str())
+        .bind(message.author.as_ref().map(stonetread_core::Author::id))
+        .bind(message.in_context)
+        .bind(message.visible)
+        .bind(message.for_agent.as_ref().map_or("", AgentKey::as_str))
+        .bind(Json(&*message))
+        .bind(time::OffsetDateTime::from(self.now))
+        .execute(&mut *self.conn)
+        .await;
+        match result {
+            Ok(_) => {
+                self.advance_messages(seq).await?;
+                Ok(true)
+            }
+            Err(error) if super::number(&error) == Some(1062) => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    async fn advance_messages(&mut self, seq: u64) -> Res<()> {
         sqlx::query("UPDATE st_execution_scopes SET last_message_seq = ? WHERE id = ?")
             .bind(seq)
             .bind(self.scope.id)
             .execute(&mut *self.conn)
             .await?;
         self.scope.last_message_seq = seq;
-        Ok(kept)
+        Ok(())
     }
 
     async fn insert_message_rows(
@@ -986,6 +1145,9 @@ impl Tx {
 
     /// Pending blocking approvals, inputs and retries: the thread's open interrupts.
     pub(super) async fn open_interrupts(&mut self) -> Res<Vec<Interrupt>> {
+        if self.scope.no_questions {
+            return Ok(Vec::new());
+        }
         Ok(self
             .questions_where(
                 "q.status = 'pending' AND q.blocking = 1 AND q.kind IN ('approval', 'input', 'retry')",
@@ -998,6 +1160,9 @@ impl Tx {
     }
 
     pub(super) async fn interrupt_count(&mut self) -> Res<u64> {
+        if self.scope.no_questions {
+            return Ok(0);
+        }
         let count: i64 = sqlx::query_scalar(INTERRUPT_COUNT)
             .bind(self.scope.id)
             .fetch_one(&mut *self.conn)
@@ -1007,6 +1172,9 @@ impl Tx {
 
     /// The agent has a pending blocking question in the thread, a `subagent` one included (O3).
     pub(super) async fn agent_waits(&mut self, agent: &AgentKey) -> Res<bool> {
+        if self.scope.no_questions {
+            return Ok(false);
+        }
         let waits: bool = sqlx::query_scalar(AGENT_WAITS)
             .bind(self.scope.id)
             .bind(agent.as_str())
@@ -1165,6 +1333,7 @@ impl Tx {
             },
         )
         .await
+        .map(|(id, _)| id)
     }
 
     /// C3: a non-blocking reply goes to the asking run while it runs, then to its dispatch

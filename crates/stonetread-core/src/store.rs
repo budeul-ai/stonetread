@@ -255,6 +255,20 @@ pub struct ThreadHead {
     pub deleted_at: Option<UtcDateTime>,
 }
 
+/// The event boundaries of one requester's foreground run, without its
+/// input, model snapshot or results. A running run can outgrow this head.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunEventRange {
+    /// Position and pruning boundary of the exact execution scope.
+    pub head: ThreadHead,
+    /// Status of this run, without following a merge or continuation.
+    pub status: RunStatus,
+    /// First event, absent if the run has never started.
+    pub first_event_seq: Option<u64>,
+    /// Final event, once a started run has finished.
+    pub last_event_seq: Option<u64>,
+}
+
 /// The conditions of an idle thread, read at once (api.md "`until_idle`").
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(clippy::struct_excessive_bools)] // Four independent facts read at once, not a state.
@@ -2824,6 +2838,54 @@ pub trait Store: Send + Sync + 'static {
 
     /// A run, or `None`.
     fn run<'a>(&'a self, run: &'a RunRef) -> StoreFuture<'a, Option<RunRecord>>;
+
+    /// The exact foreground run's event bounds for an authenticated requester.
+    /// Missing, deleted, private or other requesters' runs return `None`.
+    /// A store may project both rows in one read. The default reads the head
+    /// first so a concurrent finish can only extend the range. Readers must
+    /// still recheck deletion after fetching events.
+    fn run_event_range<'a>(
+        &'a self,
+        run: &'a RunRef,
+        by: &'a Author,
+    ) -> StoreFuture<'a, Option<RunEventRange>> {
+        Box::pin(async move {
+            run.scope.validate()?;
+            run.run_id.validate()?;
+            by.validate()?;
+            if run
+                .scope
+                .standalone_root()
+                .is_some_and(crate::ToolInvocation::is_root)
+            {
+                return Ok(None);
+            }
+            let Some(head) = self
+                .thread_heads(std::slice::from_ref(&run.scope))
+                .await?
+                .into_iter()
+                .find(|head| head.scope == run.scope && head.deleted_at.is_none())
+            else {
+                return Ok(None);
+            };
+            Ok(self
+                .run(run)
+                .await?
+                .filter(|row| {
+                    row.scope == run.scope
+                        && row.run_id == run.run_id
+                        && row.requested_by.as_ref() == Some(by)
+                        && row.request.team.is_none()
+                        && row.request.subagent_parent.is_none()
+                })
+                .map(|row| RunEventRange {
+                    head,
+                    status: row.status,
+                    first_event_seq: row.first_event_seq,
+                    last_event_seq: row.last_event_seq,
+                }))
+        })
+    }
 
     /// Check the exact run first, then the first run of this agent in this
     /// conversation. Standalone operations never borrow a conversation binding.

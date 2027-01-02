@@ -140,7 +140,7 @@ impl Probe {
 
 impl Store for Probe {
     stonetread_core::forward_store_methods!((inner, count);
-        event_writes, run_state, sweeps, observers, grants, thread_admin
+        event_writes, run_state, sweeps, observers, grants, thread_admin, run_event_range
     );
 
     fn thread_activity<'a>(

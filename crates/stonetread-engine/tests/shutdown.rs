@@ -588,6 +588,8 @@ async fn reattaching_is_lazy_and_progress_reads_the_run_once(backend: Backend) {
     let progress = handle.progress(&by).await.unwrap();
     assert_eq!(progress.current.status, Some(RunStatus::Running));
     assert_eq!(h.a().store.count("run"), 1);
+    assert_eq!(h.a().store.count("thread_heads"), 1);
+    assert_eq!(h.a().store.count("questions"), 0);
     assert_eq!(handle.current_status().await.unwrap(), RunStatus::Running);
     assert_eq!(h.a().store.count("run"), 2);
     assert_eq!(

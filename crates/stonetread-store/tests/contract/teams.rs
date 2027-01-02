@@ -332,6 +332,13 @@ pub async fn another_worker_resumes_the_private_journal(h: &Harness) {
         .unwrap();
     assert_eq!(same.how, RequestOutcome::Existing);
     assert_eq!(same.run.request.team, request.request.team);
+    assert_eq!(
+        h.second
+            .run_event_range(&same.run.run_ref(), &KIM.into())
+            .await
+            .unwrap(),
+        None
+    );
     let StartOutcome::Started(started) = h
         .second
         .start_run(&same.run.run_ref(), start_by(POD_1))

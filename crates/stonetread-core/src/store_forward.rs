@@ -25,6 +25,7 @@ pub use time::UtcDateTime;
 /// the inner store already applies every projection of [`Store::messages`](crate::Store::messages).
 /// Otherwise the default uses the wrapper's own `messages` implementation.
 /// Forward `run_admission` only if the wrapper preserves both `run` and `runs`.
+/// Forward `run_event_range` only when `run` and `thread_heads` are unfiltered.
 /// Enable `progress_rows` only on wrappers that preserve `run` and `questions` access.
 /// To expose only run-body queries, forward `run_records, run_history, grant_lookup`.
 /// [`Store::team_store`](crate::Store::team_store),
@@ -67,6 +68,13 @@ macro_rules! forward_store_methods {
     (@group $receiver:tt run_admission) => {
         $crate::forward_store_methods!(@methods $receiver;
             fn run_admission<'a>(&'a self, run: &'a $crate::RunRef, agent: &'a $crate::AgentKey) -> $crate::StoreFuture<'a, $crate::store::RunAdmission>;
+        );
+    };
+    (@group $receiver:tt run_event_range) => {
+        $crate::forward_store_methods!(@methods $receiver;
+            fn run_event_range<'a>(
+                &'a self, run: &'a $crate::RunRef, by: &'a $crate::Author,
+            ) -> $crate::StoreFuture<'a, Option<$crate::store::RunEventRange>>;
         );
     };
     (@group $receiver:tt run_records) => {

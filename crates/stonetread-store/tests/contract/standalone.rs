@@ -52,8 +52,11 @@ pub async fn host_invocations_reserve_one_private_input_and_refuse_conflicting_r
         h.second.request_tool_invocation(input.clone(), &quiet),
     );
     let (one, two) = (one.unwrap(), two.unwrap());
-    assert_eq!(one.run.run_ref(), two.run.run_ref());
-    assert_eq!(one.run.run_ref(), RunRef::threadless(&root));
+    let run = one.run.run_ref();
+    assert_eq!(run, two.run.run_ref());
+    assert_eq!(run, RunRef::threadless(&root));
+    let by = input.requested_by();
+    assert_eq!(h.second.run_event_range(&run, by).await.unwrap(), None);
     assert_ne!(one.how, two.how);
     assert_eq!(
         h.store.tool_invocation(&root).await.unwrap(),
@@ -159,6 +162,13 @@ pub async fn standalone_runs_have_private_input_and_independent_leases(h: &Harne
             h.store.start_run(run, start_by(POD_1)).await.unwrap(),
             StartOutcome::Started(_)
         ));
+        let range = h
+            .second
+            .run_event_range(run, &KIM.into())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(range.head.scope, run.scope);
     }
 
     let public = h.store.conversation(&named).await.unwrap();

@@ -11,6 +11,7 @@ use futures::{Stream, StreamExt, stream::BoxStream};
 use serde::{Deserialize, Serialize};
 use stonetread_core::{
     Author, Error, ExecutionScope, MessageId, Result, RunId, RunRef, RunStatus, StoredEvent,
+    ThreadHead,
 };
 
 use super::{Subscriptions, deleted, read_position, retrying};
@@ -92,7 +93,7 @@ impl Stream for RunTextStream {
 struct Reader {
     store: SubscriptionReads,
     follow: Follow,
-    owner: String,
+    owner: Author,
     cursor: RunTextCursor,
     status: RunStatus,
     through: u64,
@@ -100,22 +101,19 @@ struct Reader {
 }
 
 impl Reader {
-    /// Read the run after observing the head. A run that committed its last event
-    /// in the meantime must drain up to that event even if the head is behind.
-    async fn refresh(&mut self, head: u64) -> Result<()> {
+    /// Use the exact requester's range, even on reattachment to an active
+    /// watch. A final event can be ahead of a separately observed head.
+    async fn refresh(&mut self) -> Result<ThreadHead> {
         let reference = RunRef::new(&self.cursor.scope, &self.cursor.run_id);
-        let run = retrying(|| self.store.run(&reference)).await?;
-        let Some(run) = run.filter(|run| {
-            run.scope == self.cursor.scope
-                && run.run_id == self.cursor.run_id
-                && run.requested_by.as_ref().map(Author::id) == Some(self.owner.as_str())
-                && run.request.team.is_none()
-                && run.request.subagent_parent.is_none()
-        }) else {
+        let range = retrying(|| self.store.run_event_range(&reference, &self.owner)).await?;
+        let Some(run) = range.filter(|r| r.head.scope == self.cursor.scope) else {
             // Deleting a thread can also hide all its runs.
             read_position(&self.store, &self.cursor.scope).await?;
             return Err(Error::invalid_argument("unknown run"));
         };
+        if run.head.deleted_at.is_some() {
+            return Err(deleted(&self.cursor.scope));
+        }
         self.status = run.status;
         if let Some(first) = run.first_event_seq {
             // A queued run has no start yet. Never read the thread prefix while waiting.
@@ -124,9 +122,9 @@ impl Reader {
                     .checked_sub(1)
                     .ok_or_else(|| Error::store("invalid run start"))?;
             }
-            self.through = run.last_event_seq.unwrap_or(head);
+            self.through = run.last_event_seq.unwrap_or(run.head.last_event_seq);
         }
-        Ok(())
+        Ok(run.head)
     }
 
     fn live(&self) -> Result<()> {
@@ -136,7 +134,7 @@ impl Reader {
         Ok(())
     }
 
-    async fn page(&self, end: u64) -> Result<Vec<StoredEvent>> {
+    async fn page(&mut self, end: u64) -> Result<Vec<StoredEvent>> {
         let rows = retrying(|| {
             self.store.event_page(
                 &self.cursor.scope,
@@ -149,7 +147,12 @@ impl Reader {
         .await?;
         // Recheck after the page read: a different worker could have deleted
         // the conversation before the tailer's next observation.
-        read_position(&self.store, &self.cursor.scope).await?;
+        let position = read_position(&self.store, &self.cursor.scope).await?;
+        if self.status == RunStatus::Running
+            && position.running.as_ref() == Some(&self.cursor.run_id)
+        {
+            self.through = self.through.max(position.head);
+        }
         if rows.is_empty()
             || rows
                 .iter()
@@ -245,6 +248,10 @@ impl Reader {
             if self.status.is_finished() {
                 return Ok(None);
             }
+            // A queued run can end silently. An existing idle watch can
+            // also miss both transitions of a run that emits no events.
+            let poll = self.status == RunStatus::Queued
+                || self.follow.head().running_run.as_ref() != Some(&self.cursor.run_id);
             tokio::select! {
                 changed = self.follow.changed() => {
                     let head = changed.ok_or_else(Error::shut_down)?;
@@ -256,12 +263,11 @@ impl Reader {
                     {
                         self.through = self.through.max(head.last_event_seq);
                     } else {
-                        self.refresh(head.last_event_seq).await?;
+                        self.refresh().await?;
                     }
                 }
-                // A queued run can be merged or cancelled without emitting an event.
-                () = tokio::time::sleep(IDLE_POLL), if self.status == RunStatus::Queued => {
-                    self.refresh(self.follow.head().last_event_seq).await?;
+                () = tokio::time::sleep(IDLE_POLL), if poll => {
+                    self.refresh().await?;
                 }
             }
         }
@@ -291,12 +297,11 @@ impl Subscriptions {
             return Err(Error::shut_down());
         }
         let scope = &run.scope;
-        let follow = self.tailer.follow(scope, false).await?;
-        let at = read_position(&self.store, scope).await?;
+        let (follow, needs_head) = self.tailer.register(scope, false);
         let mut feed = Reader {
             store: self.store.clone(),
             follow,
-            owner: by.id().to_owned(),
+            owner: Author::new(by.id()),
             cursor: RunTextCursor {
                 scope: run.scope.clone(),
                 run_id: run.run_id.clone(),
@@ -306,8 +311,13 @@ impl Subscriptions {
             through: 0,
             open: None,
         };
-        feed.refresh(at.head).await?;
-        if feed.through > 0 && feed.cursor.seq < at.pruned {
+        let at = feed.refresh().await?;
+        let pruned = at.last_pruned_event_seq;
+        if needs_head {
+            feed.follow.initialize(Some(at));
+        }
+        feed.live()?;
+        if feed.through > 0 && feed.cursor.seq < pruned {
             return Err(Error::invalid_argument("run text history expired"));
         }
         if let Some(after) = after {

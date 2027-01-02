@@ -118,7 +118,13 @@ pub(super) async fn record_in(
 ) -> Res<InputOutcome> {
     tx.refuse_closed()?;
     crate::checks::private_answers(&input, tx.scope.parent_id.is_some())?;
-    let interrupts_before = tx.interrupt_count().await?;
+    // Only explicit answers close blocking approvals, inputs or retries.
+    // Card replies are nonblocking; client/tool results close other kinds.
+    let interrupts_before = if input.answers.is_empty() {
+        0
+    } else {
+        tx.interrupt_count().await?
+    };
     let mut taken = Taken::default();
     let by = input.by.as_ref();
     let mut asking = None;
@@ -191,8 +197,10 @@ pub(super) async fn record_in(
             && row.run.status == RunStatus::Queued
         {
             row.run.request.client_tools = Some(tools.clone());
+            let (json, stored) = super::request::request_data(&row.run.request)?;
+            row.run.request = stored;
             sqlx::query("UPDATE st_runs SET request = ? WHERE id = ?")
-                .bind(Json(&row.run.request))
+                .bind(json)
                 .bind(row.id)
                 .execute(&mut *tx.conn)
                 .await?;
@@ -621,7 +629,7 @@ pub(super) async fn record_response(
         } else {
             let input = Box::pin(record_in(&mut tx, input, plan)).await?;
             let reserved = match response.reservation(&input, existing.as_ref())? {
-                Some(run) => Some(super::request::request_in(&mut tx, run, plan).await?),
+                Some(run) => Some(Box::pin(super::request::request_in(&mut tx, run, plan)).await?),
                 None => None,
             };
             let mut review = response.review(input, existing, reserved)?;

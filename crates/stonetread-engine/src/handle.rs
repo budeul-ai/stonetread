@@ -34,6 +34,7 @@ pub struct RunHandle {
     /// reattached by identity has no snapshot. Use [`Self::current_status`]
     /// for the exact run's current stored status.
     pub status: Option<RunStatus>,
+    pub(crate) admitted_input: Option<Box<stonetread_core::TaskSource>>,
     inner: Arc<Inner>,
 }
 
@@ -53,6 +54,7 @@ impl RunHandle {
             scope: run.scope.clone(),
             run_id: run.run_id.clone(),
             status: None,
+            admitted_input: None,
             inner: inner.clone(),
         }
     }
@@ -62,8 +64,19 @@ impl RunHandle {
             scope: record.scope.clone(),
             run_id: record.run_id.clone(),
             status: Some(record.status),
+            admitted_input: None,
             inner: inner.clone(),
         }
+    }
+
+    /// A newly stored, public user input in a named conversation, when
+    /// `run` stored exactly one message and its explicit author matches the requester.
+    /// Replays, absorbed requests, standalone runs and reconstructed handles
+    /// return `None`. Absence alone does not identify a replay. This observation
+    /// grants no permissions and a queued run may still absorb later inputs.
+    #[must_use]
+    pub fn admitted_input(&self) -> Option<&stonetread_core::TaskSource> {
+        self.admitted_input.as_deref()
     }
 
     pub(crate) fn engine(&self) -> crate::Engine {

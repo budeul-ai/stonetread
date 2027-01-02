@@ -12,8 +12,20 @@ use super::build::{
 /// R1: a new request stores its messages and a queued run.
 pub async fn r1_a_request_stores_its_messages_and_a_queued_run(h: &Harness) {
     let mut request = new_run("t-1", "r-1", AGENT, Some(KIM));
+    request.requested_by = Some(stonetread_core::Author::new(KIM).name("Kim"));
+    request.request.requested_by_name = Some("Kim".into());
+    request.request.output_speed = Some(
+        stonetread_core::OutputSpeed::chars_per_sec(10)
+            .max_lag(std::time::Duration::from_micros(1500)),
+    );
+    let mut snapshot = super::build::snapshot(AGENT);
+    snapshot.push_builtin_read(stonetread_core::ToolSpec::builder("screen").build());
+    request.request.client_tools = Some(snapshot.tools);
     request.messages = vec![said("m-1", "안녕"), said("m-2", "회의는 몇 시지?")];
-    let accepted = h.store.request_run(request, &quiet).await.unwrap();
+    let accepted = h.store.request_run(request.clone(), &quiet).await.unwrap();
+    let replay = h.second.request_run(request, &quiet).await.unwrap();
+    assert_eq!(replay.how, RequestOutcome::Existing);
+    assert_eq!(accepted.run, replay.run);
 
     assert_eq!(accepted.how, RequestOutcome::Queued);
     assert_eq!(accepted.run.status, RunStatus::Queued);
@@ -24,6 +36,14 @@ pub async fn r1_a_request_stores_its_messages_and_a_queued_run(h: &Harness) {
             .as_ref()
             .map(stonetread_core::Author::id),
         Some(KIM)
+    );
+    assert_eq!(
+        accepted.run.requested_by.as_ref().unwrap().display_name(),
+        None
+    );
+    assert_eq!(
+        accepted.run.request.requested_by_name.as_deref(),
+        Some("Kim")
     );
     assert_eq!(accepted.run.attempt, 0);
     assert_eq!(accepted.run.lease_owner, None);
@@ -116,7 +136,8 @@ pub async fn r3_absorbed_client_tools_replace_the_queued_runs_only_when_given(h:
         request.request.client_tools = tools;
         let accepted = h.store.request_run(request, &quiet).await.unwrap();
         assert_eq!(accepted.how, RequestOutcome::Absorbed, "{run_id}");
-        run(h, "t-1", "r-1").await.request.client_tools
+        assert_eq!(accepted.run, run(h, "t-1", "r-1").await);
+        accepted.run.request.client_tools
     };
     queued(h, "t-1", "r-1", AGENT, Some(KIM)).await;
 
@@ -143,9 +164,10 @@ pub async fn r3_an_absorbed_starts_after_replaces_the_queued_runs(h: &Harness) {
     h.store.request_run(first, &quiet).await.unwrap();
     let mut second = new_run("t-1", "r-2", AGENT, Some(KIM));
     second.starts_after = Some("x-2".into());
-    h.store.request_run(second, &quiet).await.unwrap();
+    let accepted = h.store.request_run(second, &quiet).await.unwrap();
 
-    assert_eq!(run(h, "t-1", "r-1").await.starts_after, Some("x-2".into()));
+    assert_eq!(accepted.run, run(h, "t-1", "r-1").await);
+    assert_eq!(accepted.run.starts_after, Some("x-2".into()));
 }
 
 /// R3: an absorbed request without `starts_after` leaves the queued run's as it was.
@@ -411,9 +433,10 @@ pub async fn r5_starts_after_a_merged_run_waits_for_the_run_it_merged_into(h: &H
     assert_eq!(run(h, "t-1", "r-1").await.merged_into, Some("r-0".into()));
     let mut follows = new_run("t-1", "w-1", OTHER_AGENT, Some(KIM));
     follows.starts_after = Some("r-2".into());
-    h.store.request_run(follows, &quiet).await.unwrap();
+    let accepted = h.store.request_run(follows, &quiet).await.unwrap();
 
-    assert_eq!(run(h, "t-1", "w-1").await.starts_after, Some("r-0".into()));
+    assert_eq!(accepted.run, run(h, "t-1", "w-1").await);
+    assert_eq!(accepted.run.starts_after, Some("r-0".into()));
 }
 
 /// Rollback after input insertion, and replay on another worker after a successful commit.
