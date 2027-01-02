@@ -1286,6 +1286,26 @@ impl Store for MysqlStore {
         })
     }
 
+    fn run_event_range<'a>(
+        &'a self,
+        run: &'a RunRef,
+        by: &'a Author,
+    ) -> StoreFuture<'a, Option<stonetread_core::store::RunEventRange>> {
+        Box::pin(async move {
+            crate::checks::run(run)?;
+            by.validate()?;
+            if run
+                .scope
+                .standalone_root()
+                .is_some_and(stonetread_core::ToolInvocation::is_root)
+            {
+                return Ok(None);
+            }
+            self.retry(|| Box::pin(reads::run_event_range(self, run, by)))
+                .await
+        })
+    }
+
     fn progress_rows<'a>(
         &'a self,
         runs: &'a [RunRef],

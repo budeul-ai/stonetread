@@ -202,6 +202,37 @@ async fn run_wait_rechecks_deletion_after_reading_the_result(backend: Backend) {
 }
 both!(run_wait_rechecks_deletion_after_reading_the_result);
 
+async fn progress_checks_deletion_after_the_last_question_read(backend: Backend) {
+    let Some(h) = Harness::on(backend, 2).await else {
+        return;
+    };
+    let scope = thread("progress");
+    let by = person("sam");
+    h.body
+        .script("a", vec![end(stonetread_core::RunStatus::Succeeded)]);
+    let run = h
+        .a()
+        .engine
+        .run(ask(&scope, "a").requested_by(&by))
+        .await
+        .unwrap();
+    run.wait().await.unwrap();
+    h.a().store.forget();
+    let hold = Hold::new();
+    h.a()
+        .store
+        .fault_next("questions", Fault::HoldReply(hold.clone()));
+    let reader = tokio::spawn(async move { run.progress(&by).await });
+    hold.entered().await;
+    h.b().engine.delete_thread(&scope).await.unwrap();
+    hold.release();
+    deleted(reader.await.unwrap());
+    assert_eq!(h.a().store.count("run"), 1);
+    assert_eq!(h.a().store.count("questions"), 1);
+    assert_eq!(h.a().store.count("thread_heads"), 1);
+}
+both!(progress_checks_deletion_after_the_last_question_read);
+
 async fn completed_task() -> (Harness, stonetread_engine::TaskHandle, ScriptedProvider) {
     let model = ScriptedProvider::new().script("lead", [Reply::text("Done.")]);
     let h = Setup::new(2)

@@ -9,7 +9,7 @@ use stonetread_core::{
 };
 
 use super::rows::{self, RUN_COLUMNS};
-use super::tx::{Tx, clock, micros, padded};
+use super::tx::{LockedScope, Tx, clock, micros, padded};
 use super::{MysqlStore, Res};
 use crate::rules::later;
 
@@ -19,18 +19,18 @@ pub(super) async fn start_run(
     start: RunStartWrite,
 ) -> Res<StartOutcome> {
     let not_found = || Error::run_not_found(&run.scope, &run.run_id);
-    let Some(mut tx) = Tx::linked_scope(store, &run.scope).await? else {
-        return Err(not_found().into());
-    };
-    let result = start_in(&mut tx, run, start).await;
+    let locked = LockedScope::linked(store, &run.scope, false)
+        .await?
+        .ok_or_else(not_found)?;
+    let (mut tx, found) = locked
+        .run(store, &run.run_id, RUN_COLUMNS)
+        .await?
+        .ok_or_else(not_found)?;
+    let result = start_in(&mut tx, found, start).await;
     tx.finish(result).await
 }
 
-async fn start_in(tx: &mut Tx, run: &RunRef, start: RunStartWrite) -> Res<StartOutcome> {
-    let not_found = || Error::run_not_found(&run.scope, &run.run_id);
-    let Some(found) = tx.run(&run.run_id).await? else {
-        return Err(not_found().into());
-    };
+async fn start_in(tx: &mut Tx, found: rows::RunRow, start: RunStartWrite) -> Res<StartOutcome> {
     if let Some(why) = why_not_startable(tx, &found.run, found.id).await? {
         return Ok(StartOutcome::NotStartable(why));
     }
@@ -41,6 +41,7 @@ async fn start_in(tx: &mut Tx, run: &RunRef, start: RunStartWrite) -> Res<StartO
     }
     // O1: where the run's events begin, whether the start writes one or not.
     let first_event_seq = tx.scope.last_event_seq + 1;
+    let lease_until = later(tx.now, start.lease_duration);
     tx.append_events(Some(found.id), start.run_started).await?;
     sqlx::query(
         "UPDATE st_runs SET status = 'running', lease_owner = ?, attempt = attempt + 1, \
@@ -48,10 +49,7 @@ async fn start_in(tx: &mut Tx, run: &RunRef, start: RunStartWrite) -> Res<StartO
          lease_until = ?, started_at = ?, first_event_seq = ? WHERE id = ?",
     )
     .bind(&start.lease_owner)
-    .bind(time::OffsetDateTime::from(later(
-        tx.now,
-        start.lease_duration,
-    )))
+    .bind(time::OffsetDateTime::from(lease_until))
     .bind(time::OffsetDateTime::from(tx.now))
     .bind(first_event_seq)
     .bind(found.id)
@@ -62,10 +60,19 @@ async fn start_in(tx: &mut Tx, run: &RunRef, start: RunStartWrite) -> Res<StartO
         .bind(tx.scope.id)
         .execute(&mut *tx.conn)
         .await?;
-    let Some(started) = tx.run(&run.run_id).await? else {
-        return Err(not_found().into());
-    };
-    Ok(StartOutcome::Started(started.run))
+    // A queued row cannot be renewed or taken over. All other writers
+    // hold this scope lock, so the successful update determines the row.
+    Ok(StartOutcome::Started(RunRecord {
+        status: RunStatus::Running,
+        lease_owner: Some(start.lease_owner),
+        attempt: found.run.attempt + 1,
+        failed_attempts: 0,
+        lease_handed_over: false,
+        lease_until: Some(lease_until),
+        started_at: Some(tx.now),
+        first_event_seq: Some(first_event_seq),
+        ..found.run
+    }))
 }
 
 /// Why a run cannot start now, in `start_run`'s order: not queued, K5, O2, O3, O4.
@@ -91,7 +98,11 @@ pub(super) async fn why_not_startable(
     if tx.agent_waits(&run.agent).await? {
         return Ok(Some(NotStartable::AgentWaitsForAnswer));
     }
-    // O4, as schema_checks.sql group 14 asks it.
+    // O4 only applies to a resolved predecessor.
+    if run.starts_after.is_none() {
+        return Ok(None);
+    }
+    // As schema_checks.sql group 14 asks it.
     let waits: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM st_runs w JOIN st_runs o ON o.id = w.starts_after_run_id \
          WHERE w.id = ? AND (o.status IN ('queued', 'running') OR EXISTS (SELECT 1 \

@@ -240,8 +240,12 @@ impl RunPort {
         request: impl FnOnce(Reply<T>) -> Write,
     ) -> std::result::Result<T, RunLost> {
         let (reply, answer) = oneshot::channel();
+        let span = tracing::debug_span!(target: "stonetread_db", "stonetread.db.writer");
         self.commands
-            .send(Command::Write(self.key.clone(), Box::new(request(reply))))
+            .send(Command::Write(
+                self.key.clone(),
+                Box::new((request(reply), span)),
+            ))
             .map_err(|_| RunLost)?;
         answer.await.map_err(|_| RunLost)?
     }

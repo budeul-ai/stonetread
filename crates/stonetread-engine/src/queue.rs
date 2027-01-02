@@ -284,18 +284,41 @@ pub(crate) async fn request(inner: &Arc<Inner>, request: RunRequest) -> Result<(
     let plan = |moment: &ThreadMoment| inner.translator.news(moment);
     let requested = inner.store.request_run(new, &plan).await?;
     let replayed = requested.how == stonetread_core::RequestOutcome::Existing;
-    Ok((
-        admitted_handle(inner, requested.run, replayed).await?,
-        replayed,
-    ))
+    // Only this transaction can vouch for a fresh, unambiguous insertion.
+    let input = match (requested.how, requested.stored.as_slice()) {
+        (stonetread_core::RequestOutcome::Queued, [row]) => requested
+            .run
+            .request
+            .source
+            .as_ref()
+            .filter(|source| source.seq == row.seq && source.message_id == row.id)
+            .cloned(),
+        _ => None,
+    };
+    let record = start_admitted(inner, requested.run, replayed).await?;
+    let mut handle = RunHandle::new(inner, &record);
+    // A queued request can absorb another input before this worker starts it.
+    if input == record.request.source {
+        handle.admitted_input = input.map(Box::new);
+    }
+    Ok((handle, replayed))
 }
 
 /// Attaches to a committed reservation and starts it here when the queue permits.
 pub(crate) async fn admitted_handle(
     inner: &Arc<Inner>,
+    record: RunRecord,
+    replayed: bool,
+) -> Result<RunHandle> {
+    let record = start_admitted(inner, record, replayed).await?;
+    Ok(RunHandle::new(inner, &record))
+}
+
+async fn start_admitted(
+    inner: &Arc<Inner>,
     mut record: RunRecord,
     #[cfg_attr(not(feature = "telemetry"), allow(unused_variables))] replayed: bool,
-) -> Result<RunHandle> {
+) -> Result<RunRecord> {
     #[cfg(feature = "telemetry")]
     if !replayed && record.status == RunStatus::Queued {
         inner.queue.links.remember(&record);
@@ -315,7 +338,7 @@ pub(crate) async fn admitted_handle(
             Err(error) => tracing::warn!(%error, "a requested run could not be started now"),
         }
     }
-    Ok(RunHandle::new(inner, &record))
+    Ok(record)
 }
 
 /// Follows `merged_into` to the run that took the work.

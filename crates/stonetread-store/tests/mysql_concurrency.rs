@@ -575,6 +575,49 @@ async fn a_revoke_stops_every_later_start() {
     }
 }
 
+/// A start blocked behind the previous writer must sample the DB clock
+/// after acquiring the scope. Advancing the shared clock avoids timing races.
+#[cfg_attr(
+    not(stonetread_test_mysql),
+    ignore = "requires STONETREAD_TEST_MYSQL_URL"
+)]
+#[tokio::test]
+async fn a_start_uses_the_time_after_the_scope_lock() {
+    let Some(db) = database().await else { return };
+    let h = &db.harness;
+    let queued = h
+        .store
+        .request_run(new_run("room", "next", AGENT, Some(KIM)), &quiet)
+        .await
+        .unwrap();
+    let holder = sqlx::MySqlPool::connect(&db.url).await.unwrap();
+    let mut held = holder.begin().await.unwrap();
+    sqlx::query("SELECT id FROM st_execution_scopes WHERE scope_key = 'room' FOR UPDATE")
+        .fetch_one(&mut *held)
+        .await
+        .unwrap();
+    let worker = h.second.clone();
+    let starting = tokio::spawn(async move {
+        worker
+            .start_run(&queued.run.run_ref(), start_by(POD_1))
+            .await
+    });
+    waiting(&holder, 1).await;
+    db.clock.advance(LEASE + Duration::from_secs(1));
+    let boundary = h.store.now().await.unwrap();
+    held.rollback().await.unwrap();
+    let StartOutcome::Started(started) = starting.await.unwrap().unwrap() else {
+        panic!("queued run did not start");
+    };
+    assert!(started.started_at.unwrap() >= boundary);
+    assert_eq!(
+        started.lease_until.unwrap(),
+        started.started_at.unwrap() + LEASE
+    );
+    assert_eq!(run(h, "room", "next").await, started);
+    holder.close().await;
+}
+
 /// 10. A third connection holds the thread row; a store whose lock wait is 1 s gets 1205,
 /// tries again, and succeeds once the row is released; nothing is reported lost. One thread
 /// runs the test, so the store's own log of the second try can be watched.
@@ -1559,6 +1602,113 @@ async fn logged_while_slow(
     seen.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone()
+}
+
+/// Follow-up in two existing conversations: screen input and reply, and a
+/// single model step in between. Count database statements on this task only.
+#[cfg_attr(
+    not(stonetread_test_mysql),
+    ignore = "requires STONETREAD_TEST_MYSQL_URL"
+)]
+#[tokio::test]
+async fn a_plain_turn_limits_transaction_round_trips() {
+    let Some(db) = database().await else { return };
+    let h = &db.harness;
+    let store = &*h.store;
+    let append = |id: &str| {
+        let mut request = input("screen", KIM);
+        request.messages.push(said(id, "hello"));
+        request
+    };
+    store.record_input(append("initial"), &news).await.unwrap();
+    running(h, "model", "earlier", AGENT, Some(KIM))
+        .await
+        .finish(store, finish(RunStatus::Succeeded))
+        .await;
+
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let capturing = trace_this_thread(Capture { seen: seen.clone() });
+    store.record_input(append("input"), &news).await.unwrap();
+    let mut request = new_run("model", "next", AGENT, Some(KIM));
+    request.messages.push(said("input", "hello").author(KIM));
+    let queued = store.request_run(request, &news).await.unwrap();
+    let StartOutcome::Started(started) = store
+        .start_run(&queued.run.run_ref(), start_by(POD_1))
+        .await
+        .unwrap()
+    else {
+        panic!("the new run did not start");
+    };
+    let mut writer = Writer::of(&started);
+    writer.prepare(store, vec![]).await;
+    writer.begin_step(store, 1, true).await;
+    writer.call(store, "response", &[]).await;
+    let mut done = finish(RunStatus::Succeeded);
+    done.observers.push("report".to_owned());
+    let finished = writer.finish(store, done).await;
+    store.record_input(append("output"), &news).await.unwrap();
+    drop(capturing);
+    assert_eq!(run(h, "model", "next").await, finished.run);
+    let seen = seen.lock().unwrap();
+    let statements = seen.iter().filter(|s| s.contains(" sqlx::query ")).count();
+    let reads = seen
+        .iter()
+        .filter(|s| s.contains("summary=\"SELECT") || s.contains("summary=\"WITH"))
+        .count();
+    eprintln!("plain turn: {reads} reads / {statements} statements");
+    // Previously 45 reads and 93 statements, including BEGIN and COMMIT.
+    assert!((1..=19).contains(&reads), "{reads} reads");
+    assert!(
+        (reads..=67).contains(&statements),
+        "{statements} statements"
+    );
+}
+
+/// A page needs one SELECT, plus at most one batch for its calls. Checking a
+/// foreground run's head and event range adds exactly one narrow read.
+#[cfg_attr(
+    not(stonetread_test_mysql),
+    ignore = "requires STONETREAD_TEST_MYSQL_URL"
+)]
+#[tokio::test]
+async fn message_pages_only_fetch_tool_rows_when_needed() {
+    use stonetread_core::{MessageQuery, Role};
+    let Some(db) = database().await else { return };
+    let h = &db.harness;
+    let mut writer = running(h, "t-1", "r-1", AGENT, Some(KIM)).await;
+    writer.call(&*h.store, "plain", &[]).await;
+    writer.call(&*h.store, "parallel", &["a", "b"]).await;
+    writer.call(&*h.store, "later", &["c"]).await;
+
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let capture = trace_this_thread(Capture { seen: seen.clone() });
+    let reads = || {
+        let events = std::mem::take(&mut *seen.lock().unwrap());
+        events
+            .iter()
+            .filter(|s| s.contains(" sqlx::query ") && s.contains("SELECT"))
+            .count()
+    };
+    let page = MessageQuery::new("t-1").run("r-1");
+    let plain = h.store.messages(&page.clone().limit(1)).await.unwrap();
+    assert_eq!(plain.len(), 1);
+    contract::build::none(&plain[0].tool_calls);
+    assert_eq!(reads(), 1);
+    let calls = h.store.messages(&page.after_seq(1)).await.unwrap();
+    assert_eq!(calls[0].tool_calls.len(), 2);
+    assert_eq!(calls[1].tool_calls.len(), 1);
+    assert_eq!(reads(), 2);
+    let users = MessageQuery::new("t-1").roles([Role::User]);
+    contract::build::none(&h.store.messages(&users).await.unwrap());
+    assert_eq!(reads(), 1);
+    let bounds = h
+        .store
+        .run_event_range(&writer.run, &KIM.into())
+        .await
+        .unwrap();
+    assert!(bounds.is_some());
+    assert_eq!(reads(), 1);
+    drop(capture);
 }
 
 /// F2 (performance review): `record_input` stores a request's messages in a fixed number of

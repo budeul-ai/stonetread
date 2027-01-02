@@ -104,12 +104,7 @@ pub(super) async fn conversation(
     }
     let scope = scope.clone();
     consistent_read(store, move |conn| {
-        Box::pin(async move {
-            let thread = MysqlStore::scope_row_id(conn, &scope)
-                .await?
-                .ok_or_else(|| Error::thread_not_found(&scope))?;
-            conversation_in(conn, thread, &scope).await
-        })
+        Box::pin(async move { conversation_in(conn, &scope).await })
     })
     .await
 }
@@ -151,14 +146,15 @@ pub(super) async fn consistent_read<T: Send + 'static>(
 
 async fn conversation_in(
     conn: &mut MySqlConnection,
-    thread: u64,
     scope: &ExecutionScope,
 ) -> Res<StoredConversation> {
-    let sql = format!("SELECT {THREAD_COLUMNS} FROM st_execution_scopes t WHERE t.id = ?");
+    let sql = format!("SELECT {THREAD_COLUMNS} FROM st_execution_scopes t WHERE t.scope_key = ?");
     let found = sqlx::query(AssertSqlSafe(sql))
-        .bind(thread)
-        .fetch_one(&mut *conn)
-        .await?;
+        .bind(scope.storage_key())
+        .fetch_optional(&mut *conn)
+        .await?
+        .ok_or_else(|| Error::thread_not_found(scope))?;
+    let thread: u64 = found.try_get("id")?;
     let record = rows::thread_record(&found)?;
     if record.deleted_at.is_some() {
         return Err(Error::new(
@@ -168,7 +164,7 @@ async fn conversation_in(
         .into());
     }
     let visible = MessageQuery::new(scope.clone()).visible_only();
-    let messages = messages_on(conn, thread, &visible).await?;
+    let messages = messages_on(conn, &visible).await?;
     let sql = format!(
         "SELECT {QUESTION_COLUMNS} FROM st_questions q FORCE INDEX (ix_questions_scope) \
          JOIN st_execution_scopes t ON t.id = q.scope_id \
@@ -279,6 +275,38 @@ pub(super) async fn run(store: &MysqlStore, run: &RunRef) -> Res<Option<RunRecor
         .map(rows::run_row)
         .transpose()?
         .map(|row| row.run))
+}
+
+/// Read the exact foreground run and its head in the same statement. Neither the
+/// request nor the agent snapshot leaves the server during a subscription refresh.
+pub(super) async fn run_event_range(
+    store: &MysqlStore,
+    run: &RunRef,
+    by: &stonetread_core::Author,
+) -> Res<Option<stonetread_core::store::RunEventRange>> {
+    let sql = format!(
+        "SELECT {HEAD_COLUMNS}, r.status, r.first_event_seq, r.last_event_seq AS run_last_seq \
+         FROM st_execution_scopes t JOIN st_runs r ON r.scope_id = t.id \
+         WHERE t.scope_key = ? AND t.deleted_at IS NULL AND r.run_key = ? AND r.requested_by = ? \
+           AND JSON_TYPE(r.request) = 'OBJECT' \
+           AND COALESCE(JSON_TYPE(r.request->'$.team'), 'NULL') = 'NULL' \
+           AND COALESCE(JSON_TYPE(r.request->'$.subagent_parent'), 'NULL') = 'NULL'"
+    );
+    let Some(row) = sqlx::query(AssertSqlSafe(sql))
+        .bind(run.scope.storage_key())
+        .bind(run.run_id.as_str())
+        .bind(by.id())
+        .fetch_optional(&store.pool)
+        .await?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(stonetread_core::store::RunEventRange {
+        head: rows::thread_head(&row)?,
+        status: rows::run_status(&row.try_get::<String, _>("status")?)?,
+        first_event_seq: row.try_get("first_event_seq")?,
+        last_event_seq: row.try_get("run_last_seq")?,
+    }))
 }
 
 fn run_keys(runs: &[RunRef]) -> (String, Vec<Bind>) {
@@ -540,41 +568,53 @@ pub(super) async fn public_messages(
 /// RD1, RD7: in `seq` order, with an assistant message's tool calls filled back in from their
 /// rows in ordinal order (`toolset` from the name, connection identity and destination from the call).
 pub(super) async fn messages(store: &MysqlStore, query: &MessageQuery) -> Res<Vec<StoredMessage>> {
+    // Without assistant messages the page is one statement, already a single snapshot.
+    if !query.roles.is_empty() && !query.roles.contains(&Role::Assistant) {
+        let mut conn = store.pool.acquire().await?;
+        return messages_on(&mut conn, query).await;
+    }
     let query = query.clone();
     consistent_read(store, move |conn| {
-        Box::pin(async move {
-            let Some(thread) = MysqlStore::scope_row_id(conn, &query.scope).await? else {
-                return Ok(Vec::new());
-            };
-            messages_on(conn, thread, &query).await
-        })
+        Box::pin(async move { messages_on(conn, &query).await })
     })
     .await
 }
 
-/// [`messages`] on one connection, for the thread with row id `thread`.
 /// The statement of a message read and its parameters. A thread's messages are read in `seq`
 /// order by the primary key; a run's by `ix_messages_run` (F4 of the performance review),
 /// whose entries carry the primary key `(scope, seq)`, so they come in `seq` order too
 /// and only the run's rows are read, however long the thread.
-fn messages_statement(thread: u64, query: &MessageQuery) -> (String, Vec<Bind>) {
+fn messages_statement(query: &MessageQuery) -> (String, Vec<Bind>) {
     let index = match (&query.public_id_hint, &query.run) {
         (Some(_), _) => "uq_messages_key",
         (None, Some(_)) => "ix_messages_run",
         (None, None) => "PRIMARY",
     };
+    // Keep scope and run lookups uncorrelated. A top-level join makes MySQL
+    // sort all messages in the run before LIMIT. Probe only the first call key
+    // so parallel calls cannot consume a page or duplicate large bodies.
     let mut sql = format!(
-        "SELECT {MESSAGE_COLUMNS} FROM st_messages m FORCE INDEX ({index}) \
-         WHERE m.scope_id = ? AND m.seq > ?"
+        "SELECT {MESSAGE_COLUMNS}, CASE WHEN m.role = 'assistant' THEN \
+         (SELECT c.scope_id FROM st_tool_calls c WHERE c.scope_id = m.scope_id \
+          AND c.message_seq = m.seq LIMIT 1) END AS call_scope \
+         FROM st_messages m FORCE INDEX ({index}) \
+         WHERE m.scope_id = (SELECT id FROM st_execution_scopes WHERE scope_key = ?) AND m.seq > ?"
     );
-    let mut binds = vec![Bind::Number(thread), Bind::Number(query.after_seq)];
+    let mut binds = vec![
+        Bind::Text(query.scope.storage_key().into_owned()),
+        Bind::Number(query.after_seq),
+    ];
     if let Some(id) = &query.public_id_hint {
         sql.push_str(" AND m.for_agent_key = '' AND m.message_key = ?");
         binds.push(Bind::Text(id.to_string()));
     }
     if let Some(run) = &query.run {
-        sql.push_str(" AND m.run_id = (SELECT mr.id FROM st_runs mr WHERE mr.scope_id = ? AND mr.run_key = ?)");
-        binds.extend([Bind::Number(thread), Bind::Text(run.to_string())]);
+        sql.push_str(
+            " AND m.run_id = (SELECT r.id FROM st_runs r JOIN st_execution_scopes t \
+             ON t.id = r.scope_id WHERE t.scope_key = ? AND r.run_key = ?)",
+        );
+        binds.push(Bind::Text(query.scope.storage_key().into_owned()));
+        binds.push(Bind::Text(run.to_string()));
     }
     if let Some(through) = query.through_seq {
         sql.push_str(" AND m.seq <= ?");
@@ -610,25 +650,25 @@ fn messages_statement(thread: u64, query: &MessageQuery) -> (String, Vec<Bind>) 
     (sql, binds)
 }
 
-async fn messages_on(
-    conn: &mut MySqlConnection,
-    thread: u64,
-    query: &MessageQuery,
-) -> Res<Vec<StoredMessage>> {
-    let (sql, binds) = messages_statement(thread, query);
+async fn messages_on(conn: &mut MySqlConnection, query: &MessageQuery) -> Res<Vec<StoredMessage>> {
+    let (sql, binds) = messages_statement(query);
     let found = query_with(sql, &binds).fetch_all(&mut *conn).await?;
-    let mut messages: Vec<StoredMessage> =
-        found.iter().map(rows::stored_message).collect::<Res<_>>()?;
-    let assistant: Vec<u64> = messages
-        .iter()
-        .filter(|message| message.role == Role::Assistant)
-        .map(|message| message.seq)
-        .collect();
-    if assistant.is_empty() {
-        return Ok(messages);
+    let mut messages = Vec::with_capacity(found.len());
+    let mut call_scope = None;
+    let mut with_calls = Vec::new();
+    for row in found {
+        let message = rows::stored_message(&row)?;
+        if let Some(scope) = row.try_get::<Option<u64>, _>("call_scope")? {
+            call_scope = Some(scope);
+            with_calls.push(message.seq);
+        }
+        messages.push(message);
     }
+    let Some(thread) = call_scope else {
+        return Ok(messages);
+    };
     let mut binds = vec![Bind::Number(thread)];
-    let members = number_set(assistant, &mut binds);
+    let members = number_set(with_calls, &mut binds);
     let sql = format!(
         "SELECT c.message_seq, {} FROM st_tool_calls c FORCE INDEX (PRIMARY) \
          WHERE c.scope_id = ? AND c.message_seq IN ({members}) ORDER BY c.message_seq, c.ordinal",
@@ -1052,42 +1092,43 @@ mod tests {
              INSERT INTO st_messages (scope_id, seq, message_key, run_id, role, body, created_at) \
              WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 3000) \
              SELECT 1, i, CONCAT('m-', i), 1 + (i % 100), 'assistant', '{}', UTC_TIMESTAMP(6) FROM n; \
-             ANALYZE TABLE st_execution_scopes, st_runs, st_messages",
+             INSERT INTO st_tool_calls (scope_id, message_seq, ordinal, tool_call_key, run_id, name, arguments) \
+             SELECT scope_id, seq, 0, CONCAT('call-', seq), run_id, 'files_read', '{}' \
+             FROM st_messages WHERE MOD(seq, 10) = 6; \
+             ANALYZE TABLE st_execution_scopes, st_runs, st_messages, st_tool_calls",
         )
         .await
         .unwrap();
         let explain = async |query: MessageQuery| {
-            let (sql, binds) = messages_statement(1, &query);
+            let (sql, binds) = messages_statement(&query);
             let plans = query_with(format!("EXPLAIN FORMAT=TRADITIONAL {sql}"), &binds)
                 .fetch_all(&pool)
                 .await
                 .unwrap();
+            // The first table can carry a filesort on another table's rows.
+            for plan in &plans {
+                if let Some(extra) = plan.try_get::<Option<String>, _>("Extra").unwrap() {
+                    assert!(!extra.contains("filesort"), "{extra}");
+                }
+            }
+            let probe = plans
+                .iter()
+                .find(|plan| plan.try_get::<String, _>("table").ok().as_deref() == Some("c"))
+                .unwrap();
+            assert_eq!(probe.try_get::<String, _>("key").unwrap(), "PRIMARY");
             let main = plans
                 .iter()
                 .find(|plan| plan.try_get::<String, _>("table").ok().as_deref() == Some("m"))
                 .unwrap();
-            (
-                main.try_get::<Option<String>, _>("key").unwrap(),
-                main.try_get::<Option<String>, _>("Extra")
-                    .unwrap()
-                    .unwrap_or_default(),
-            )
+            main.try_get::<String, _>("key").unwrap()
         };
-        let (key, extra) = explain(MessageQuery::new("t-1").run("r-7")).await;
-        assert_eq!(key.as_deref(), Some("ix_messages_run"), "{extra}");
-        assert!(!extra.contains("filesort"), "{extra}");
-        let (key, extra) =
-            explain(MessageQuery::new("t-1").run("r-7").after_seq(10).limit(5)).await;
-        assert_eq!(key.as_deref(), Some("ix_messages_run"), "{extra}");
-        assert!(!extra.contains("filesort"), "{extra}");
-        let (key, extra) = explain(MessageQuery::new("t-1")).await;
-        assert_eq!(key.as_deref(), Some("PRIMARY"), "{extra}");
-        assert!(!extra.contains("filesort"), "{extra}");
+        let run = MessageQuery::new("t-1").run("r-7");
+        assert_eq!(explain(run.clone()).await, "ix_messages_run");
+        assert_eq!(explain(run.after_seq(10).limit(5)).await, "ix_messages_run");
+        assert_eq!(explain(MessageQuery::new("t-1")).await, "PRIMARY");
         let mut lookup = MessageQuery::new("t-1").visible_only().limit(100);
         lookup.public_id_hint = Some("m-2999".into());
-        let (key, extra) = explain(lookup).await;
-        assert_eq!(key.as_deref(), Some("uq_messages_key"), "{extra}");
-        assert!(!extra.contains("filesort"), "{extra}");
+        assert_eq!(explain(lookup).await, "uq_messages_key");
         pool.close().await;
     }
 

@@ -255,6 +255,45 @@ pub async fn b2_a_queued_run_of_the_same_requester_is_merged(h: &Harness) {
     assert_eq!(step.input_through_seq, last);
 }
 
+/// B2: matching instance bindings can merge, but a later turn cannot
+/// inherit the active run's delegate when it didn't select that delegate.
+pub async fn b2_merge_checks_the_running_and_queued_bindings(h: &Harness) {
+    for (scope, same) in [("matching", true), ("removed", false)] {
+        let mut first = new_run(scope, "r-1", AGENT, Some(KIM));
+        if same {
+            first.request.agent_instance = Some("my-assistant".into());
+        }
+        first
+            .request
+            .delegate_instances
+            .insert(OTHER_AGENT.into(), "my-researcher".into());
+        let mut next = new_run(scope, "r-2", AGENT, Some(KIM));
+        if same {
+            next.request = first.request.clone();
+        }
+        first.messages.push(said("m-1", "first").author(KIM));
+        next.messages.push(said("m-2", "next").author(KIM));
+        h.store.request_run(first, &quiet).await.unwrap();
+        let mut writer = start(h, scope, "r-1").await;
+        writer.prepare(&*h.store, Vec::new()).await;
+        h.store.request_run(next, &quiet).await.unwrap();
+        let step = writer.begin_step(&*h.store, 1, true).await;
+        let active = run(h, scope, "r-1").await;
+        let queued = run(h, scope, "r-2").await;
+        if same {
+            assert_eq!(step.merged, ["r-2"]);
+            assert_eq!(queued.status, RunStatus::Merged);
+            assert_eq!(active.input_through_seq, 2);
+            assert!(active.request.source.is_none());
+        } else {
+            none(&step.merged);
+            assert_eq!(queued.status, RunStatus::Queued);
+            assert_eq!(active.input_through_seq, 1);
+            assert!(active.request.source.is_some());
+        }
+    }
+}
+
 /// B2: runs that were to start after the merged run now start after the running one.
 pub async fn b2_runs_that_waited_for_the_merged_run_wait_for_the_running_one(h: &Harness) {
     let mut writer = with_call(h).await;

@@ -902,6 +902,13 @@ pub async fn d2_a_sub_agent_is_taken_only_while_its_parent_is_there(h: &Harness)
         .await
         .unwrap();
     assert_eq!(taken.how, RequestOutcome::Queued);
+    assert_eq!(
+        h.second
+            .run_event_range(&taken.run.run_ref(), &KIM.into())
+            .await
+            .unwrap(),
+        None
+    );
     h.store
         .archive_thread(&thread("t-1"), &quiet)
         .await

@@ -43,6 +43,10 @@ pub(crate) type Key = (RunRef, u32);
 
 type Reply<T> = oneshot::Sender<std::result::Result<T, RunLost>>;
 
+// The caller's local trace scope crosses the writer queue with the barrier.
+// Batch flushes shared by several runs deliberately have no single parent.
+type PendingWrite = Box<(Write, tracing::Span)>;
+
 /// What a `RunPort` or the lifecycle asks of the writer.
 pub(crate) enum Command {
     Open(Box<SlotOpen>),
@@ -52,7 +56,7 @@ pub(crate) enum Command {
     Hurry(Key),
     /// The shutdown deadline: every held run lets its text out.
     HurryAll,
-    Write(Key, Box<Write>),
+    Write(Key, PendingWrite),
     Room(Key, Reply<()>),
     /// One write cycle, as if `elapsed` had passed; `done` is told when it and the writes it
     /// started are over (manual ticks).
@@ -71,7 +75,7 @@ pub(crate) struct SlotOpen {
 
 /// What waits for a barrier.
 enum Action {
-    Write(Box<Write>),
+    Write(PendingWrite),
     Author(Author),
 }
 
@@ -315,7 +319,7 @@ impl RunWriter {
                 if self.slots.get(&key).is_some_and(|slot| {
                     !slot.refused
                         || matches!(
-                            *write,
+                            write.0,
                             Write::Finish(..) | Write::SettleRefusedCompaction(..)
                         )
                 }) {
@@ -437,7 +441,7 @@ impl RunWriter {
             };
             // A write whose input has events takes the drafts ahead of its barrier; the drafts
             // behind it wait for the next cycle or write (rule 3).
-            let drafts = if write.carries_events() {
+            let drafts = if write.0.carries_events() {
                 let drafts = slot
                     .pending
                     .drain(..at)
@@ -452,8 +456,9 @@ impl RunWriter {
                 slot.pending.remove(at);
                 Vec::new()
             };
+            let (write, span) = *write;
             if drafts.is_empty()
-                && let Write::Flush(reply) = *write
+                && let Write::Flush(reply) = write
             {
                 let _ = reply.send(Ok(()));
                 continue;
@@ -461,7 +466,7 @@ impl RunWriter {
             slot.busy = true;
             let fence = slot.fence;
             let author = slot.author.clone();
-            self.spawn_job(key.clone(), (fence, author), *write, drafts, tag);
+            self.spawn_job(key.clone(), (fence, author), (write, span), drafts, tag);
             return true;
         }
     }
@@ -470,7 +475,7 @@ impl RunWriter {
         &mut self,
         key: Key,
         (fence, author): (Fence, Author),
-        write: Write,
+        (write, span): (Write, tracing::Span),
         drafts: Vec<EventDraft>,
         tag: Option<u64>,
     ) {
@@ -482,7 +487,8 @@ impl RunWriter {
             self.lease.begin_finish(&key.0, key.1);
         }
         self.jobs.tracker.spawn(async move {
-            let completion = Box::pin(write.execute(&jobs, &key.0, fence, &author, drafts)).await;
+            let operation = Box::pin(write.execute(&jobs, &key.0, fence, &author, drafts));
+            let completion = tracing::Instrument::instrument(operation, span).await;
             let _ = done.send(Done::Job {
                 key,
                 tag,

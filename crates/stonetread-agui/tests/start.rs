@@ -73,6 +73,137 @@ async fn one_finished_run(log: &Log) {
     .await;
 }
 
+#[tokio::test(start_paused = true)]
+async fn an_idle_watch_cannot_hide_a_run_without_events() {
+    use stonetread_core::{Author, RunFinish, RunStartWrite, StartOutcome};
+
+    let log = Log::new();
+    let key = log.request("silent", "assistant", None).await.run_ref();
+    let (tailer, subscriptions) = subscriptions(&log.store);
+    let _idle = subscriptions.watch(vec![log.thread.clone()]).await.unwrap();
+    let start = RunStartWrite {
+        lease_owner: "worker".into(),
+        lease_duration: Duration::from_secs(60),
+        run_started: vec![],
+    };
+    let StartOutcome::Started(run) = log.store.start_run(&key, start).await.unwrap() else {
+        panic!("the silent run should start");
+    };
+    let mut stream = subscriptions
+        .subscribe_run_text(&key, &Author::user("1"), None)
+        .await
+        .unwrap();
+    let finish = RunFinish::new(RunStatus::Succeeded);
+    assert!(
+        log.store
+            .finish_run(&key, run.fence(), finish, &|_| vec![])
+            .await
+            .unwrap()
+            .is_applied()
+    );
+    // The first tick since admission sees exactly the original idle head.
+    tailer.tick().await;
+    let result = tokio::time::timeout(Duration::from_secs(3), stream.next())
+        .await
+        .unwrap();
+    assert_eq!(
+        result.unwrap().unwrap(),
+        stonetread_agui::RunTextEvent::Finished {
+            status: RunStatus::Succeeded
+        }
+    );
+}
+
+async fn run_text_seeds_the_watch_from_one_requester_range(backend: Backend) {
+    use stonetread_agui::RunTextEvent;
+    use stonetread_core::{Author, RunRef};
+
+    let log = backend.log().await;
+    one_finished_run(&log).await;
+    let probe = Probe::new(log.second.clone());
+    let reader: Arc<dyn Store> = probe.clone();
+    let (_, subscriptions) = subscriptions(&reader);
+    let by = Author::user("1");
+    let first = RunRef::new(&log.thread, "r1");
+    let mut stream = subscriptions
+        .subscribe_run_text(&first, &by, None)
+        .await
+        .unwrap();
+    assert_eq!(probe.calls("run_event_range"), 1);
+    assert_eq!(probe.calls("thread_heads"), 0);
+    assert_eq!(probe.calls("run"), 0);
+    let start = stream.next().await.unwrap().unwrap();
+    assert!(matches!(start, RunTextEvent::Start { .. }));
+    assert_eq!(probe.calls("thread_heads"), 1, "post-page deletion check");
+
+    // The manual tailer has not polled again. A new subscription must still
+    // use the second run's committed position, never the first watch's head.
+    let mut second = log.start("r2", "assistant").await;
+    let key = second.run.clone();
+    log.emit(&mut second, &text("m2", &["fresh"])).await;
+    probe.reset();
+    let mut joined = subscriptions
+        .subscribe_run_text(&key, &by, None)
+        .await
+        .unwrap();
+    assert_eq!(probe.calls("run_event_range"), 1);
+    assert_eq!(probe.calls("thread_heads"), 0);
+    // A write just after registration is visible at the first page's deletion
+    // check. Continue to that position without a tailer tick or second run read.
+    log.emit(&mut second, &text("m3", &["newer"])).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        for expected in ["fresh", "newer"] {
+            assert!(matches!(joined.next().await.unwrap().unwrap(), RunTextEvent::Start { .. }));
+            assert!(matches!(joined.next().await.unwrap().unwrap(), RunTextEvent::Delta { delta, .. } if delta == expected));
+            assert!(matches!(joined.next().await.unwrap().unwrap(), RunTextEvent::End { .. }));
+        }
+    }).await.unwrap();
+    assert_eq!(probe.calls("run_event_range"), 1);
+    assert_eq!(probe.calls("thread_heads"), 2);
+    log.finish(second, RunStatus::Succeeded, vec![]).await;
+    log.delete().await;
+    assert_eq!(
+        subscriptions
+            .subscribe_run_text(&first, &by, start.cursor())
+            .await
+            .unwrap_err()
+            .code(),
+        ErrorCode::ThreadDeleted,
+    );
+}
+
+async fn run_text_stops_when_deleted_during_page_read(backend: Backend) {
+    let log = backend.log().await;
+    one_finished_run(&log).await;
+    let probe = Probe::new(log.second.clone());
+    let reader: Arc<dyn Store> = probe.clone();
+    let (_, subscriptions) = subscriptions(&reader);
+    let mut stream = subscriptions
+        .subscribe_run_text(
+            &stonetread_core::RunRef::new(&log.thread, "r1"),
+            &stonetread_core::Author::user("1"),
+            None,
+        )
+        .await
+        .unwrap();
+    probe.hold_events(log.thread.clone());
+    let reading = tokio::spawn(async move { stream.next().await });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while probe.calls("events") == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    log.delete().await;
+    probe.release_events();
+    assert_eq!(
+        reading.await.unwrap().unwrap().unwrap_err().code(),
+        ErrorCode::ThreadDeleted
+    );
+    assert_eq!(probe.calls("thread_heads"), 1);
+}
+
 async fn b1_join_while_idle_is_four_events_from_the_store(backend: Backend) {
     let log = backend.log().await;
     one_finished_run(&log).await;
@@ -1438,6 +1569,8 @@ async fn b42_joins_under_a_concurrent_writer_end_with_the_store(backend: Backend
 }
 
 on_both_stores!(
+    run_text_seeds_the_watch_from_one_requester_range,
+    run_text_stops_when_deleted_during_page_read,
     b42_joins_under_a_concurrent_writer_end_with_the_store,
     b1_join_while_idle_is_four_events_from_the_store,
     b2_join_while_idle_after_a_failed_run_carries_the_open_interrupts,

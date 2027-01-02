@@ -655,6 +655,59 @@ pub async fn rd4_thread_heads_leave_unknown_threads_out(h: &Harness) {
     assert_eq!(limited[1].seq, 2);
 }
 
+/// Run bounds are per physical run. A later run advances the same head but
+/// must not extend an earlier run's final sequence or give another caller access.
+pub async fn run_event_range_tracks_only_the_requested_foreground_run(h: &Harness) {
+    use stonetread_core::{Author, store::RunEventRange};
+    let by = Author::new(KIM).name("Kim");
+    let run = run_ref("t-1", "r-1");
+    let read = async || h.second.run_event_range(&run, &by).await.unwrap();
+    assert_eq!(read().await, None);
+    super::build::queued(h, "t-1", "r-1", AGENT, Some(KIM)).await;
+    let queued = read().await.unwrap();
+    assert_eq!(queued.status, RunStatus::Queued);
+    assert_eq!(queued.first_event_seq, None);
+    assert_eq!(queued.last_event_seq, None);
+    assert_eq!(
+        h.second.run_event_range(&run, &LEE.into()).await.unwrap(),
+        None
+    );
+    let mut writer = super::build::start(h, "t-1", "r-1").await;
+    writer.flush(&*h.store, vec![draft("A")]).await;
+    let active = read().await.unwrap();
+    assert_eq!(active.status, RunStatus::Running);
+    assert_eq!(active.first_event_seq, Some(1));
+    assert_eq!(active.head.last_event_seq, 2);
+    let finished = writer
+        .finish(&*h.store, finish(RunStatus::Succeeded))
+        .await
+        .run;
+    let mut later = running(h, "t-1", "r-2", AGENT, Some(LEE)).await;
+    let head = h
+        .store
+        .thread_heads(&[thread("t-1")])
+        .await
+        .unwrap()
+        .remove(0);
+    assert!(head.last_event_seq > finished.last_event_seq.unwrap());
+    assert_eq!(
+        read().await,
+        Some(RunEventRange {
+            head,
+            status: finished.status,
+            first_event_seq: finished.first_event_seq,
+            last_event_seq: finished.last_event_seq,
+        })
+    );
+    assert_eq!(
+        h.second.run_event_range(&later.run, &by).await.unwrap(),
+        None
+    );
+    later.finish(&*h.store, finish(RunStatus::Succeeded)).await;
+    h.store.delete_thread(&thread("t-1"), &quiet).await.unwrap();
+    assert_eq!(read().await, None);
+}
+
 /// RD5: `revoke_grant` is false when there is no live row with that id: unknown, or already
 /// revoked.
 pub async fn rd5_revoking_what_is_not_live_is_false(h: &Harness) {

@@ -428,7 +428,7 @@ async fn public_message_on_mysql() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
-async fn batch_reads_do_not_opt_a_filtering_store_into_raw_progress() {
+async fn projections_do_not_bypass_a_wrappers_run_filter() -> anyhow::Result<()> {
     let wrapper = Wrapped {
         inner: Intercept {
             store: Arc::new(MemoryStore::new()),
@@ -438,4 +438,16 @@ async fn batch_reads_do_not_opt_a_filtering_store_into_raw_progress() {
     };
     let runs = [stonetread_core::RunRef::threadless("filtered")];
     assert!(wrapper.progress_rows(&runs).await.is_err());
+    let by = Author::user("1");
+    let run = RunRef::new("room", "filtered");
+    let input = ThreadInput::new(&run.scope)
+        .by(&by)
+        .messages([Message::user("hello").author(&by)]);
+    wrapper.record_input(input, &|_| vec![]).await?;
+    let error = wrapper
+        .run_event_range(&run, &by)
+        .await
+        .expect_err("filtered");
+    assert_eq!(error.message(), "filtered run");
+    Ok(())
 }

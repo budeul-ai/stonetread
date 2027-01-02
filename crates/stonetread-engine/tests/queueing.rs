@@ -141,6 +141,8 @@ async fn a_second_request_of_the_same_agent_and_person_returns_the_queued_run() 
         )
         .await
         .unwrap();
+    assert_eq!(first.admitted_input().unwrap().seq, 1);
+    assert!(second.admitted_input().is_none());
     assert_eq!(first.run_id, second.run_id);
     assert_eq!(second.status, Some(RunStatus::Queued));
     let queued: Vec<_> = h

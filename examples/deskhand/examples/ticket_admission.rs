@@ -16,7 +16,7 @@ async fn main() -> anyhow::Result<()> {
         .with_ansi(false)
         .with_span_events(FmtSpan::CLOSE)
         .with_filter(filter_fn(|m| {
-            m.is_span() && m.name() == "stonetread.admission"
+            m.is_span() && matches!(m.name(), "stonetread.admission" | "stonetread.db.writer")
         }));
     tracing_subscriber::registry().with(admissions).try_init()?;
 
@@ -31,11 +31,27 @@ async fn main() -> anyhow::Result<()> {
     let ticket = RunRequest::new("inbox", "desk")
         .run_id("ticket-42")
         .agent_instance("day")
-        .message("Has my order shipped?");
+        .message(
+            Message::user("Has my order shipped?")
+                .id("order")
+                .author("customer"),
+        );
     let first = runtime.run(ticket.clone()).await?;
+    let input = first
+        .admitted_input()
+        .expect("a single new customer message");
+    assert_eq!(input.message_id.as_str(), "order");
+    assert_eq!(input.seq, 1);
     first.wait().await?;
     let retry = runtime.run(ticket.clone()).await?;
     assert_eq!(retry.run_ref(), first.run_ref());
+    assert!(retry.admitted_input().is_none());
+    assert!(
+        runtime
+            .run_handle(&first.run_ref())
+            .admitted_input()
+            .is_none()
+    );
 
     // A separate UI can check before displaying a new input. Admission
     // itself still checks the binding in the store's transaction.

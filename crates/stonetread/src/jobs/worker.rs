@@ -9,6 +9,8 @@ use tokio::{
     task::JoinSet,
 };
 
+use tracing::Instrument as _;
+
 use super::{JobId, Registry, attempt};
 use crate::{RunObserver, RunRef, Runtime};
 
@@ -287,7 +289,11 @@ where
 impl Worker {
     async fn run(self: Arc<Self>, mut stop: watch::Receiver<bool>) {
         while !*stop.borrow() {
-            let wait = match self.store.poll(&self.registry.routes).await {
+            let poll = self.store.poll(&self.registry.routes);
+            let wait = match poll
+                .instrument(tracing::debug_span!(target: "stonetread_db", "stonetread.db.job"))
+                .await
+            {
                 Ok(JobPoll::Claimed(claim))
                     if !self.registry.by_route.contains_key(&claim.request.route) =>
                 {
@@ -337,6 +343,12 @@ impl Worker {
         }
     }
 
+    #[tracing::instrument(
+        target = "stonetread_db",
+        level = "debug",
+        name = "stonetread.db.job",
+        skip_all
+    )]
     async fn execute(&self, claim: &Claim) -> Result<()> {
         // A slow poll response can arrive after cancellation or takeover.
         // Do not even construct the handler until this lease is confirmed.
