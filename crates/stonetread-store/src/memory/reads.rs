@@ -282,7 +282,8 @@ pub(super) fn delegated_questions(
 pub(super) fn question_candidates(
     world: &World,
     query: &stonetread_core::store::QuestionSearch,
-) -> Result<stonetread_core::store::QuestionBatch> {
+    known: &std::collections::BTreeMap<String, (stonetread_core::ThreadId, u64)>,
+) -> Result<(stonetread_core::store::QuestionBatch, Vec<String>)> {
     let mut result = Vec::new();
     for state in world.scopes.values() {
         let rows = &state.rows;
@@ -357,13 +358,25 @@ pub(super) fn question_candidates(
         .take(query.limit as usize)
         .map(|(order, q)| (order, q.clone()))
         .collect();
-    let teams = crate::checks::question_roots(&items)
-        .into_iter()
-        .filter_map(|root| world.teams.get(root))
-        .filter(|team| team.active)
-        .cloned()
-        .collect();
-    Ok(stonetread_core::store::QuestionBatch { items, teams })
+    let mut batch = stonetread_core::store::QuestionBatch {
+        items,
+        ..Default::default()
+    };
+    let mut unchanged = Vec::new();
+    for root in crate::checks::question_roots(&batch.items) {
+        let Some(team) = world.teams.get(root).filter(|team| team.active) else {
+            continue;
+        };
+        if known
+            .get(root)
+            .is_some_and(|(thread, version)| thread == &team.thread && *version == team.version)
+        {
+            unchanged.push(root.to_owned());
+        } else {
+            batch.teams.push(team.clone());
+        }
+    }
+    Ok((batch, unchanged))
 }
 
 pub(super) fn questions(world: &World, query: &QuestionQuery) -> Vec<QuestionRecord> {

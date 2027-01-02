@@ -1,6 +1,8 @@
 //! Read the committed call and reply at their own positions. Do not infer
 //! provenance from neighboring messages, agent text, or a shared dispatch.
 use super::RunHandle;
+mod batch;
+pub(crate) use batch::{ordered, read_batch};
 mod dispatch;
 use crate::body::StoreReads;
 use crate::{TaskToolOutcome, ToolOutcomeReason, team::reason_for};
@@ -8,12 +10,15 @@ pub use dispatch::ToolDispatch;
 pub(crate) use dispatch::task_dispatch;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeSet, fmt};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+};
 use stonetread_core::{
     AgentKey, AllowedBy, Author, Error, ExecutionScope, Message, MessageQuery, QuestionId,
-    QuestionKind, QuestionQuery, QuestionStatus, Result, Role, RunId, RunRecord, RunRef, RunStatus,
-    RunsOn, StoredMessage, TeamLink, ToolCallId, ToolCallQuery, ToolCallRecord, ToolCallStatus,
-    ToolEffect, ToolInvocation,
+    QuestionKind, QuestionQuery, QuestionRecord, QuestionStatus, Result, Role, RunId, RunRecord,
+    RunRef, RunStatus, RunsOn, StoredMessage, TeamLink, ToolCallId, ToolCallQuery, ToolCallRecord,
+    ToolCallStatus, ToolConnection, ToolEffect, ToolInvocation, ToolTarget,
 };
 
 /// A single call as recorded on the originating run. No arguments, account
@@ -61,7 +66,13 @@ pub struct VerifiedToolResult {
     pub run_status: RunStatus,
     pub result_run_status: Option<RunStatus>,
     pub allowed_by: Option<AllowedBy>,
+    /// The requester on the original run, which may differ from the approver.
+    pub requested_by: Option<Author>,
+    pub agent_instance: Option<stonetread_core::AgentInstanceId>,
     pub approved_by: Option<Author>,
+    /// The original connection and fixed destination, never current catalog values.
+    pub connection: Option<ToolConnection>,
+    pub target: Option<ToolTarget>,
     pub arguments: String,
     pub content: String,
 }
@@ -260,28 +271,67 @@ fn matches_outcome(meta: &RunToolOutcome, outcome: &TaskToolOutcome) -> bool {
         && outcome.origin.path.last() == Some(&meta.agent)
 }
 
-// The client submits a tool message outside a run. A subsequent carrier
-// consumes it, but did not author it. Match the actual answered question.
-async fn client_answer(store: &StoreReads, run: &RunRecord, call: &ToolCallRecord) -> Result<bool> {
-    let query = QuestionQuery::new(&call.scope)
-        .ids([QuestionId::for_call(&call.tool_call_id)])
-        .run(&call.run_id)
-        .kind(QuestionKind::ClientTool)
-        .tool_call(&call.tool_call_id);
-    let rows = store.questions(&query).await?;
-    let [q] = rows.as_slice() else {
-        return Ok(false);
+// A retry decision can have a different author from the initial approval.
+// Do not identify a grant or a retry as the original approval question.
+fn needs_answer(call: &ToolCallRecord) -> bool {
+    call.runs_on == RunsOn::Client
+        || (call.allowed_by == Some(AllowedBy::Approval) && call.retries == 0)
+}
+
+async fn answered(
+    store: &StoreReads,
+    run: &RunRecord,
+    call: &ToolCallRecord,
+    reply: &StoredMessage,
+    history: History<'_>,
+) -> Result<bool> {
+    let id = QuestionId::for_call(&call.tool_call_id);
+    let loaded;
+    let q = match history {
+        History::Single(_) => {
+            let query = QuestionQuery::new(&call.scope).ids([&id]).run(&call.run_id);
+            loaded = store.questions(&query).await?;
+            let [q] = loaded.as_slice() else {
+                return Ok(false);
+            };
+            q
+        }
+        History::Batch(_, answers) => {
+            let Some(q) = answers.get(&id) else {
+                return Ok(false);
+            };
+            q
+        }
     };
     Ok(q.scope == call.scope
         && q.run_id == call.run_id
+        && q.question_id == id
         && q.agent == run.agent
-        && q.kind == QuestionKind::ClientTool
         && q.status == QuestionStatus::Answered
         && q.tool_call_id.as_ref() == Some(&call.tool_call_id)
         && q.body.tool.as_ref() == Some(&call.name)
         && q.body.arguments.as_ref() == Some(&call.arguments)
         && q.body.requested_by == run.requested_by
-        && q.answered_at.is_some())
+        && q.answered_at.is_some()
+        && if call.runs_on == RunsOn::Client {
+            q.kind == QuestionKind::ClientTool
+        } else {
+            q.answered_by == reply.approved_by
+                && q.body.account == call.account
+                && q.body.account_owner == call.account_owner
+                && q.body.target == call.target
+                && match q.kind {
+                    // Answered includes refusals. A stored approval must have an
+                    // actor and belong to this exact host-selected instance.
+                    QuestionKind::Approval => {
+                        q.answered_by.is_some()
+                            && q.body.agent_instance == run.request.agent_instance
+                            && crate::carrying::stored_answer(q).is_ok_and(|a| a.approves())
+                    }
+                    QuestionKind::Input => true,
+                    _ => false,
+                }
+        })
 }
 
 fn matches_reply(source: &RunRecord, call: &ToolCallRecord, reply: &StoredMessage) -> bool {
@@ -313,7 +363,7 @@ async fn result_status(
     store: &StoreReads,
     source: &RunRecord,
     result: &RunId,
-    journal: Option<&[RunId]>,
+    history: History<'_>,
 ) -> Result<Option<RunStatus>> {
     if result == &source.run_id {
         return Ok(Some(source.status));
@@ -322,16 +372,26 @@ async fn result_status(
     let mut at = result.clone();
     let mut status = None;
     while at != source.run_id {
-        if !seen.insert(at.clone()) || journal.is_some_and(|rows| !rows.contains(&at)) {
+        if !seen.insert(at.clone()) {
             return Ok(None);
         }
-        let Some(row) = store.run(&RunRef::new(&source.scope, &at)).await? else {
-            return Ok(None);
+        let loaded;
+        let row = match history {
+            History::Single(journal) => {
+                if journal.is_some_and(|rows| !rows.contains(&at)) {
+                    return Ok(None);
+                }
+                loaded = store.run(&RunRef::new(&source.scope, &at)).await?;
+                loaded.as_ref()
+            }
+            History::Batch(runs, _) => runs.iter().find(|r| r.run_id == at),
         };
+        let Some(row) = row else { return Ok(None) };
         if row.scope != source.scope
             || row.run_id != at
             || row.agent != source.agent
             || row.requested_by != source.requested_by
+            || row.request.agent_instance != source.request.agent_instance
             || row.request.team != source.request.team
             || row.request.subagent_parent != source.request.subagent_parent
             || row.request.dispatch_id != source.request.dispatch_id
@@ -339,10 +399,10 @@ async fn result_status(
             return Ok(None);
         }
         status.get_or_insert(row.status);
-        let Some(previous) = row.continues else {
+        let Some(previous) = &row.continues else {
             return Ok(None);
         };
-        at = previous;
+        at.clone_from(previous);
     }
     Ok(status)
 }
@@ -496,20 +556,13 @@ async fn read_result(
     let Some(seq) = call.result_seq.filter(|seq| *seq > call.message_seq) else {
         return Ok(None);
     };
-    if call.status != ToolCallStatus::Succeeded
-        || call.error.is_some()
-        || call.finished_at.is_none()
+    if !successful(origin, &call)
         || expected.is_some_and(|r| r.message_seq != call.message_seq || r.result_seq != seq)
-        || call.runs_on != RunsOn::Client
-            && (call.started_at.is_none() || call.allowed_by.is_none())
     {
         return Ok(None);
     }
     let meta = metadata(store, origin, &call).await?;
     if meta.reason.is_some() || task.is_some_and(|outcome| !matches_outcome(&meta, outcome)) {
-        return Ok(None);
-    }
-    if call.runs_on == RunsOn::Client && !client_answer(store, origin, &call).await? {
         return Ok(None);
     }
     let Some(source) = message(store, &run.scope, call.message_seq, Role::Assistant)
@@ -518,21 +571,56 @@ async fn read_result(
     else {
         return Ok(None);
     };
-    let Some(reply) = message(store, &run.scope, seq, Role::Tool)
-        .await?
-        .filter(|reply| matches_reply(origin, &call, reply))
-    else {
+    let Some(reply) = message(store, &run.scope, seq, Role::Tool).await? else {
         return Ok(None);
     };
+    let proof = verify_reply(
+        store,
+        origin,
+        call,
+        meta,
+        &source,
+        reply,
+        History::Single(journal.as_ref().map(|j| j.run_ids.as_slice())),
+    )
+    .await?;
+    Ok(proof.filter(|p| expected.is_none_or(|saved| saved == &p.reference)))
+}
+
+#[derive(Clone, Copy)]
+enum History<'a> {
+    Single(Option<&'a [RunId]>),
+    Batch(&'a [RunRecord], &'a BTreeMap<QuestionId, QuestionRecord>),
+}
+
+fn successful(origin: &RunRecord, call: &ToolCallRecord) -> bool {
+    call.status == ToolCallStatus::Succeeded
+        && call.error.is_none()
+        && call.finished_at.is_some()
+        && origin
+            .agent_snapshot
+            .as_ref()
+            .is_some_and(|s| s.key == origin.agent && call.matches_destination(s))
+        && (call.runs_on == RunsOn::Client
+            || call.started_at.is_some() && call.allowed_by.is_some())
+}
+
+async fn verify_reply(
+    store: &StoreReads,
+    origin: &RunRecord,
+    call: ToolCallRecord,
+    meta: RunToolOutcome,
+    source: &StoredMessage,
+    reply: StoredMessage,
+    history: History<'_>,
+) -> Result<Option<VerifiedToolResult>> {
+    if !matches_reply(origin, &call, &reply)
+        || needs_answer(&call) && !answered(store, origin, &call, &reply, history).await?
+    {
+        return Ok(None);
+    }
     let result_run_status = if let Some(result) = &reply.run_id {
-        let Some(status) = result_status(
-            store,
-            origin,
-            result,
-            journal.as_ref().map(|j| j.run_ids.as_slice()),
-        )
-        .await?
-        else {
+        let Some(status) = result_status(store, origin, result, history).await? else {
             return Ok(None);
         };
         Some(status)
@@ -540,16 +628,17 @@ async fn read_result(
         None
     };
     let reference = reference(&meta, origin, &call, &source.message, &reply)?;
-    if expected.is_some_and(|saved| *saved != reference) {
-        return Ok(None);
-    }
     Ok(Some(VerifiedToolResult {
         reference,
         call: meta,
         run_status: origin.status,
         result_run_status,
         allowed_by: call.allowed_by,
+        requested_by: origin.requested_by.clone(),
+        agent_instance: origin.request.agent_instance.clone(),
         approved_by: reply.message.approved_by,
+        connection: call.connection(),
+        target: call.target,
         arguments: call.arguments,
         content: reply.message.content,
     }))

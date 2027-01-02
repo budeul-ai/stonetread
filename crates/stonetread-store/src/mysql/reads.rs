@@ -7,8 +7,8 @@ use sqlx::{AssertSqlSafe, MySqlConnection, Row};
 use stonetread_core::{
     AgentKey, CompactionRecord, Error, ErrorCode, ExecutionScope, MessageQuery, ModelCallRecord,
     QuestionQuery, QuestionRecord, Role, RunId, RunQuery, RunRecord, RunRef, RunSummary,
-    RunSummaryQuery, RunsOn, StoredConversation, StoredEvent, StoredMessage, ThreadHead,
-    ThreadRecord, ToolCall, ToolCallQuery, ToolCallRecord, split_toolset_tool,
+    RunSummaryQuery, StoredConversation, StoredEvent, StoredMessage, ThreadHead, ThreadRecord,
+    ToolCall, ToolCallQuery, ToolCallRecord,
 };
 
 use super::rows::{
@@ -232,17 +232,12 @@ pub(super) async fn run(store: &MysqlStore, run: &RunRef) -> Res<Option<RunRecor
         .map(|row| row.run))
 }
 
-/// X4: of these runs, the running ones whose stop was asked for.
-pub(super) async fn cancel_requests(store: &MysqlStore, runs: &[RunRef]) -> Res<Vec<RunRef>> {
-    // M-9: one statement for all the runs, every write cycle.
-    if runs.is_empty() {
-        return Ok(Vec::new());
-    }
+fn run_keys(runs: &[RunRef]) -> (String, Vec<Bind>) {
     let keys = runs
         .iter()
         .map(|run| (run.scope.storage_key().into_owned(), run.run_id.to_string()))
         .collect::<Vec<_>>();
-    let (pairs, binds) = if keys.len() <= SMALL_SET {
+    if keys.len() <= SMALL_SET {
         let pairs = vec!["(?, ?)"; padded_len(keys.len())].join(", ");
         (
             pairs,
@@ -258,7 +253,58 @@ pub(super) async fn cancel_requests(store: &MysqlStore, runs: &[RunRef]) -> Res<
             ),
             vec![Bind::Text(serde_json::json!(keys).to_string())],
         )
-    };
+    }
+}
+
+pub(super) async fn progress_rows(
+    store: &MysqlStore,
+    runs: &[RunRef],
+) -> Res<Vec<(RunRecord, Vec<QuestionRecord>)>> {
+    if runs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (pairs, binds) = run_keys(runs);
+    let source = format!(
+        "FROM st_runs r JOIN st_execution_scopes t ON t.id=r.scope_id \
+         WHERE (t.scope_key, r.run_key) IN ({pairs})"
+    );
+    let records = query_with(format!("SELECT {RUN_COLUMNS} {source}"), &binds)
+        .fetch_all(&store.pool)
+        .await?;
+    let mut batch = Vec::with_capacity(records.len());
+    let mut positions = HashMap::new();
+    for row in records {
+        let found = rows::run_row(&row)?;
+        positions.insert(found.id, batch.len());
+        batch.push((found.run, Vec::new()));
+    }
+    if !positions.is_empty() {
+        let sql = format!(
+            "SELECT {QUESTION_COLUMNS}, q.run_id AS parent_id FROM st_questions q \
+             JOIN st_execution_scopes t ON t.id=q.scope_id \
+             WHERE q.blocking=1 AND q.run_id IN ({}) ORDER BY q.id",
+            marks(positions.len())
+        );
+        let mut query = sqlx::query(AssertSqlSafe(sql));
+        for id in padded(positions.keys().copied().collect()) {
+            query = query.bind(id);
+        }
+        for row in query.fetch_all(&store.pool).await? {
+            let id: u64 = row.try_get("parent_id")?;
+            let index = positions[&id];
+            batch[index].1.push(rows::question(&row)?);
+        }
+    }
+    Ok(batch)
+}
+
+/// X4: of these runs, the running ones whose stop was asked for.
+pub(super) async fn cancel_requests(store: &MysqlStore, runs: &[RunRef]) -> Res<Vec<RunRef>> {
+    // M-9: one statement for all the runs, every write cycle.
+    if runs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (pairs, binds) = run_keys(runs);
     let sql = format!(
         "SELECT t.scope_key, r.run_key FROM st_runs r JOIN st_execution_scopes t ON t.id = r.scope_id \
          WHERE (t.scope_key, r.run_key) IN ({pairs}) AND r.status = 'running' \
@@ -386,6 +432,62 @@ pub(super) async fn runs(store: &MysqlStore, query: &RunQuery) -> Res<Vec<RunRec
 const PICKED_RUNS: &str = "FROM picked JOIN st_runs r ON r.id = picked.id
     JOIN st_execution_scopes t ON t.id = r.scope_id";
 
+/// The ordinality identifies an exact pair, including duplicates across scopes.
+/// Return the body only once per pair, even for parallel assistant calls.
+pub(super) async fn public_messages(
+    store: &MysqlStore,
+    keys: &[(stonetread_core::ThreadId, stonetread_core::MessageId)],
+) -> Res<Vec<Option<StoredMessage>>> {
+    if keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    let sql = format!(
+        "SELECT CAST(p.pos AS UNSIGNED) AS pos, m.seq, m.created_at, \
+         CAST(IF(c.ordinal > 0, NULL, m.body) AS JSON) AS body, \
+         (SELECT mr.run_key FROM st_runs mr WHERE mr.id = m.run_id) AS run_key, \
+         c.ordinal, {} \
+         FROM JSON_TABLE(?, '$[*]' COLUMNS (pos FOR ORDINALITY, \
+             sk VARCHAR(129) CHARACTER SET ascii COLLATE ascii_bin PATH '$[0]', \
+             mk VARCHAR(128) CHARACTER SET ascii COLLATE ascii_bin PATH '$[1]')) AS p \
+         JOIN st_execution_scopes t ON t.scope_key = p.sk AND t.deleted_at IS NULL \
+         JOIN st_messages m ON m.scope_id = t.id AND m.for_agent_key = '' \
+           AND m.message_key = p.mk AND m.visible = 1 AND m.seq > 0 \
+         LEFT JOIN st_tool_calls c ON m.role = 'assistant' AND c.scope_id = m.scope_id \
+           AND c.message_seq = m.seq",
+        rows::MESSAGE_CALL_COLUMNS,
+    );
+    let found = sqlx::query(AssertSqlSafe(sql))
+        .bind(serde_json::json!(keys).to_string())
+        .fetch_all(&store.pool)
+        .await?;
+    // MySQL filesort can exhaust its buffer on large JSON or tool arguments.
+    let mut result = vec![None; keys.len()];
+    let mut calls = Vec::new();
+    for row in &found {
+        let pos: u64 = row.try_get("pos")?;
+        let index = usize::try_from(pos)
+            .ok()
+            .and_then(|n| n.checked_sub(1))
+            .filter(|&i| i < keys.len())
+            .ok_or_else(|| Error::store("unexpected message position"))?;
+        let ordinal: Option<u16> = row.try_get("ordinal")?;
+        if ordinal.unwrap_or_default() == 0 {
+            result[index] = Some(rows::stored_message(row)?);
+        }
+        if let Some(ordinal) = ordinal {
+            calls.push((index, ordinal, rows::message_call(row)?));
+        }
+    }
+    calls.sort_unstable_by_key(|(i, ordinal, _)| (*i, *ordinal));
+    for (index, _, call) in calls {
+        let row = result[index]
+            .as_mut()
+            .ok_or_else(|| Error::store("missing assistant message"))?;
+        row.message.tool_calls.push(call);
+    }
+    Ok(result)
+}
+
 /// RD1, RD7: in `seq` order, with an assistant message's tool calls filled back in from their
 /// rows in ordinal order (`toolset` from the name, connection identity and destination from the call).
 pub(super) async fn messages(store: &MysqlStore, query: &MessageQuery) -> Res<Vec<StoredMessage>> {
@@ -479,28 +581,17 @@ async fn messages_on(
     let mut binds = vec![Bind::Number(thread)];
     let members = number_set(assistant, &mut binds);
     let sql = format!(
-        "SELECT {CALL_COLUMNS} FROM st_tool_calls c FORCE INDEX (PRIMARY) \
-         JOIN st_execution_scopes t ON t.id = c.scope_id WHERE c.scope_id = ? AND c.message_seq IN ({members}) ORDER BY c.message_seq, c.ordinal"
+        "SELECT c.message_seq, {} FROM st_tool_calls c FORCE INDEX (PRIMARY) \
+         WHERE c.scope_id = ? AND c.message_seq IN ({members}) ORDER BY c.message_seq, c.ordinal",
+        rows::MESSAGE_CALL_COLUMNS,
     );
     let found = query_with(sql, &binds).fetch_all(&mut *conn).await?;
     let mut calls: HashMap<u64, Vec<ToolCall>> = HashMap::new();
     for row in &found {
-        let call = rows::tool_call(row)?;
-        // A toolset tool is named `toolset__tool`; the row keeps the name only.
-        let toolset = (call.runs_on == RunsOn::Toolset)
-            .then(|| split_toolset_tool(&call.name).map(|(toolset, _)| toolset.to_owned()))
-            .flatten();
-        let mut made =
-            ToolCall::new(call.tool_call_id, call.name, call.arguments).runs_on(call.runs_on);
-        if let Some(toolset) = toolset {
-            made = made.toolset(toolset);
-        }
-        made.account_owner = call.account_owner;
-        made.target = call.target;
-        if let Some(account) = call.account {
-            made = made.account(account);
-        }
-        calls.entry(call.message_seq).or_default().push(made);
+        calls
+            .entry(row.try_get("message_seq")?)
+            .or_default()
+            .push(rows::message_call(row)?);
     }
     for message in &mut messages {
         if let Some(made) = calls.remove(&message.seq) {
@@ -611,7 +702,8 @@ pub(super) async fn delegated_questions(
 pub(super) async fn question_candidates(
     store: &MysqlStore,
     query: &stonetread_core::store::QuestionSearch,
-) -> Res<stonetread_core::store::QuestionBatch> {
+    known: &std::collections::BTreeMap<String, (stonetread_core::ThreadId, u64)>,
+) -> Res<(stonetread_core::store::QuestionBatch, Vec<String>)> {
     let mut sql = sqlx::QueryBuilder::<sqlx::MySql>::new(format!(
         "SELECT {QUESTION_COLUMNS}, p.scope_key AS parent_key FROM st_questions q \
          JOIN st_execution_scopes t ON t.id=q.scope_id \
@@ -687,8 +779,12 @@ pub(super) async fn question_candidates(
             Ok((row.try_get("id")?, q))
         })
         .collect::<Res<Vec<_>>>()?;
-    let teams = super::team::active_roots(store, crate::checks::question_roots(&items)).await?;
-    Ok(stonetread_core::store::QuestionBatch { items, teams })
+    let mut batch = stonetread_core::store::QuestionBatch {
+        items,
+        ..Default::default()
+    };
+    let unchanged = super::team::active_roots(store, known, &mut batch).await?;
+    Ok((batch, unchanged))
 }
 
 /// RD3: in the order they were made.

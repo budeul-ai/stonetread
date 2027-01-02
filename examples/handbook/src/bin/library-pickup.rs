@@ -90,28 +90,28 @@ async fn main() -> anyhow::Result<()> {
     }
     first.answer(&thread, decisions, &staff).await?;
     ensure!(batch.wait().await?.status == TaskStatus::Completed);
-    let calls = batch.tool_outcomes(&staff).await?;
-    let declined = calls
-        .iter()
-        .find(|c| c.status == ToolCallStatus::Rejected)
-        .context("expected refusal")?;
-    ensure!(batch.tool_result(&staff, declined).await?.is_none());
-    let approved = calls
-        .iter()
-        .find(|c| c.status == ToolCallStatus::Succeeded)
+    // Rejections stay in the same list and cannot supply a receipt.
+    let calls = batch.tool_results(&staff).await?;
+    ensure!(calls.len() == 2);
+    ensure!(
+        calls
+            .iter()
+            .any(|(c, proof)| c.status == ToolCallStatus::Rejected && proof.is_none())
+    );
+    let (approved, result) = calls
+        .into_iter()
+        .find(|(c, _)| c.status == ToolCallStatus::Succeeded)
         .context("expected receipt")?;
     ensure!(approved.effect == ToolEffect::ExternalChange && approved.tool == "stage_copy");
-    let receipt = batch
-        .tool_result(&staff, approved)
-        .await?
-        .context("receipt missing")?;
+    let receipt = result.context("receipt missing")?;
+    ensure!(receipt.requested_by.as_ref() == Some(&staff));
     ensure!(receipt.approved_by.as_ref() == Some(&staff));
     ensure!(
         receipt
             .reference
             .result_run_id
             .as_ref()
-            .is_some_and(|id| *id != approved.run_id)
+            .is_some_and(|id| *id != approved.run.run_id)
     );
     // Keep only the pointer. Renewal of access remains the library's decision.
     let saved = serde_json::to_string(&receipt.reference)?;
@@ -159,8 +159,10 @@ async fn main() -> anyhow::Result<()> {
         .remove(0);
     next.wait().await?;
     let barcode = scan
-        .tool_result(&id, Some(&staff))
+        .tool_results(&staff)
         .await?
+        .into_iter()
+        .find_map(|(call, proof)| (call.tool_call_id == id).then_some(proof).flatten())
         .context("scan missing")?;
     ensure!(barcode.call.runs_on == RunsOn::Client && barcode.reference.result_run_id.is_none());
     let links = scan.relations().await?;

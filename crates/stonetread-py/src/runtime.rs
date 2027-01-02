@@ -151,6 +151,15 @@ pub(crate) fn handle_to_py(py: Python<'_>, handle: RunHandle) -> PyResult<Bound<
     Ok(Bound::new(py, PyRunHandle { handle })?.into_any())
 }
 
+fn progress_to_py(py: Python<'_>, progress: stonetread::RunProgress) -> PyResult<Bound<'_, PyAny>> {
+    Record::new(py)
+        .set("origin", convert::run_ref_to_py(py, &progress.origin)?)?
+        .set("agent", progress.agent.as_str())?
+        .set("current", handle_to_py(py, progress.current)?)?
+        .set("usage", convert::usage_to_py(py, &progress.usage)?)?
+        .build("RunProgress")
+}
+
 fn handles_to_py(py: Python<'_>, handles: Vec<RunHandle>) -> PyResult<Bound<'_, PyAny>> {
     let list = PyList::empty(py);
     for handle in handles {
@@ -221,14 +230,7 @@ impl PyRunHandle {
         errors::coroutine(
             py,
             async move { Ok(handle.progress(&by).await?) },
-            |py, progress| {
-                Record::new(py)
-                    .set("origin", convert::run_ref_to_py(py, &progress.origin)?)?
-                    .set("agent", progress.agent.as_str())?
-                    .set("current", handle_to_py(py, progress.current)?)?
-                    .set("usage", convert::usage_to_py(py, &progress.usage)?)?
-                    .build("RunProgress")
-            },
+            progress_to_py,
         )
     }
 
@@ -321,6 +323,22 @@ impl PyRunHandle {
                 Some(meta) => crate::results::call_to_py(py, &meta),
                 None => Ok(py.None().into_bound(py)),
             },
+        )
+    }
+
+    /// Authorized calls in this request and its continuations. Results stay private.
+    #[pyo3(signature = (*, by))]
+    fn tool_results<'py>(
+        &self,
+        py: Python<'py>,
+        by: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let handle = self.handle.clone();
+        let by = author(by, "by")?;
+        errors::coroutine(
+            py,
+            async move { Ok(handle.tool_results(&by).await?) },
+            crate::results::results_to_py,
         )
     }
 
@@ -1619,7 +1637,15 @@ impl NativeRuntime {
                     py,
                     (0..page.items.len()).map(|i| page.cursor_after(i)),
                 )?;
+                let contexts = PyList::empty(py);
+                for (card, original) in items.iter().zip(&page.items) {
+                    if let Some(context) = page.task_context(original) {
+                        contexts
+                            .append((card, crate::tasks::PyQuestionTaskContext(context.clone())))?;
+                    }
+                }
                 Record::new(py)
+                    .set("_contexts", contexts.to_tuple())?
                     .set("items", items.to_tuple())?
                     .set("_cursors", cursors)?
                     .set("next", page.next.as_deref())?
@@ -1663,6 +1689,47 @@ impl NativeRuntime {
                 Some(inner) => crate::tasks::handle_to_py(py, inner),
                 None => Ok(py.None().into_bound(py)),
             },
+        )
+    }
+
+    fn open_task<'py>(
+        &self,
+        py: Python<'py>,
+        thread: &str,
+        task_id: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let thread = thread_id(thread);
+        let runtime = self.rt(py)?;
+        errors::awaitable(
+            py,
+            async move { Ok(runtime.open_task(&thread, &task_id).await?) },
+            |py, (handle, snapshot)| {
+                Ok((
+                    crate::tasks::handle_to_py(py, handle)?,
+                    crate::tasks::snapshot_to_py(py, snapshot)?,
+                )
+                    .into_pyobject(py)?
+                    .into_any())
+            },
+        )
+    }
+
+    fn tasks_for_requests<'py>(
+        &self,
+        py: Python<'py>,
+        thread: &str,
+        request_ids: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let thread = thread_id(thread);
+        let keys = convert::strings(request_ids, "request_ids")?;
+        let runtime = self.rt(py)?;
+        errors::awaitable(
+            py,
+            async move {
+                let ids = keys.iter().map(String::as_str).collect::<Vec<_>>();
+                Ok(runtime.tasks_for_requests(&thread, &ids).await?)
+            },
+            crate::tasks::snapshots_to_py,
         )
     }
 
@@ -1743,12 +1810,14 @@ impl NativeRuntime {
         py: Python<'py>,
         thread: &str,
         by: &Bound<'py, PyAny>,
+        task_id: Option<String>,
     ) -> PyResult<Opening<'py, TaskSubscription>> {
         TaskSubscription::open(
             py,
             self.facade.clone(),
             thread_id(thread),
             author(by, "by")?,
+            task_id,
         )
     }
 
@@ -1952,6 +2021,30 @@ impl NativeRuntime {
         )
     }
 
+    fn run_progress<'py>(
+        &self,
+        py: Python<'py>,
+        requests: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let mut pairs = Vec::new();
+        for request in requests.try_iter()? {
+            let (run, by) = request?.extract::<(Bound<'_, PyAny>, Bound<'_, PyAny>)>()?;
+            pairs.push((convert::run_ref_from_py(&run)?, author(&by, "by")?));
+        }
+        let runtime = self.rt(py)?;
+        errors::awaitable(
+            py,
+            async move { Ok(runtime.run_progress(&pairs).await?) },
+            |py, states| {
+                let list = PyList::empty(py);
+                for state in states {
+                    list.append(state.map(|p| progress_to_py(py, p)).transpose()?)?;
+                }
+                Ok(list.into_any())
+            },
+        )
+    }
+
     fn run_handle<'py>(
         &self,
         py: Python<'py>,
@@ -2098,6 +2191,34 @@ impl NativeRuntime {
                     .set("observers_untried", state.observers_untried)?
                     .set("subagents_pending", state.subagents_pending)?
                     .build("ThreadActivity")
+            },
+        )
+    }
+
+    fn public_messages<'py>(
+        &self,
+        py: Python<'py>,
+        keys: Vec<(String, String)>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let pairs = keys
+            .into_iter()
+            .map(|(thread, message)| (thread.into(), message.into()))
+            .collect::<Vec<_>>();
+        let runtime = self.rt(py)?;
+        errors::awaitable(
+            py,
+            async move { Ok(runtime.public_messages(&pairs).await?) },
+            |py, messages| {
+                let list = PyList::empty(py);
+                for message in messages {
+                    list.append(
+                        message
+                            .as_ref()
+                            .map(|m| convert::stored_message_to_py(py, m))
+                            .transpose()?,
+                    )?;
+                }
+                Ok(list.into_any())
             },
         )
     }

@@ -19,25 +19,44 @@ fn team_row((root, thread, version, active, Json(state)): Row) -> TeamRecord {
     }
 }
 
-pub(super) async fn active_roots(store: &MysqlStore, roots: Vec<&str>) -> Res<Vec<TeamRecord>> {
+pub(super) async fn active_roots(
+    store: &MysqlStore,
+    known: &std::collections::BTreeMap<String, (ThreadId, u64)>,
+    batch: &mut stonetread_core::store::QuestionBatch,
+) -> Res<Vec<String>> {
+    let roots = crate::checks::question_roots(&batch.items);
+    let mut unchanged = Vec::new();
     if roots.is_empty() {
-        return Ok(Vec::new());
+        return Ok(unchanged);
     }
-    let sql = format!(
-        "SELECT CONVERT(root_key USING utf8mb4), CONVERT(thread_key USING utf8mb4), \
-        revision, active, state FROM st_agent_teams WHERE active=1 AND root_key IN ({})",
-        super::tx::marks(roots.len())
-    );
-    let mut query = sqlx::query_as::<_, Row>(sqlx::AssertSqlSafe(sql));
-    for root in super::tx::padded(roots) {
-        query = query.bind(root);
-    }
-    Ok(query
-        .fetch_all(&store.pool)
-        .await?
+    // Probe exactly the roots on this page. Compare the thread and revision
+    // while reading the active row, so a change returns the new state in
+    // this same statement. Missing rows must never confirm a cached team.
+    let keys: Vec<_> = roots
         .into_iter()
-        .map(team_row)
-        .collect())
+        .map(|root| (root, known.get(root)))
+        .collect();
+    let found: Vec<(String, String, u64, Option<Json<serde_json::Value>>)> = sqlx::query_as(
+        "SELECT CONVERT(t.root_key USING utf8mb4), CONVERT(t.thread_key USING utf8mb4),
+             t.revision, IF(t.revision=k.rev AND t.thread_key=k.room, NULL, t.state)
+             FROM JSON_TABLE(?, '$[*]' COLUMNS (
+                root_id VARBINARY(128) PATH '$[0]', room VARBINARY(128) PATH '$[1][0]',
+                rev BIGINT UNSIGNED PATH '$[1][1]')) AS k
+             STRAIGHT_JOIN st_agent_teams t ON t.root_key=k.root_id WHERE t.active=1",
+    )
+    .bind(Json(keys))
+    .fetch_all(&store.pool)
+    .await?;
+    for (root, thread, version, state) in found {
+        if let Some(state) = state {
+            batch
+                .teams
+                .push(team_row((root, thread, version, true, state)));
+        } else {
+            unchanged.push(root);
+        }
+    }
+    Ok(unchanged)
 }
 
 impl TeamStore for MysqlStore {
@@ -52,6 +71,30 @@ impl TeamStore for MysqlStore {
             .await
             .map_err(store_failed)?
             .map(team_row))
+        })
+    }
+
+    fn teams_by_root<'a>(&'a self, roots: &'a [String]) -> StoreFuture<'a, Vec<TeamRecord>> {
+        Box::pin(async move {
+            if roots.is_empty() {
+                return Ok(Vec::new());
+            }
+            let sql = format!(
+                "SELECT CONVERT(root_key USING utf8mb4), CONVERT(thread_key USING utf8mb4), \
+                 revision, active, state FROM st_agent_teams WHERE root_key IN ({})",
+                super::tx::text_members(roots.len())
+            );
+            let mut query = sqlx::query_as::<_, Row>(sqlx::AssertSqlSafe(sql));
+            for key in super::tx::text_parameters(roots.to_vec()) {
+                query = query.bind(key);
+            }
+            Ok(query
+                .fetch_all(&self.pool)
+                .await
+                .map_err(store_failed)?
+                .into_iter()
+                .map(team_row)
+                .collect())
         })
     }
 

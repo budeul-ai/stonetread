@@ -16,7 +16,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import KW_ONLY, dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, NotRequired, TypedDict
 
-from ._native import FileRef, MessageCursor
+from ._native import FileRef, MessageCursor, QuestionTaskContext
 
 if TYPE_CHECKING:
     from ._errors import StoneTreadError
@@ -75,6 +75,7 @@ __all__ = [
     "TaskDecision",
     "TaskInputObservation",
     "TaskInputReceipt",
+    "TaskMember",
     "TaskNode",
     "TaskObservation",
     "TaskOrigin",
@@ -576,11 +577,24 @@ class TaskSnapshot:
 
 
 @dataclass(frozen=True, slots=True)
+class TaskMember:
+    """Identity and final status, without another task's private result."""
+
+    id: str
+    agent: str
+    agent_instance: str | None
+    status: TaskStatus
+
+
+@dataclass(frozen=True, slots=True)
 class FinishedTask:
     """A settled root. Deduplicate effects by thread and task.id."""
 
     thread: str
     task: TaskSnapshot
+    origin: TaskOrigin | None = None
+    context_agents: tuple[str, ...] = ()
+    descendants: tuple[TaskMember, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -804,6 +818,13 @@ class QuestionPage:
     items: tuple[PendingQuestion, ...]
     next: str | None
     _cursors: tuple[str, ...] = field(repr=False)
+    _contexts: tuple[tuple[PendingQuestion, QuestionTaskContext], ...] = field(
+        default=(), repr=False, compare=False,
+    )
+
+    def task_context(self, question: PendingQuestion) -> QuestionTaskContext | None:
+        """Host-only context of an original card on this page. Never authorizes a reply."""
+        return next((context for item, context in self._contexts if item is question), None)
 
     def cursor_after(self, index: int) -> str | None:
         """Resume after an item when only part of this page was consumed."""
@@ -950,6 +971,8 @@ class FinishedRun:
     root_run_id: str | None = None
     subagent_parent: SubagentParent | None = None
     attachments: tuple[FileRef, ...] = ()
+    request: RunRef | None = None
+    task_roots: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

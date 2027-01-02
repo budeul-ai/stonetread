@@ -66,7 +66,7 @@ impl std::fmt::Debug for StoreReads {
 }
 
 impl StoreReads {
-    stonetread_core::forward_store_methods!((pub store); run_records, run_history, grant_lookup);
+    stonetread_core::forward_store_methods!((pub store); run_records, run_history, progress_rows, grant_lookup);
     stonetread_core::forward_store_methods!((pub(crate) store); execution_context, journal_reads, event_pages);
 
     pub(crate) fn new(store: Arc<dyn Store>) -> Self {

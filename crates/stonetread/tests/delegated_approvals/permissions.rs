@@ -154,14 +154,13 @@ async fn view_before_answer(app: App) {
     let q = app.question(&task).await;
     let auditor = Author::user("auditor");
     let outsider = Author::user("outsider");
-    assert_eq!(
-        rt.questions_for(&auditor)
-            .thread(&app.thread)
-            .await
-            .unwrap()
-            .items,
-        std::slice::from_ref(&q)
-    );
+    let audit = rt
+        .questions_for(&auditor)
+        .thread(&app.thread)
+        .await
+        .unwrap();
+    assert_eq!(audit.items, std::slice::from_ref(&q));
+    assert!(audit.task_context(&q).is_none());
     assert_eq!(
         rt.questions_for(&outsider)
             .thread(&app.thread)
@@ -238,6 +237,9 @@ async fn account_owner_gets_only_the_question(app: App) {
     let q = &questions[0];
     assert_eq!(q.account_owner.as_ref(), Some(&owner));
     assert_eq!(q.requested_by.as_ref(), Some(&app.user));
+    let page = rt.questions_for(&owner).await.unwrap();
+    assert_eq!(page.items, questions);
+    assert!(page.task_context(q).is_none());
     assert_eq!(app.questions(&rt).await, []);
     assert_eq!(
         agui::snapshot(&rt, &app.thread)

@@ -333,6 +333,8 @@ async def test_view_before_answer() -> None:
         with pytest.raises(InvalidArgumentError):
             await rt.questions_for("user:audit")
         [q] = questions
+        audit = await rt.questions_for("user:audit", thread="t")
+        assert audit.items == (q,) and audit.task_context(audit.items[0]) is None
         for viewer in ["user:other", "user:error", "user:invalid"]:
             assert (await rt.questions_for(viewer, thread="t")).items == ()
         assert (await rt.questions_for(OWNER, thread="t")).items == (q,) and not decisions
@@ -577,6 +579,7 @@ async def user_inbox(store: MemoryStore | MysqlStore) -> None:
         assert (await rt.questions_for(OWNER, agent_instance="south")).items == (private,)
         page = await rt.questions_for(OWNER, limit=2)
         assert page.items == (public, private)
+        assert all(page.task_context(q) is None for q in page.items)
         assert page.items[0].run_ref != page.items[1].run_ref
         assert page.next and page.next == page.cursor_after(1)
         assert page.cursor_after(-1) is None and page.cursor_after(2) is None
@@ -592,6 +595,12 @@ async def user_inbox(store: MemoryStore | MysqlStore) -> None:
         more = await rt.questions_for(Author(OWNER), after=page.next)
         assert more.items == (action,) and more.next is None
         q = more.items[0]
+        source = more.task_context(q)
+        assert source and source.root_id == task.id and source.root_request_id == "notice"
+        assert source.context_agents == ("desk",)
+        assert more.task_context(replace(q, run_id="wrong")) is None
+        assert more.task_context(private) is None
+        assert "notice" not in repr(source)
         assert q.agent_instance == "north" and q.created_at is not None
         for _ in range(2):
             await rt.run_handle(q.run_ref).answer_once([Answer.approve(q.id)], by=OWNER, request_id="approve")

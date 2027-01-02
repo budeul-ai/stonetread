@@ -75,6 +75,11 @@ Rust prelude는 `AgentStore`, `AgentSource`, `Store` trait과 `WorkerSettings`, 
 | 여러 작업의 종료 상태 확인 | `wait_tasks(&thread, [&a, &b], &user)` | `wait_tasks(thread, [a, b], by=user)` |
 | 모두 성공한 뒤 다음 질문 접수 | `run(request.wait_for([&a, &b]))` | `run(thread, key, messages=[message], requested_by=user, wait_for=[a, b])` |
 | 기존 작업 열기 | `task_handle(&thread, task_id)` | `task_handle(thread, task_id)` |
+| 작업 핸들과 검증에 사용한 스냅샷을 한 번에 열기 | `open_task(&thread, task_id)` | `open_task(thread, task_id)` |
+| 원 요청별 Root와 하위 작업만 조회 | `tasks_for_requests(&thread, &["a", "b"])` | `tasks_for_requests(thread, ["a", "b"])` |
+| 한 Root의 전체 작업 조회 | `task.family(&by)` | `task.family(by=by)` |
+| 특정 작업의 변경 구독 | `watch_task(&thread, task_id, &by)` | `watch_tasks(thread, by=by, task_id=task_id)` |
+| 필요한 실행만 진행 조회 | `run_progress(&[(run_ref, by)])` | `run_progress([(run_ref, by)])` |
 | 원 요청 ID로 최초 작업만 조회 | `task_for_request(&thread, request_id, &by)` | `task_for_request(thread, request_id, by)` |
 | 진행 중인 작업에 지시 추가 | `task.steer(&user, message_id, text)` | `task.steer(text, by=user, message_id=message_id)` |
 | 같은 사용자의 대화 전체에서 요청 ID를 확인하고 지시 추가 | `task.steer_once(&user, request_id, text)` | `task.steer_once(text, by=user, request_id=request_id)` |
@@ -103,6 +108,12 @@ Rust prelude는 `AgentStore`, `AgentSource`, `Store` trait과 `WorkerSettings`, 
 독립 Task에서 질문이 열리면 상태가 `waiting_input`이 된다. `task.wait()`는 종료를 기다린다. 승인 화면을 띄우려면 `wait_for_questions`나 `questions_for`를 사용한다. `request.refuse_questions(true)`로 질문을 막을 수 있다. `.reuse_thread_grants(true)`로 원래 대화의 허용을 재사용할 수 있다. Python은 `start_task`에서 같은 이름의 키워드 인자를 받는다. 두 옵션의 기본값은 `false`다. [위임 승인](delegated-approvals.md)
 
 독립 Task별 전체 기한은 [Task의 전체 기한과 실행 시간](collaboration.md#time-limits)에서 정한다. Rust는 `request.task_timeout(Duration::from_hours(2))`, Python은 `task_timeout=7200`으로 2시간을 지정한다. 같은 요청을 재전송할 때도 최초 옵션을 유지한다.
+
+[고객지원 예제](../../examples/deskhand/examples/ticket_status.rs)는 같은 대화에서 선택한 요청에 해당하는 작업만 읽는다. `tasks_for_requests`에는 Task ID가 아닌 최초 접수 키를 준다. 없는 요청은 제외하고 중복 키를 한 번만 처리한다. 완료·취소된 작업도 포함하므로 반환 전 소유자와 공개 범위를 확인한다. `open_task`의 스냅샷은 조회 당시 값이며 이후 상태는 핸들에서 다시 확인한다. 특정 Task만 구독할 때도 파일 접근을 전달마다 검사한다.
+
+`run_progress`는 인증한 요청자와 실행 범위가 일치하는 경우에만 입력 위치에 진행 정보를 돌려준다. 없는 실행과 타인 실행은 해당 위치가 비어 있고, 대화가 삭제되면 오류를 반환한다. 병합과 승인 재개는 단건 조회와 동일한 규칙으로 원 요청을 따른다.
+
+`FinishedRun.request`는 일반 실행의 최초 요청을 가리키며, `task_roots`에는 그 요청의 현재 턴까지 실제 접수된 독립 업무 ID가 담긴다. `FinishedTask.origin`은 모델이 시작한 업무의 출처이고, `context_agents`는 이 Root가 실제로 받은 보고에 참여한 역할을 포함한다. `descendants`는 해당 Root의 자식과 후속 작업의 식별자와 상태로 한정한다. 통지는 재전달될 수 있어 앱이 원 요청별로 게시를 중복 제거하고 현재 권한을 확인한다.
 
 ### 외부 메시지 재전송
 

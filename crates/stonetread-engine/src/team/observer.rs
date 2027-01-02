@@ -22,6 +22,27 @@ pub struct FinishedTask {
     pub thread: ThreadId,
     /// Root snapshot. Use its ID with the thread to deduplicate host effects.
     pub task: TaskSnapshot,
+    /// Verified link to the launching run. No link for an explicit submission
+    /// or a launch whose original conversation was deleted.
+    pub origin: Option<Box<super::TaskOrigin>>,
+    /// Delegating ancestors and reports actually read by the root.
+    pub context_agents: Vec<stonetread_core::AgentKey>,
+    /// All descendants of this root only. No private instructions or text.
+    pub descendants: Vec<TaskMember>,
+}
+
+/// One descendant at tree settlement. A follow-up has its own task ID.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct TaskMember {
+    /// Task ID, unique within the tree.
+    pub id: String,
+    /// Agent selected by the scheduler.
+    pub agent: String,
+    /// Host-bound recipient, if any.
+    pub agent_instance: Option<stonetread_core::AgentInstanceId>,
+    /// Terminal state.
+    pub status: TaskStatus,
 }
 
 /// A root or descendant blocked on input when the worker read it. An answer
@@ -112,9 +133,33 @@ pub(super) async fn finished(inner: &Inner, row: &TeamRecord, team: &Team) -> Re
         let (Some(lease), Some((_, handler))) = (lease, handler) else {
             continue;
         };
+        let mut origin = team.origin.clone();
+        if let Some(link) = &origin
+            && let Err(e) = link.check_link(inner, &team.by, &row.root).await
+        {
+            match e.code() {
+                stonetread_core::ErrorCode::ThreadDeleted
+                | stonetread_core::ErrorCode::RunNotFound => origin = None,
+                _ => return Err(e),
+            }
+        }
         let notice = FinishedTask {
             thread: row.thread.clone(),
             task: team.job(&row.root)?.view.clone(),
+            origin: origin.map(Box::new),
+            context_agents: team.context_agents(&row.root)?,
+            descendants: team
+                .jobs
+                .values()
+                .map(|j| &j.view)
+                .filter(|v| v.id != row.root)
+                .map(|v| TaskMember {
+                    id: v.id.clone(),
+                    agent: v.agent.clone(),
+                    agent_instance: v.agent_instance.clone(),
+                    status: v.status,
+                })
+                .collect(),
         };
         let success = notify(handler.as_ref(), TaskNotice::Finished(notice)).await;
         let gave_up = mutate(inner, &row.root, None, None, |_, team, now| {

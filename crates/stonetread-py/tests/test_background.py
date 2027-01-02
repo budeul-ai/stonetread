@@ -8,7 +8,7 @@ import pytest
 
 from stonetread import (
     Agent, AgentCatalog, AgentResources, AgentSpec, Answer, Collaboration, MemoryStore, Message, Runtime,
-    RunHandle, RunStart, Skill, WorkerSettings, agui, tool,
+    FinishedRun, FinishedTask, RunHandle, RunStart, Skill, WorkerSettings, agui, tool,
 )
 from stonetread.definition import AgentLayer, AgentSpecError
 from stonetread.errors import InvalidArgumentError, RunNotFoundError
@@ -342,6 +342,16 @@ async def test_continuation_preserves_origin_and_publication_identity() -> None:
 @pytest.mark.asyncio
 async def test_authorized_threadless_task_and_subscription() -> None:
     received: list[tuple[str, str | None]] = []
+    runs: asyncio.Queue[FinishedRun] = asyncio.Queue()
+    settled: asyncio.Queue[FinishedTask] = asyncio.Queue()
+
+    async def finished(runtime: Runtime, result: FinishedRun) -> None:
+        if result.agent == "desk":
+            await runs.put(result)
+
+    async def ready(runtime: Runtime, event: FinishedTask) -> None:
+        await settled.put(event)
+
     with pytest.raises(InvalidArgumentError):
         await Runtime(store=MemoryStore(), agents=fixed(), model_providers=[ScriptedProvider()],
                       allow_threadless_tasks=True).start()
@@ -368,6 +378,7 @@ async def test_authorized_threadless_task_and_subscription() -> None:
         store=MemoryStore(), model_providers=[model],
         agents=[Agent("desk", model="scripted:desk", background_agent="research"), *fixed()],
         agent_policy=check, background_task_policy=authorize, allow_threadless_tasks=True,
+        observers={"finish": finished}, task_observers={"ready": ready},
     ) as rt:
         run = await rt.run(
             agent="desk", threadless=True, requested_by="sam", run_id="visit", agent_instance="desk-east",
@@ -382,6 +393,10 @@ async def test_authorized_threadless_task_and_subscription() -> None:
         assert ("desk", "desk-east") in received and ("research", "research-east") in received
         origin = await root.origin(by="sam")
         assert origin and origin.request == run.run_ref and origin.agent_instance == "desk-east"
+        event = await settled.get()
+        assert event.origin == origin and event.task == snapshot and not event.descendants
+        turn = await runs.get()
+        assert turn.request == run.run_ref and turn.task_roots == (root.id,)
         events = [item async for item in agui.subscribe_run_text(rt, run.run_ref, by="sam")]
         assert "".join(item.delta or "" for item in events) == "Accepted"
         end = events[-2].cursor

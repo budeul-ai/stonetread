@@ -157,10 +157,10 @@ pub use runtime::Runtime;
 pub use signal::shutdown_signal;
 pub use stonetread_core::{CallOrigin, Collaboration, RunKind, RunUsage, TaskUsage, ThreadUsage};
 pub use stonetread_engine::{
-    ExecutionLimits, FinishedTask, QuestionPage, QuestionsFor, RetryAccess, RunRelations,
-    RunToolOutcome, TaskHandle, TaskRequest, TaskSnapshot, TaskStatus, TokenCounter, ToolDispatch,
-    ToolInvocationSnapshot, ToolOutcomeReason, ToolResultRef, VerifiedToolResult, WaitingTask,
-    WorkerSettings, WorkerStatus,
+    ExecutionLimits, FinishedTask, QuestionPage, QuestionTaskContext, QuestionsFor, RetryAccess,
+    RunRelations, RunToolOutcome, TaskHandle, TaskRequest, TaskSnapshot, TaskStatus, TokenCounter,
+    ToolDispatch, ToolInvocationSnapshot, ToolOutcomeReason, ToolResultRef, VerifiedToolResult,
+    WaitingTask, WorkerSettings, WorkerStatus,
 };
 pub use subagent::SubagentRun;
 
@@ -174,7 +174,7 @@ pub mod task {
     pub use stonetread_engine::{BackgroundAction, BackgroundDecision, BackgroundRequest};
     pub use stonetread_engine::{
         TaskEvent, TaskInputKey, TaskInputObservation, TaskInputReceipt, TaskInputStatus,
-        TaskOrigin, TaskToolOutcome,
+        TaskMember, TaskOrigin, TaskToolOutcome,
     };
 }
 

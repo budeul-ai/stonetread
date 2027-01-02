@@ -38,6 +38,11 @@ impl TaskObserver for Publish {
             }
             let by = Author::user("sam");
             let admitted = runtime.task_handle(&event.thread, &event.task.id).await?;
+            assert_eq!(
+                event.origin.as_deref(),
+                admitted.origin(&by).await?.as_ref()
+            );
+            assert_eq!(event.context_agents, admitted.context_agents(&by).await?);
             if admitted.origin(&by).await?.is_none() {
                 return Ok(());
             }
@@ -207,6 +212,52 @@ async fn ambiguous(store: Arc<dyn Store>) -> Result<()> {
     Ok(())
 }
 
+struct RunLinks(UnboundedSender<stonetread::FinishedRun>);
+
+impl stonetread::RunObserver for RunLinks {
+    fn run_finished<'a>(
+        &'a self,
+        _: &'a Runtime,
+        run: &'a stonetread::FinishedRun,
+    ) -> BoxFuture<'a, Result<(), ObserverError>> {
+        Box::pin(async move {
+            if run.agent == "desk" && !run.task_roots.is_empty() {
+                let _ = self.0.send(run.clone());
+            }
+            Ok(())
+        })
+    }
+}
+
+async fn request_consent(
+    first: &Runtime,
+    source: &ThreadId,
+    room: &ThreadId,
+    by: &Author,
+) -> Result<(stonetread::RunHandle, stonetread::RunHandle)> {
+    first
+        .append(
+            room,
+            [Message::user("Look up a book").id("shown").author(by)],
+        )
+        .await?;
+    let request = first
+        .run(
+            RunRequest::new(source, "desk")
+                .requested_by(by)
+                .message(Message::user("Search the index").id("input").author(by)),
+        )
+        .await?;
+    let Outcome::Interrupted(questions) = request.wait().await?.outcome else {
+        anyhow::bail!("foreground consent")
+    };
+    let turn = request
+        .answer([Answer::approve(&questions[0].id)], by)
+        .await?;
+    assert_eq!(turn.wait().await?.text(), "Checking.");
+    Ok((request, turn))
+}
+
 async fn origins(store: Arc<dyn Store>, peer: Arc<dyn Store>) -> Result<()> {
     ambiguous(store.clone()).await?;
     let model = script();
@@ -217,29 +268,12 @@ async fn origins(store: Arc<dyn Store>, peer: Arc<dyn Store>) -> Result<()> {
     };
     let (source, room) = (ThreadId::generate(), ThreadId::generate());
     let by = Author::user("sam");
+    let (links, mut deliveries) = unbounded_channel();
     let first = open(store, &model, room.clone(), observer.clone())?
+        .observer("links", RunLinks(links))
         .build()
         .await?;
-    first
-        .append(
-            &room,
-            [Message::user("Look up a book").id("shown").author(&by)],
-        )
-        .await?;
-    let request = first
-        .run(
-            RunRequest::new(&source, "desk")
-                .requested_by(&by)
-                .message(Message::user("Search the index").id("input").author(&by)),
-        )
-        .await?;
-    let Outcome::Interrupted(questions) = request.wait().await?.outcome else {
-        anyhow::bail!("foreground consent")
-    };
-    let turn = request
-        .answer([Answer::approve(&questions[0].id)], &by)
-        .await?;
-    assert_eq!(turn.wait().await?.text(), "Checking.");
+    let (request, turn) = request_consent(&first, &source, &room, &by).await?;
     let admitted = request
         .launched_tasks(&room, &by)
         .await?
@@ -250,6 +284,10 @@ async fn origins(store: Arc<dyn Store>, peer: Arc<dyn Store>) -> Result<()> {
         .await?
         .context("task consent")?;
     let origin = admitted.origin(&by).await?.context("origin")?;
+    let event = deliveries.recv().await.context("observed launch")?;
+    assert_eq!(event.run_id, turn.run_id);
+    assert_eq!(event.request, Some(request.run_ref()));
+    assert_eq!(event.task_roots, [admitted.id()]);
     assert_eq!(origin.run, turn.run_ref());
     assert_eq!(origin.request, request.run_ref());
     let input = origin.source.as_ref().context("exact input")?;

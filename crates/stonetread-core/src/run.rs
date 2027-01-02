@@ -644,6 +644,12 @@ impl RunSummaryQuery {
 /// What an observer is given (api.md "앱이 끼어드는 자리").
 #[derive(Debug, Clone, PartialEq)]
 pub struct FinishedRun {
+    /// First run in the request's blocking continuation chain. Absent
+    /// for private task turns, synchronous delegates and unowned runs.
+    pub request: Option<crate::RunRef>,
+    /// Committed background root IDs launched by this request through this
+    /// turn. These identify work, not access to the target conversations.
+    pub task_roots: Vec<String>,
     /// The run.
     pub run_id: RunId,
     /// The thread.
@@ -683,6 +689,8 @@ impl FinishedRun {
         messages: Vec<Message>,
     ) -> Self {
         Self {
+            request: None,
+            task_roots: Vec::new(),
             run_id,
             scope,
             agent,

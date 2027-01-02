@@ -70,6 +70,28 @@ fn script(paused: &Pause) -> ScriptedProvider {
         )
 }
 
+async fn selected(
+    observer: &Runtime,
+    thread: &ThreadId,
+    child: &TaskSnapshot,
+    sam: &Author,
+    pat: &Author,
+    expected: &[TaskSnapshot],
+) -> stonetread::TaskHandle {
+    let picked = observer
+        .tasks_for_requests(thread, &["absent", "one", "one"])
+        .await
+        .unwrap();
+    assert_eq!(picked, expected);
+
+    let (handle, snapshot) = observer.open_task(thread, &child.id).await.unwrap();
+    assert_eq!(&snapshot, child);
+    assert_eq!(handle.family(sam).await.unwrap(), expected);
+    assert!(handle.family(pat).await.is_err());
+    assert!(observer.open_task(thread, "absent").await.is_err());
+    handle
+}
+
 async fn changes(first: impl stonetread::IntoStore, second: impl stonetread::IntoStore) {
     let paused = Pause::new();
     let model = script(&paused);
@@ -92,14 +114,8 @@ async fn changes(first: impl stonetread::IntoStore, second: impl stonetread::Int
         .unwrap();
 
     // Both initial reads happened at registration, before the first task.
-    assert_eq!(
-        mine.next().await.unwrap().unwrap(),
-        Vec::<TaskSnapshot>::new()
-    );
-    assert_eq!(
-        theirs.next().await.unwrap().unwrap(),
-        Vec::<TaskSnapshot>::new()
-    );
+    assert_eq!(mine.next().await.unwrap().unwrap().len(), 0);
+    assert_eq!(theirs.next().await.unwrap().unwrap().len(), 0);
     paused.entered().await;
     loop {
         let rows = mine.next().await.unwrap().unwrap();
@@ -125,21 +141,39 @@ async fn changes(first: impl stonetread::IntoStore, second: impl stonetread::Int
     assert_eq!(task.wait().await.unwrap().status, TaskStatus::Completed);
     let expected = publisher.tasks(&thread).await.unwrap();
     while mine.next().await.unwrap().unwrap() != expected {}
+    let child = expected.iter().find(|t| t.parent_id.is_some()).unwrap();
+    let handle = selected(&observer, &thread, child, &sam, &pat, &expected).await;
+    let mut single = observer.watch_task(&thread, &child.id, &sam).await.unwrap();
+    assert_eq!(
+        single.next().await.unwrap().unwrap().as_slice(),
+        std::slice::from_ref(child)
+    );
     let mut resumed = observer.watch_tasks(&thread, &sam).await.unwrap();
     assert_eq!(resumed.next().await.unwrap().unwrap(), expected);
     let mut empty = observer.watch_tasks(&thread, &pat).await.unwrap();
-    assert_eq!(
-        empty.next().await.unwrap().unwrap(),
-        Vec::<TaskSnapshot>::new()
-    );
+    assert_eq!(empty.next().await.unwrap().unwrap().len(), 0);
     assert!(
         timeout(Duration::from_millis(60), mine.next())
             .await
             .is_err()
     );
 
+    // Registration already captured text without attachments. Deletion
+    // before the first poll must not leak that snapshot or its answer.
+    let mut queued = observer.watch_tasks(&thread, &sam).await.unwrap();
+    let mut queued_one = observer.watch_task(&thread, task.id(), &sam).await.unwrap();
     publisher.delete_thread(&thread).await.unwrap();
-    for watch in [&mut mine, &mut theirs] {
+    let deleted = observer.tasks_for_requests(&thread, &["one"]).await;
+    assert_eq!(deleted.unwrap_err().code(), ErrorCode::ThreadDeleted);
+    assert!(handle.family(&sam).await.is_err());
+    assert!(observer.open_task(&thread, &child.id).await.is_err());
+    for watch in [
+        &mut mine,
+        &mut theirs,
+        &mut single,
+        &mut queued,
+        &mut queued_one,
+    ] {
         assert_eq!(
             watch.next().await.unwrap().unwrap_err().code(),
             ErrorCode::ThreadDeleted
@@ -245,8 +279,9 @@ async fn revoked_file_access(store: impl stonetread::IntoStore) -> stonetread::R
     assert!(result.attachments().eq([&file]));
     // Capture a first snapshot before revocation, then delay the first poll.
     let mut pending_first = rt.watch_tasks(&thread, &owner).await?;
+    let mut one = rt.watch_task(&thread, task.id(), &owner).await?;
     allowed.store(false, Ordering::SeqCst);
-    for watch in [&mut pending_first, &mut pending_change] {
+    for watch in [&mut pending_first, &mut pending_change, &mut one] {
         assert!(watch.next().await.unwrap().is_err());
         assert!(watch.next().await.is_none());
     }
@@ -360,10 +395,17 @@ async fn a_tombstone_hides_both_private_journals_and_public_messages() -> stonet
         let journal = handle.messages().await?;
         assert_eq!(journal.last().unwrap().message.text(), expected);
     }
+    let mut all = rt.watch_tasks(&thread, &by).await?;
+    let mut single = rt.watch_task(&thread, task.id(), &by).await?;
     // Simulate a process stopping after the mark, before the first purge.
     store
         .delete_thread(&ExecutionScope::from(&thread), &|_| vec![])
         .await?;
+    // No notification was delivered. The tombstone alone must be enough.
+    for watch in [&mut all, &mut single] {
+        assert!(matches!(watch.next().await, Some(Err(e)) if e.code()==ErrorCode::ThreadDeleted));
+        assert!(watch.next().await.is_none());
+    }
     assert_eq!(
         rt.stored_messages(&thread).await.unwrap_err().code(),
         ErrorCode::ThreadDeleted

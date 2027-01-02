@@ -9,7 +9,8 @@ use stonetread_core::{
 };
 
 use super::{TaskHandle, Team, decode, invalid, load, root_of};
-use crate::{ToolDispatch, VerifiedToolResult};
+use crate::{RunToolOutcome, ToolDispatch, VerifiedToolResult};
+use stonetread_core::store::TaskJournal;
 
 /// Why a tool call did not succeed. A missing reason is also valid for old records.
 #[non_exhaustive]
@@ -170,21 +171,94 @@ impl TaskHandle {
         result
     }
 
-    async fn read_outcomes(&self, team: &Team, by: &Author) -> Result<Vec<TaskToolOutcome>> {
+    /// Read every recorded call and available proof for this task and its
+    /// descendants. Authenticate the requester and authorize these private
+    /// reads first. A failed, pending or unverifiable reply has no proof.
+    /// The caller must still check task completion and current access.
+    pub async fn tool_results(
+        &self,
+        by: &Author,
+    ) -> Result<Vec<(RunToolOutcome, Option<VerifiedToolResult>)>> {
+        let team = self.outcome_team(by).await?;
         let store = &self.inner.reads();
-        let mut entries = Vec::new();
+        store.ensure_thread(&self.thread).await?;
+        let result = self.read_results(&team, by).await;
+        store.ensure_thread(&self.thread).await?;
+        result
+    }
+
+    async fn read_results(
+        &self,
+        team: &Team,
+        by: &Author,
+    ) -> Result<Vec<(RunToolOutcome, Option<VerifiedToolResult>)>> {
+        let store = &self.inner.reads();
+        let mut rows = Vec::new();
+        for (link, journal) in self.journals(team, by).await? {
+            let job = team.job(&link.task)?;
+            if job.view.status == super::TaskStatus::Completed
+                && !journal.run_ids.contains(&job.run)
+            {
+                return Err(invalid("incomplete task journal"));
+            }
+            let mut runs = Vec::new();
+            for id in journal.run_ids {
+                let run = RunRef::standalone_child(&link.instance, id);
+                let row = crate::visibility::load_record(store, &run)
+                    .await?
+                    .filter(|r| {
+                        r.request.team.as_ref() == Some(&link)
+                            && r.requested_by.as_ref() == Some(by)
+                            && r.agent.as_str() == job.view.agent
+                            && r.request.agent_instance == job.view.agent_instance
+                    })
+                    .ok_or_else(|| invalid("unknown task turn"))?;
+                runs.push(row);
+            }
+            crate::handle::read_batch(store, &runs, &mut rows).await?;
+        }
+        Ok(crate::handle::ordered(rows))
+    }
+
+    async fn journals(&self, team: &Team, by: &Author) -> Result<Vec<(TeamLink, TaskJournal)>> {
+        let store = &self.inner.reads();
+        let mut journals = Vec::new();
         let mut pending = vec![self.id.clone()];
         while let Some(id) = pending.pop() {
             // An instance may be reused. Only query the turns the store linked
             // to this requester, thread, task and private execution scope.
             let view = &team.job(&id)?.view;
+            if journals.len() >= team.jobs.len()
+                || view.id != id
+                || view.root_id != root_of(&self.id)
+            {
+                return Err(invalid("invalid task lineage"));
+            }
             let journal = store
                 .task_journal(&self.thread, &id, by)
                 .await?
                 .filter(|j| j.instance_id == view.instance_id)
                 .ok_or_else(|| invalid("unknown task"))?;
+            pending.extend(team.children(&id));
+            journals.push((
+                TeamLink {
+                    thread: self.thread.clone(),
+                    root: view.root_id.clone(),
+                    task: id,
+                    instance: view.instance_id.clone(),
+                },
+                journal,
+            ));
+        }
+        Ok(journals)
+    }
+
+    async fn read_outcomes(&self, team: &Team, by: &Author) -> Result<Vec<TaskToolOutcome>> {
+        let store = &self.inner.reads();
+        let mut entries = Vec::new();
+        for (link, journal) in self.journals(team, by).await? {
             let scope = ExecutionScope::standalone(&RunId::from(journal.instance_id));
-            let origin = team.call_origin(&self.thread, &id)?;
+            let origin = team.call_origin(&self.thread, &link.task)?;
             for run in journal.run_ids {
                 let query = ToolCallQuery::new(&scope).run(&run);
                 let calls = store.tool_calls(&query).await?;
@@ -215,7 +289,6 @@ impl TaskHandle {
                     ));
                 }
             }
-            pending.extend(team.children(&id));
         }
         entries.sort_unstable_by(|(ta, a), (tb, b)| {
             (ta, &a.run_id, &a.tool_call_id).cmp(&(tb, &b.run_id, &b.tool_call_id))

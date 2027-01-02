@@ -438,6 +438,11 @@ async fn waiting_parent_and_running_sibling_have_distinct_deadlines(app: App) {
         q.origin.path,
         [AgentKey::from("lead"), AgentKey::from("mail")]
     );
+    let page = rt.questions_for(&app.user).await.unwrap();
+    let context = page.task_context(&q).unwrap();
+    assert_eq!(context.root_id, task.id());
+    assert_eq!(context.root_request_id.as_deref(), Some("root"));
+    assert_eq!(context.context_agents, q.origin.path);
     support::wait_until("all tasks waiting", || async {
         let tasks = rt.tasks(&app.thread).await.unwrap();
         tasks.len() == 3

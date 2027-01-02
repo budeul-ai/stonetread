@@ -1,6 +1,6 @@
 """Task planning, history and team provenance."""
 
-from ._native import TaskGraph
+from ._native import QuestionTaskContext, TaskGraph
 from ._records import (
     BackgroundAccess,
     BackgroundRequest,
@@ -8,6 +8,7 @@ from ._records import (
     TaskDecision,
     TaskInputObservation,
     TaskInputReceipt,
+    TaskMember,
     TaskNode,
     TaskObservation,
     TaskOrigin,
@@ -21,10 +22,12 @@ __all__ = [
     "BackgroundAccess",
     "BackgroundRequest",
     "BackgroundStart",
+    "QuestionTaskContext",
     "TaskDecision",
     "TaskGraph",
     "TaskInputObservation",
     "TaskInputReceipt",
+    "TaskMember",
     "TaskNode",
     "TaskObservation",
     "TaskOrigin",

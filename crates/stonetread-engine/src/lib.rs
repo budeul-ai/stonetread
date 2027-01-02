@@ -49,10 +49,10 @@ mod takeover;
 mod team;
 pub use team::{
     BackgroundAction, BackgroundDecision, BackgroundRequest, BackgroundTaskPolicyFn, FinishedTask,
-    QuestionPage, QuestionsFor, RetryAccess, TaskEvent, TaskHandle, TaskInputKey,
-    TaskInputObservation, TaskInputReceipt, TaskInputStatus, TaskLeadPolicyFn, TaskNotice,
-    TaskObserverFn, TaskOrigin, TaskRequest, TaskSnapshot, TaskStatus, TaskToolOutcome,
-    ToolOutcomeReason, WaitingTask,
+    QuestionPage, QuestionTaskContext, QuestionsFor, RetryAccess, TaskEvent, TaskHandle,
+    TaskInputKey, TaskInputObservation, TaskInputReceipt, TaskInputStatus, TaskLeadPolicyFn,
+    TaskMember, TaskNotice, TaskObserverFn, TaskOrigin, TaskRequest, TaskSnapshot, TaskStatus,
+    TaskToolOutcome, ToolOutcomeReason, WaitingTask,
 };
 #[cfg(feature = "testing")]
 mod testing;

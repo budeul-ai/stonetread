@@ -206,10 +206,9 @@ async fn inbox_scopes_and_keyset_pages(app: App) {
     assert_ne!(a.run_ref(), b.run_ref());
     let page = || rt.questions_for(owner);
     assert_eq!(rt.questions_for(&other).await.unwrap().items, []);
-    let all = page().await.unwrap();
+    let mut all = page().await.unwrap();
     assert_eq!(all.items, [a.clone(), b.clone(), c.clone()]);
-    assert!(all.next.is_none());
-    assert!(all.cursor_after(3).is_none());
+    check_scope(&mut all, &a, &b, &c, task.id());
     let first = page().limit(1).await.unwrap();
     assert_eq!(first.items, std::slice::from_ref(&a));
     let bookmark = first.next.unwrap();
@@ -254,3 +253,183 @@ async fn inbox_scopes_and_keyset_pages(app: App) {
 }
 
 both!(inbox_scopes_and_keyset_pages);
+
+async fn active_task_revision_and_closure(app: App) {
+    app.script("mail", [send("private")]);
+    let rt = app.builder(&app.store).build().await.unwrap();
+    let task = rt
+        .start_task(TaskRequest::for_message(
+            &app.thread,
+            "mail",
+            &app.user,
+            Message::user("Send").id("notice-10"),
+        ))
+        .await
+        .unwrap();
+    let q = app.question(&task).await;
+    let page = rt.questions_for(&app.user).await.unwrap();
+    let ctx = page.task_context(&q).unwrap();
+    assert_eq!(ctx.root_request_id.as_deref(), Some("notice-10"));
+    assert_eq!(
+        ctx.context_agents,
+        task.context_agents(&app.user).await.unwrap()
+    );
+    let mut query = stonetread::store::QuestionSearch {
+        responder: Some(app.user.clone()),
+        thread: None,
+        run: Some(q.run_ref()),
+        task: None,
+        agent_instance: None,
+        kind: None,
+        now: app.store.now().await.unwrap(),
+        after: None,
+        recheck: vec![],
+        limit: 2,
+    };
+    let first = app.store.question_candidates(&query).await.unwrap();
+    let row = &first.teams[0];
+    query.recheck.push(first.items[0].0);
+    let mut known = std::collections::BTreeMap::new();
+    known.insert(row.root.clone(), (row.thread.clone(), row.version));
+    let (same, confirmed) = app.peer.recheck_questions(&query, &known).await.unwrap();
+    assert_eq!(confirmed, [task.id()]);
+    assert_eq!(same.teams.len(), 0);
+    for prior in [
+        (row.thread.clone(), row.version - 1),
+        (ThreadId::generate(), row.version),
+    ] {
+        known.insert(row.root.clone(), prior);
+        let (fresh, confirmed) = app.peer.recheck_questions(&query, &known).await.unwrap();
+        assert_eq!(fresh.teams.len(), 1);
+        assert_eq!(fresh.teams[0].state, row.state);
+        assert_eq!(confirmed, Vec::<String>::new());
+    }
+    known.insert(row.root.clone(), (row.thread.clone(), row.version));
+    task.cancel().await.unwrap();
+    let (closed, confirmed) = app.peer.recheck_questions(&query, &known).await.unwrap();
+    assert_eq!(confirmed, Vec::<String>::new());
+    assert_eq!(closed.teams.len(), 0);
+    rt.delete_thread(&app.thread).await.unwrap();
+    let gone = rt.questions_for(&app.user).await.unwrap();
+    assert_eq!(gone.items, []);
+    assert!(gone.task_context(&q).is_none());
+    rt.shutdown().await;
+    app.model.assert_done();
+}
+
+both!(active_task_revision_and_closure);
+
+async fn followup_question_keeps_received_reports(app: App) {
+    use stonetread::testing::Pause;
+    let pause = Pause::new();
+    let spawn = |name| Reply::call("spawn_agent", json!({"agent":name,"task":"Research"}));
+    let wait = || {
+        Reply::call(
+            "wait_agent",
+            json!({"tasks":[],"mode":"all","timeout_ms":30_000}),
+        )
+    };
+    app.script("lead", [spawn("writer"), wait()]);
+    app.script("catalog", [Reply::text("Archive reference.")]);
+    app.script(
+        "writer",
+        [
+            spawn("catalog"),
+            wait(),
+            Reply::text("Draft.").pause_after(0, pause.clone()),
+            Reply::call("publish", json!({})),
+            Reply::text("Published."),
+        ],
+    );
+    let rt = app
+        .builder(&app.store)
+        .agent(
+            agent("lead")
+                .collaboration(Collaboration::new().max_depth(3))
+                .subagent(Subagent::new("writer").description("Write notices"))
+                .build()
+                .unwrap(),
+        )
+        .agent(
+            agent("writer")
+                .collaboration(Collaboration::new())
+                .subagent(Subagent::new("catalog").description("Find references"))
+                .tool(support::approval_tool("publish"))
+                .build()
+                .unwrap(),
+        )
+        .agent(agent("catalog").build().unwrap())
+        .build()
+        .await
+        .unwrap();
+    let root = rt
+        .start_task(TaskRequest::new(
+            &app.thread,
+            "lead",
+            &app.user,
+            "notice",
+            "Write",
+        ))
+        .await
+        .unwrap();
+    pause.entered().await;
+    support::wait_until("lead waiting for a draft", || async {
+        root.snapshot().await.unwrap().status == TaskStatus::Waiting
+    })
+    .await;
+    let previous = rt
+        .tasks(&app.thread)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|s| s.agent == "writer")
+        .unwrap();
+    app.script(
+        "lead",
+        [
+            Reply::call(
+                "followup_task",
+                json!({"instance_id":previous.instance_id,"task":"Publish"}),
+            ),
+            wait(),
+            Reply::text("Done"),
+        ],
+    );
+    pause.release();
+    let q = app.question(&root).await;
+    let id = q.origin.task.as_deref().unwrap();
+    assert_ne!(previous.id, id);
+    let page = rt.questions_for(&app.user).task(id).await.unwrap();
+    let ctx = page.task_context(&q).unwrap();
+    assert_eq!(ctx.root_id, root.id());
+    assert_eq!(ctx.root_request_id.as_deref(), Some("notice"));
+    assert_eq!(ctx.context_agents, ["catalog", "lead", "writer"]);
+    let followup = rt.task_handle(&app.thread, id).await.unwrap();
+    assert_eq!(
+        ctx.context_agents,
+        followup.context_agents(&app.user).await.unwrap()
+    );
+    app.answer(&rt, Answer::approve(&q.id)).await;
+    completed(&root).await;
+    app.finish(rt).await;
+}
+
+both!(followup_question_keeps_received_reports);
+
+fn check_scope(
+    all: &mut stonetread::QuestionPage,
+    a: &stonetread::PendingQuestion,
+    b: &stonetread::PendingQuestion,
+    c: &stonetread::PendingQuestion,
+    id: &str,
+) {
+    assert!(all.task_context(a).is_none());
+    assert!(all.task_context(b).is_none());
+    all.items.reverse();
+    assert_eq!(all.task_context(c).unwrap().root_id, id);
+    let mut forged = c.clone();
+    forged.arguments = None;
+    assert!(all.task_context(&forged).is_none());
+    assert!(all.next.is_none());
+    assert!(all.cursor_after(3).is_none());
+}

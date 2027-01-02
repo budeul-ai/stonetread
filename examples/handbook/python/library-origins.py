@@ -68,14 +68,14 @@ async def main() -> None:
         for old in reversed(tasks):
             if old.thread_id not in visible:
                 continue
-            task = await runtime.task_handle("display", old.id)
+            task, snapshot = await runtime.open_task("display", old.id)
             origin = await task.origin(by="patron")
             assert origin and origin.source
             if origin.request.thread_id not in visible:
                 continue
             [same] = await runtime.run_handle(origin.request).launched_tasks("display", by="patron")
             assert same.id == task.id
-            print(origin.request.thread_id, origin.source.message_id, (await task.snapshot()).status)
+            print(origin.request.thread_id, origin.source.message_id, snapshot.status)
     model.assert_done()
 
 

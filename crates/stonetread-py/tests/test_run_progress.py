@@ -45,6 +45,17 @@ async def approval_chain(store: MemoryStore | MysqlStore) -> None:
             assert result.text == "done"
             inputs += result.usage.input_tokens
             outputs += result.usage.output_tokens
+            missing = RunRef(None, "not-found")
+            assert await rt.run_progress([]) == []
+            states = await rt.run_progress([(original, owner), (missing, owner), (original, "user:other"), (original, owner.id)])
+            first, absent, hidden, duplicate = states
+            assert absent is None and hidden is None
+            assert first and duplicate and first.current.run_ref == duplicate.current.run_ref == refs[-1]
+            assert first.origin == duplicate.origin == original
+            batch = await rt.run_handle(original).tool_results(by=owner)
+            assert len(batch) == 2 and all(result and result.requested_by == owner for _, result in batch)
+            with pytest.raises(RunNotFoundError):
+                await rt.run_handle(original).tool_results(by="user:other")
             for ref in refs:
                 handle = rt.run_handle(ref)
                 assert handle.status is None

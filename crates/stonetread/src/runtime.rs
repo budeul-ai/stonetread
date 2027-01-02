@@ -219,6 +219,27 @@ impl Runtime {
         self.inner.engine.task_handle(thread, task_id).await
     }
 
+    /// Open a task together with the snapshot used to validate the handle.
+    /// As for [`Self::task_handle`], authorize the conversation first.
+    pub async fn open_task(
+        &self,
+        thread: &ThreadId,
+        id: &str,
+    ) -> Result<(crate::TaskHandle, crate::TaskSnapshot)> {
+        self.inner.engine.open_task(thread, id).await
+    }
+
+    /// Fetch only the trees attached to these submission IDs, including
+    /// finished tasks. Duplicate and absent keys add no rows. Like [`Self::tasks`],
+    /// the result is private to the trusted host and ordered by root and task.
+    pub async fn tasks_for_requests(
+        &self,
+        thread: &ThreadId,
+        ids: &[&str],
+    ) -> Result<Vec<crate::TaskSnapshot>> {
+        self.inner.engine.tasks_for_requests(thread, ids).await
+    }
+
     /// Read the conversation's root tasks and their children. This includes
     /// private instructions and results, so check access before exposing it.
     pub async fn tasks(&self, thread: &ThreadId) -> Result<Vec<crate::TaskSnapshot>> {
@@ -227,8 +248,8 @@ impl Runtime {
 
     // A watch must not keep the last Runtime handle alive. The engine can
     // still read tasks while ThreadWatch owns the subscription lifetime.
-    pub(crate) fn task_watch_engine(&self) -> Engine {
-        self.inner.engine.clone()
+    pub(crate) fn task_watch_parts(&self) -> (Engine, Arc<dyn Store>) {
+        (self.inner.engine.clone(), self.inner.store.clone())
     }
 
     /// Read the authenticated requester's execution status and committed token counts.
@@ -375,6 +396,16 @@ impl Runtime {
             .await
     }
 
+    /// Read progress for selected (run, authenticated requester) pairs in
+    /// input order. Unknown and inaccessible runs yield `None` in their
+    /// position. As with [`RunHandle::progress`], authorize each scope first.
+    pub async fn run_progress(
+        &self,
+        runs: &[(RunRef, Author)],
+    ) -> Result<Vec<Option<crate::RunProgress>>> {
+        self.inner.engine.run_progress(runs).await
+    }
+
     /// Reattach by identity, including after a restart. This performs no I/O
     /// and does not establish existence or access. Its status snapshot is None.
     /// Call [`RunHandle::current_status`] to check this exact identity or
@@ -515,8 +546,28 @@ impl Runtime {
         thread_id: &ThreadId,
         id: impl Into<crate::MessageId>,
     ) -> Result<Option<StoredMessage>> {
+        let mut rows = self
+            .public_messages(&[(thread_id.clone(), id.into())])
+            .await?;
+        Ok(rows.pop().flatten())
+    }
+
+    /// Read up to 100 exact conversation/message pairs, preserving order and duplicates.
+    ///
+    /// As with [`Self::public_message`], authorize every conversation first. This host
+    /// read includes projected metadata and tool calls. Recheck access before disclosing
+    /// content or files. Hidden, agent-only and missing messages each return `None`.
+    /// An empty request returns an empty vector. Built-in stores batch these reads.
+    ///
+    /// # Errors
+    /// A deleted conversation fails the entire request with `THREAD_DELETED`. Invalid
+    /// IDs, more than 100 pairs, shutdown and store errors also fail the whole read.
+    pub async fn public_messages(
+        &self,
+        keys: &[(ThreadId, crate::MessageId)],
+    ) -> Result<Vec<Option<StoredMessage>>> {
         self.open()?;
-        crate::output::public_message(self.inner.store.as_ref(), thread_id, id.into()).await
+        crate::output::public_messages(self.inner.store.as_ref(), keys).await
     }
 
     /// Read visible user and assistant text, with source metadata, for a trusted host.

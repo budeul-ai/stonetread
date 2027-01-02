@@ -18,7 +18,9 @@ mod progress;
 pub use progress::RunProgress;
 mod results;
 pub use results::{RunToolOutcome, ToolDispatch, ToolResultRef, VerifiedToolResult};
-pub(crate) use results::{invocation_result, matches_call, task_dispatch, task_result};
+pub(crate) use results::{
+    invocation_result, matches_call, ordered, read_batch, task_dispatch, task_result,
+};
 
 /// A run identity bound to an engine. Dropping it never stops work.
 /// A reattached handle checks the exact identity when it is used.
@@ -515,7 +517,7 @@ pub(crate) async fn finished_run(
         )
     };
     let started_at = record.started_at.unwrap_or(record.created_at);
-    Ok(FinishedRun::new(
+    let mut event = FinishedRun::new(
         record.run_id.clone(),
         record.scope.clone(),
         record.agent.clone(),
@@ -527,7 +529,13 @@ pub(crate) async fn finished_run(
         record.finished_at.unwrap_or(started_at),
         messages,
     )
-    .with_parent(record.request.subagent_parent.clone()))
+    .with_parent(record.request.subagent_parent.clone());
+    // The scheduler also assembles task results here. Do not grow every
+    // task mutation future with the foreground continuation walk.
+    if record.request.team.is_none() {
+        Box::pin(progress::observer_links(store, record, &mut event)).await?;
+    }
+    Ok(event)
 }
 
 fn invocation_outcome(record: &RunRecord) -> Outcome {

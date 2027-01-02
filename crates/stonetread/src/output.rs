@@ -6,62 +6,52 @@ use stonetread_core::{
     Result, Role, Store, StoredMessage, ThreadId,
 };
 
-/// Maximum number of message sequence positions inspected in one output page.
-pub const MAX_OUTPUT_PAGE_SCAN: u32 = 100;
+/// Maximum number of source positions inspected in a page, or exact pairs in a batch.
+pub const MAX_OUTPUT_PAGE_SCAN: u32 = stonetread_core::store::MAX_OUTPUT_PAGE_SCAN;
 
-pub(crate) async fn public_message(
+pub(crate) async fn public_messages(
     store: &dyn Store,
-    thread: &ThreadId,
-    id: MessageId,
-) -> Result<Option<StoredMessage>> {
-    thread.validate()?;
-    id.validate()?;
-    let mut query = MessageQuery::new(thread)
-        .visible_only()
-        .limit(MAX_OUTPUT_PAGE_SCAN);
-    query.public_id_hint = Some(id.clone());
-    // A projecting wrapper may filter an entire page after LIMIT. Without
-    // exact lookups, bound the scan once and advance by source positions.
-    let head = if store.supports_public_id_hint() {
-        None
-    } else {
-        match message_head(store, &query.scope).await {
-            Ok(head) => Some(head),
-            Err(err) if err.code() == ErrorCode::ThreadNotFound => return Ok(None),
-            Err(err) => return Err(err),
-        }
-    };
-    let found = loop {
-        if let Some(head) = head {
-            if query.after_seq >= head {
-                break None;
-            }
-            query.through_seq = Some(
-                query
-                    .after_seq
-                    .saturating_add(u64::from(MAX_OUTPUT_PAGE_SCAN))
-                    .min(head),
-            );
-        }
-        let rows = store.messages(&query).await?;
-        if rows.iter().any(|row| {
-            row.seq <= query.after_seq || query.through_seq.is_some_and(|end| row.seq > end)
-        }) {
+    keys: &[(ThreadId, MessageId)],
+) -> Result<Vec<Option<StoredMessage>>> {
+    if keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    if keys.len() > MAX_OUTPUT_PAGE_SCAN as usize {
+        return Err(Error::invalid_argument("at most 100 message keys per read"));
+    }
+    let mut scopes = Vec::with_capacity(keys.len());
+    for (thread, id) in keys {
+        thread.validate()?;
+        id.validate()?;
+        scopes.push(ExecutionScope::from(thread));
+    }
+    let mut rows = store.public_messages(keys).await?;
+    if rows.len() != keys.len() {
+        return Err(Error::store("unexpected public message count"));
+    }
+    for (row, (_, id)) in rows.iter_mut().zip(keys) {
+        if row.as_ref().is_some_and(|m| m.seq == 0) {
             return Err(Error::store("unexpected conversation message position"));
         }
-        if let Some(row) = rows
-            .into_iter()
-            .find(|row| row.id == id && row.visible && row.for_agent.is_none())
+        if row
+            .as_ref()
+            .is_some_and(|m| m.id != *id || !m.visible || m.for_agent.is_some())
         {
-            break Some(row);
+            *row = None;
         }
-        let Some(end) = query.through_seq else {
-            break None;
-        };
-        query.after_seq = end;
-    };
-    stonetread_engine::visibility::ensure_thread(store, thread).await?;
-    Ok(found)
+    }
+    // Collect all rows before checking for concurrent deletions, even on misses.
+    scopes.sort_unstable();
+    scopes.dedup();
+    for head in store.thread_heads(&scopes).await? {
+        if head.deleted_at.is_some() && scopes.binary_search(&head.scope).is_ok() {
+            return Err(Error::new(
+                ErrorCode::ThreadDeleted,
+                format!("thread `{}` is deleted", head.scope),
+            ));
+        }
+    }
+    Ok(rows)
 }
 
 /// A durable position in a single conversation. Persist this after processing the page.

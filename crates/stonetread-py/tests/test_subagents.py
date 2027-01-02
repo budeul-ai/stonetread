@@ -16,6 +16,7 @@ from stonetread import (
     Agent,
     Collaboration,
     FinishedRun,
+    FinishedTask,
     MemoryStore,
     Message,
     RunStart,
@@ -147,6 +148,7 @@ def test_collaboration_is_opt_in_with_tree_limits() -> None:
 async def collaborate(store: MemoryStore | MysqlStore) -> None:
     links: list[TeamLink | None] = []
     starts: list[RunStart] = []
+    finished: list[FinishedTask] = []
 
     def prepare(start: RunStart) -> None:
         starts.append(start)
@@ -175,6 +177,7 @@ async def collaborate(store: MemoryStore | MysqlStore) -> None:
                 lead, Agent("researcher", model="scripted:researcher", context_sources=[prepare]),
                 Agent("calendar", model="scripted:calendar", collaboration=Collaboration()),
             ],
+            task_observers={"report": lambda _, event: finished.append(event)},
         )
 
     async with asyncio.timeout(40), host() as rt:
@@ -201,6 +204,12 @@ async def collaborate(store: MemoryStore | MysqlStore) -> None:
             with pytest.raises(InvalidArgumentError):
                 await rt.task_handle("different", report.id)
             [child] = [task for task in await rt.tasks("thread") if task.parent_id == report.id]
+            watch = rt.watch_tasks("thread", by="user:sam", task_id=child.id)
+            try:
+                current = await anext(watch)
+                assert [entry.id for entry in current] == [child.id]
+            finally:
+                await watch.aclose()
             assert child.root_id == report.id and child.agent == "researcher"
             assert child.instruction == "Check figures."
         finally:
@@ -213,8 +222,19 @@ async def collaborate(store: MemoryStore | MysqlStore) -> None:
         assert any("Figures verified." in m.text for m in model.requests_for("lead")[-1].messages)
 
     async with host() as restored:
-        handle = await restored.task_handle("thread", report.id)
-        assert (await handle.snapshot()) == result
+        handle, snapshot = await restored.open_task("thread", report.id)
+        assert snapshot == result and (await handle.snapshot()) == result
+        selected = await restored.tasks_for_requests("thread", ["r1", "absent", "r1"])
+        assert {entry.id for entry in selected} == {report.id, child.id}
+        assert selected == await handle.family(by="user:sam")
+        with pytest.raises(InvalidArgumentError):
+            await handle.family(by="user:other")
+        await wait_until(lambda: any(n.task.id == report.id for n in finished))
+        notice = next(n for n in finished if n.task.id == report.id)
+        assert notice.origin is None
+        [member] = notice.descendants
+        assert member.id == child.id and member.agent == "researcher" and member.status == "completed"
+        assert list(notice.context_agents) == await handle.context_agents(by="user:sam")
         replay = await restored.start_task("thread", "lead", "Annual report.", by="user:sam", request_id="r1")
         assert replay.id == report.id and (await replay.wait()) == result
     model.assert_done()

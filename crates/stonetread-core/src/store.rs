@@ -67,6 +67,9 @@ use crate::question::{
 use crate::run::{RunStatus, RunSummary, RunSummaryQuery, StoredRunRequest};
 use crate::tool::{AllowedBy, RunsOn, ToolCallStatus};
 
+/// Maximum number of source positions scanned in one output page, or keys in a public read.
+pub const MAX_OUTPUT_PAGE_SCAN: u32 = 100;
+
 /// What a store method returns.
 pub type StoreFuture<'a, T> = BoxFuture<'a, Result<T>>;
 
@@ -444,6 +447,7 @@ impl ToolCallRecord {
 }
 
 /// One inbox read with only the active roots for the candidate questions.
+#[derive(Default)]
 pub struct QuestionBatch {
     /// Stable store order and candidate, in creation order.
     pub items: Vec<(u64, QuestionRecord)>,
@@ -2798,6 +2802,26 @@ pub trait Store: Send + Sync + 'static {
     /// A run, or `None`.
     fn run<'a>(&'a self, run: &'a RunRef) -> StoreFuture<'a, Option<RunRecord>>;
 
+    /// Read exact, distinct scopes and run IDs, together with their blocking
+    /// questions. Missing runs are omitted. Never settles or creates a run.
+    fn progress_rows<'a>(
+        &'a self,
+        runs: &'a [RunRef],
+    ) -> StoreFuture<'a, Vec<(RunRecord, Vec<QuestionRecord>)>> {
+        Box::pin(async move {
+            let mut rows = Vec::new();
+            for run in runs {
+                if let Some(row) = self.run(run).await? {
+                    let query = QuestionQuery::new(&run.scope)
+                        .run(&run.run_id)
+                        .blocking(true);
+                    rows.push((row, self.questions(&query).await?));
+                }
+            }
+            Ok(rows)
+        })
+    }
+
     /// A thread's runs that match the query.
     ///
     /// - **RD3.** `runs` returns rows in the order they were made; with
@@ -2875,6 +2899,26 @@ pub trait Store: Send + Sync + 'static {
     ///   `seq` order.
     fn messages<'a>(&'a self, query: &'a MessageQuery) -> StoreFuture<'a, Vec<StoredMessage>>;
 
+    /// Exact public message reads in input order, including repeats and misses.
+    /// Preserve the same projection, visibility and tool calls as [`Self::messages`].
+    /// The default reads through the wrapper, even when it filters an entire page.
+    /// The runtime checks all thread tombstones after this read.
+    fn public_messages<'a>(
+        &'a self,
+        keys: &'a [(crate::ThreadId, MessageId)],
+    ) -> StoreFuture<'a, Vec<Option<StoredMessage>>> {
+        Box::pin(async move {
+            if keys.len() > MAX_OUTPUT_PAGE_SCAN as usize {
+                return Err(Error::invalid_argument("at most 100 message keys per read"));
+            }
+            let mut rows = Vec::with_capacity(keys.len());
+            for (thread, id) in keys {
+                rows.push(queries::public_message(self, thread, id).await?);
+            }
+            Ok(rows)
+        })
+    }
+
     /// A thread's tool calls that match the query.
     ///
     /// - **RD2.** `tool_calls` returns rows in `(message_seq, ordinal)` order.
@@ -2902,6 +2946,19 @@ pub trait Store: Send + Sync + 'static {
                 "the store does not support question search",
             ))
         })
+    }
+
+    /// Repeat question selection after a policy check. A store may replace
+    /// unchanged active teams with their root keys in the second return value.
+    /// Confirm the exact root, conversation and revision from `known` in the
+    /// same read. Omit missing or inactive roots from both collections.
+    /// The default respects any projections applied by `question_candidates`.
+    fn recheck_questions<'a>(
+        &'a self,
+        query: &'a QuestionSearch,
+        _known: &'a BTreeMap<String, (crate::ThreadId, u64)>,
+    ) -> StoreFuture<'a, (QuestionBatch, Vec<String>)> {
+        Box::pin(async move { Ok((self.question_candidates(query).await?, Vec::new())) })
     }
 
     /// Read only private blocking tool questions from journals linked to this

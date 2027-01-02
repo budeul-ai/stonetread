@@ -18,11 +18,28 @@ async fn resume(rt: &Runtime, request: RunRequest, by: &Author) -> anyhow::Resul
         .run(request.requested_by(by).message(Message::user("hold")))
         .await?;
     let original = first.run_ref();
+    let other = Author::user("other");
     let mut handle = first;
     let mut refs = vec![original.clone()];
     for n in 1..=2 {
         let question = handle.wait().await?.pending_questions.remove(0);
         let progress = rt.run_handle(&original).progress(by).await?;
+        let group = rt
+            .run_progress(&[
+                (original.clone(), by.clone()),
+                (original.clone(), other.clone()),
+                (handle.run_ref(), by.clone()),
+            ])
+            .await?;
+        assert!(group[1].is_none());
+        for item in [0, 2] {
+            let checked = group[item]
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("missing carrier"))?;
+            assert_eq!(checked.current.run_ref(), progress.current.run_ref());
+            assert_eq!(checked.origin, original);
+            assert_eq!(checked.usage, progress.usage);
+        }
         assert_eq!(progress.current.status, Some(RunStatus::Interrupted));
         assert_eq!(progress.current.run_id, handle.run_id);
         assert_eq!(progress.origin, original);
@@ -83,6 +100,22 @@ async fn chain(builder: RuntimeBuilder) -> anyhow::Result<()> {
     ] {
         Box::pin(resume(&runtime, request.run_id("same"), &by)).await?;
     }
+    let batch = runtime
+        .run_progress(&[
+            (RunRef::threadless("same"), by.clone()),
+            (RunRef::new(&thread, "missing"), by.clone()),
+            (RunRef::new(&thread, "same"), by.clone()),
+        ])
+        .await?;
+    assert!(batch[1].is_none());
+    assert_eq!(
+        batch[0].as_ref().map(|p| &p.origin),
+        Some(&RunRef::threadless("same"))
+    );
+    assert_eq!(
+        batch[2].as_ref().map(|p| &p.origin),
+        Some(&RunRef::new(&thread, "same"))
+    );
     let stopped = runtime
         .run(
             RunRequest::new(&thread, "desk")
@@ -100,6 +133,12 @@ async fn chain(builder: RuntimeBuilder) -> anyhow::Result<()> {
     );
     assert_eq!(progress.usage, Usage::new(2, 3));
     runtime.delete_thread(&thread).await?;
+    assert!(
+        runtime
+            .run_progress(&[(stopped.run_ref(), by.clone())])
+            .await
+            .is_err()
+    );
     assert!(stopped.progress(&by).await.is_err());
     let standalone = runtime
         .run_handle(&RunRef::threadless("same"))
@@ -163,6 +202,8 @@ async fn a_merged_alias_tracks_one_effective_request() -> anyhow::Result<()> {
     assert_eq!(first.wait().await?.text(), "done");
     assert_eq!(alias.current_status().await?, RunStatus::Merged);
     let progress = alias.progress(&by).await?;
+    let batch = rt.run_progress(&[(alias.run_ref(), by.clone())]).await?;
+    assert_eq!(batch[0].as_ref().map(|p| &p.origin), Some(&first.run_ref()));
     assert_eq!(progress.origin, first.run_ref());
     assert_eq!(progress.current.run_ref(), first.run_ref());
     assert_eq!(progress.usage, Usage::new(4, 6));

@@ -28,7 +28,9 @@ from . import _native
 from ._native import (
     MAX_OUTPUT_PAGE_SCAN, Answer, DispatchHandle, NativeRuntime, OutputSpeed, RunHandle, TaskHandle,
 )
-from ._records import Author, DispatchPlan, RunRef
+from ._records import (
+    Author, DispatchPlan, QuestionPage, RunProgress, RunRef, StoredMessage, TaskSnapshot,
+)
 
 Seconds = int | float | timedelta
 
@@ -57,11 +59,8 @@ if TYPE_CHECKING:
         Grant,
         Message,
         PendingQuestion,
-        QuestionPage,
         RunSummary,
-        StoredMessage,
         SubagentRun,
-        TaskSnapshot,
         ThreadActivity,
         ThreadUsage,
         WorkerStatus,
@@ -940,6 +939,14 @@ class Runtime:
         """
         return await self._rt().task_for_request(thread, request_id, by)
 
+    async def open_task(self, thread: str, task_id: str) -> tuple[TaskHandle, TaskSnapshot]:
+        """Return a handle and the snapshot checked when opening it. The handle stays live."""
+        return await self._rt().open_task(thread, task_id)
+
+    async def tasks_for_requests(self, thread: str, request_ids: Sequence[str]) -> list[TaskSnapshot]:
+        """Read task families for authorized root request IDs in this conversation."""
+        return await self._rt().tasks_for_requests(thread, request_ids)
+
     async def task_handle(self, thread: str, task_id: str) -> TaskHandle:
         """Reconnect to an existing task without starting it again."""
         return await self._rt().task_handle(thread, task_id)
@@ -952,15 +959,18 @@ class Runtime:
         """Read the tasks and subtasks in a conversation the application has authorized."""
         return await self._rt().tasks(thread)
 
-    async def watch_tasks(self, thread: str, *, by: str) -> AsyncGenerator[list[TaskSnapshot], None]:
+    async def watch_tasks(
+        self, thread: str, *, by: str, task_id: str | None = None,
+    ) -> AsyncGenerator[list[TaskSnapshot], None]:
         """Yield the requester's current tasks, then changed snapshots.
 
-        Authenticate by and authorize thread access first. Deletion raises ThreadDeletedError.
+        Pass task_id to restrict updates to one existing task. Authenticate by
+        and authorize thread access first. Deletion raises ThreadDeletedError.
         Closing the iterator or cancelling a read ends the watch and leaves the tasks running.
         """
         native = self._rt()
         self._check_streams()
-        source, opening = native.watch_tasks(thread, by)
+        source, opening = native.watch_tasks(thread, by, task_id)
         updates = Stream(source.next_tasks, source.close, opening)
         try:
             await updates.open()
@@ -1127,6 +1137,12 @@ class Runtime:
         handles: list[RunHandle] = await self._rt().submit_tool_results(thread, results)
         return handles
 
+    async def run_progress(
+        self, requests: Sequence[tuple[RunRef, str | Author]],
+    ) -> list[RunProgress | None]:
+        """Get progress in request order. Missing or unavailable runs have a None slot."""
+        return await self._rt().run_progress(requests)
+
     def run_handle(self, run: RunRef) -> RunHandle:
         """Reattach by address without reading storage. The handle's status is None.
 
@@ -1165,6 +1181,15 @@ class Runtime:
     async def thread_activity(self, thread: str) -> ThreadActivity:
         """Read activity including outstanding delegate_task calls."""
         return await self._rt().thread_activity(thread)
+
+    async def public_messages(
+        self, keys: Sequence[tuple[str, str]],
+    ) -> list[StoredMessage | None]:
+        """Read up to 100 authorized (thread, message_id) pairs, preserving order and duplicates.
+
+        Missing or filtered messages leave None. A deleted thread fails the batch.
+        """
+        return await self._rt().public_messages(keys)
 
     async def stored_messages(self, thread: str) -> list[StoredMessage]:
         """Every stored message of the thread, hidden ones too."""
