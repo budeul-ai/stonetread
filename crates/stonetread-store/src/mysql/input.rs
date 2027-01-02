@@ -197,8 +197,8 @@ pub(super) async fn record_in(
             && row.run.status == RunStatus::Queued
         {
             row.run.request.client_tools = Some(tools.clone());
-            let (json, stored) = super::request::request_data(&row.run.request)?;
-            row.run.request = stored;
+            let json = super::request::request_json(&row.run.request)?;
+            row.run.request = super::request::stored_request(&json)?;
             sqlx::query("UPDATE st_runs SET request = ? WHERE id = ?")
                 .bind(json)
                 .bind(row.id)

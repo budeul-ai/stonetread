@@ -682,8 +682,8 @@ impl Tx {
         &mut self,
         run: &RunRecord,
         ids: RunLinks,
-    ) -> Res<(u64, stonetread_core::StoredRunRequest)> {
-        let (json, stored) = super::request::request_data(&run.request)?;
+    ) -> Res<(u64, String)> {
+        let json = super::request::request_json(&run.request)?;
         let done = sqlx::query(
             "INSERT INTO st_runs (scope_id, run_key, agent_key, continues_run_id, \
              starts_after_run_id, status, merged_into_run_id, requested_by, request, created_at, \
@@ -697,12 +697,12 @@ impl Tx {
         .bind(run.status.as_str())
         .bind(ids.merged_into)
         .bind(rows::author_column(run.requested_by.as_ref()))
-        .bind(json)
+        .bind(&json)
         .bind(time::OffsetDateTime::from(self.now))
         .bind(run.finished_at.map(time::OffsetDateTime::from))
         .execute(&mut *self.conn)
         .await?;
-        Ok((done.last_insert_id(), stored))
+        Ok((done.last_insert_id(), json))
     }
 
     // ---- messages and events ----

@@ -9,14 +9,16 @@ use super::rows::{self, RunRow};
 use super::tx::{RunLinks, Tx};
 use super::{MysqlStore, Res};
 
+pub(super) fn request_json(request: &StoredRunRequest) -> Res<String> {
+    serde_json::to_string(request)
+        .map_err(|e| Error::invalid_argument(format!("invalid run request: {e}")).into())
+}
+
 /// Return the exact request represented by the SQL parameter. Durations
 /// use whole milliseconds and client tools omit private host declarations.
-pub(super) fn request_data(request: &StoredRunRequest) -> Res<(String, StoredRunRequest)> {
-    let json = serde_json::to_string(request)
-        .map_err(|e| Error::invalid_argument(format!("invalid run request: {e}")))?;
-    let stored = serde_json::from_str(&json)
-        .map_err(|e| Error::store(format!("invalid stored run request: {e}")))?;
-    Ok((json, stored))
+pub(super) fn stored_request(json: &str) -> Res<StoredRunRequest> {
+    serde_json::from_str(json)
+        .map_err(|e| Error::store(format!("invalid stored run request: {e}")).into())
 }
 
 pub(super) async fn request_run(
@@ -264,7 +266,8 @@ pub(super) async fn request_in(
             starts_after: starts_after.as_ref().map(|row| row.id),
             ..RunLinks::default()
         };
-        (_, run.request) = tx.insert_run(&run, links).await?;
+        let (_, json) = tx.insert_run(&run, links).await?;
+        run.request = stored_request(&json)?;
         (RequestOutcome::Queued, run)
     };
     if (request.run_id_given || how == RequestOutcome::Queued)
@@ -278,12 +281,11 @@ pub(super) async fn request_in(
         tx.tell(plan, vec![ThreadNews::Messages { messages: shown }])
             .await?;
     }
-    let last_message_seq = tx.scope.last_message_seq;
     Ok(RunRequested {
         how,
         run,
         stored,
-        last_message_seq,
+        last_message_seq: tx.scope.last_message_seq,
     })
 }
 
@@ -317,17 +319,17 @@ async fn absorb(
         }
     }
     let after = dependency.map(|after| after.id);
-    let (json, stored) = request_data(&queued.run.request)?;
+    let json = request_json(&queued.run.request)?;
     sqlx::query(
         "UPDATE st_runs SET request = ?, starts_after_run_id = COALESCE(?, starts_after_run_id) \
          WHERE id = ?",
     )
-    .bind(json)
+    .bind(&json)
     .bind(after)
     .bind(queued.id)
     .execute(&mut *tx.conn)
     .await?;
-    queued.run.request = stored;
+    queued.run.request = stored_request(&json)?;
     if let Some(after) = dependency {
         queued.run.starts_after = Some(after.run.run_id.clone());
     }
