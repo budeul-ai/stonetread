@@ -71,7 +71,12 @@ impl Intercept {
     fn messages<'a>(&'a self, query: &'a MessageQuery) -> StoreFuture<'a, Vec<StoredMessage>> {
         Box::pin(async move {
             let Some(id) = &query.public_id_hint else {
-                return self.store.messages(query).await;
+                let mut rows = self.store.messages(query).await?;
+                rows.retain(|row| row.id != "projected-out");
+                if rows.iter().any(|row| row.id == "delete-after-tail") {
+                    self.store.delete_thread(&query.scope, &|_| vec![]).await?;
+                }
+                return Ok(rows);
             };
             assert!(query.visible_only && query.limit == Some(MAX_OUTPUT_PAGE_SCAN));
             self.reads.fetch_add(1, Ordering::Relaxed);
@@ -167,11 +172,42 @@ async fn lost_reply(
     Ok(note)
 }
 
+async fn check_tail_projection(first: &Runtime) -> anyhow::Result<()> {
+    let tail = ThreadId::from("tail");
+    let by = Author::user("editor");
+    first
+        .append(
+            &tail,
+            [
+                Message::user("previous"),
+                Message::user("hidden").id("projected-out"),
+            ],
+        )
+        .await?;
+    let pages = first
+        .latest_message_pages(std::slice::from_ref(&tail), &by)
+        .await?;
+    assert!(pages[0].messages.is_empty() && pages[0].next.is_some());
+    first
+        .append(&tail, [Message::user("stop").id("delete-after-tail")])
+        .await?;
+    assert_eq!(
+        first
+            .latest_message_pages(&[tail], &by)
+            .await
+            .expect_err("concurrent deletion")
+            .code(),
+        ErrorCode::ThreadDeleted
+    );
+    Ok(())
+}
+
 async fn verify(store: Arc<dyn Store>, legacy: bool) -> anyhow::Result<()> {
     let reads = Arc::new(AtomicUsize::new(0));
     let thread = ThreadId::parse("bulletin")?;
     let other = ThreadId::parse("other")?;
     let first = host(store.clone(), legacy, &reads).await?;
+    check_tail_projection(&first).await?;
     let note = lost_reply(&first, &thread, &other).await?;
     first.shutdown().await;
 
@@ -337,6 +373,30 @@ async fn exact_batch(store: impl Store + 'static) -> anyhow::Result<()> {
     }
     keys.reverse();
     let rows = rt.public_messages(&keys).await?;
+    let by = Author::user("viewer");
+    let mut threads: Vec<_> = keys.iter().map(|(thread, _)| thread.clone()).collect();
+    assert_eq!(rt.latest_message_pages(&[], &by).await?, vec![]);
+    let pages = rt.latest_message_pages(&threads, &by).await?;
+    assert_eq!(pages.len(), rows.len());
+    for (page, row) in pages.iter().zip(&rows) {
+        assert_eq!(page.messages.as_slice(), row.as_slice());
+        assert!(page.next.is_none());
+    }
+    threads.push(threads[0].clone());
+    assert_eq!(
+        rt.latest_message_pages(&threads, &by)
+            .await
+            .expect_err("more than 100")
+            .code(),
+        ErrorCode::InvalidArgument
+    );
+    assert_eq!(
+        rt.latest_message_pages(&[ThreadId::from("bad id")], &by)
+            .await
+            .expect_err("invalid thread")
+            .code(),
+        ErrorCode::InvalidId
+    );
     assert_eq!(rows.len(), 100);
     for (i, row) in rows.iter().enumerate() {
         assert_eq!(

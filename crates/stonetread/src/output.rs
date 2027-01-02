@@ -209,15 +209,17 @@ async fn visible_records(
         }
         previous = row.seq;
     }
-    records.retain(|row| {
-        row.visible
-            && row.for_agent.is_none()
-            && query.roles.contains(&row.role)
-            && !row.incomplete
-            && (!row.content.trim().is_empty()
-                || (row.tool_calls.is_empty() && row.attachments().next().is_some()))
-    });
+    records.retain(|row| readable(row, &query.roles));
     Ok(records)
+}
+
+fn readable(row: &StoredMessage, roles: &[Role]) -> bool {
+    row.visible
+        && row.for_agent.is_none()
+        && roles.contains(&row.role)
+        && !row.incomplete
+        && (!row.content.trim().is_empty()
+            || (row.tool_calls.is_empty() && row.attachments().next().is_some()))
 }
 
 /// A forward or backward walk over one conversation. Persist only on the host.
@@ -304,15 +306,7 @@ pub(crate) async fn message_page(
                 (end < snapshot.head).then_some(Position::After(end)),
             )
         }
-        Position::Before(seq) if seq > 0 => {
-            let end = (seq - 1).min(snapshot.head);
-            let after = end.saturating_sub(size);
-            (
-                after,
-                end,
-                (after > 0).then_some(Position::Before(after + 1)),
-            )
-        }
+        Position::Before(seq) if seq > 0 => backward(seq, snapshot.head, size),
         _ => {
             return Err(Error::invalid_argument(
                 "invalid conversation page boundary",
@@ -329,4 +323,61 @@ pub(crate) async fn message_page(
             snapshot: Some(snapshot),
         }),
     })
+}
+
+fn backward(before: u64, head: u64, size: u64) -> (u64, u64, Option<Position>) {
+    let end = (before - 1).min(head);
+    let after = end.saturating_sub(size);
+    (
+        after,
+        end,
+        (after > 0).then_some(Position::Before(after + 1)),
+    )
+}
+
+pub(crate) async fn latest_pages(
+    store: &dyn Store,
+    threads: &[ThreadId],
+    by: &Author,
+) -> Result<Vec<MessagePage>> {
+    by.validate()?;
+    if threads.len() > MAX_OUTPUT_PAGE_SCAN as usize {
+        return Err(Error::invalid_argument("at most 100 threads per read"));
+    }
+    for thread in threads {
+        thread.validate()?;
+    }
+    let tails = store.message_tails(threads).await?;
+    if tails.len() != threads.len() {
+        return Err(Error::store("unexpected message tail count"));
+    }
+    let mut pages = Vec::with_capacity(threads.len());
+    for (thread, tail) in threads.iter().zip(tails) {
+        let (_, end, next) = backward(u64::MAX, tail.head, 1);
+        if tail.thread != *thread
+            || tail
+                .message
+                .as_ref()
+                .is_some_and(|m| m.seq == 0 || m.seq != end)
+        {
+            return Err(Error::store("unexpected message tail"));
+        }
+        let messages = tail
+            .message
+            .into_iter()
+            .filter(|m| m.tool_calls.is_empty() && readable(m, &[Role::User, Role::Assistant]))
+            .collect();
+        pages.push(MessagePage {
+            messages,
+            next: next.map(|position| MessageCursor {
+                position,
+                snapshot: Some(Snapshot {
+                    thread: tail.thread,
+                    reader: by.id().to_owned(),
+                    head: tail.head,
+                }),
+            }),
+        });
+    }
+    Ok(pages)
 }

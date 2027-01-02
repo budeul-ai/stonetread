@@ -322,7 +322,14 @@ async fn mixed_parts_after_filtering(
         rt.read_file(&thread, &owner(), file).await?,
         b"private-reading"
     );
+    let rooms = [ThreadId::from("missing"), thread.clone()];
+    assert_eq!(
+        rt.latest_message_pages(&rooms, &owner()).await?[1].messages[0].parts,
+        expected
+    );
+    assert!(rt.latest_message_pages(&rooms, &other).await.is_err());
     files.0.lock().unwrap().objects.remove(file);
+    assert!(rt.latest_message_pages(&rooms, &owner()).await.is_err());
     assert!(rt.read_file(&thread, &owner(), file).await.is_err());
     assert!(
         rt.read_message_page(&thread, &owner(), MessageCursor::after(0), 10)

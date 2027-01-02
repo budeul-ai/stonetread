@@ -240,6 +240,31 @@ pub struct StoredConversation {
     pub questions: Vec<QuestionRecord>,
 }
 
+/// The latest source position in a conversation, even when its message is hidden.
+/// Missing conversations have a zero head. The host checks deletion after assembly.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MessageTail {
+    /// Exact conversation requested.
+    pub thread: crate::ThreadId,
+    /// Last assigned message sequence at the start of this backward walk.
+    pub head: u64,
+    /// The public user or assistant message at this position, excluding tool calls.
+    pub message: Option<StoredMessage>,
+}
+
+impl MessageTail {
+    /// Match the last source position before the exclusive upper bound.
+    #[must_use]
+    pub fn query(thread: &crate::ThreadId, head: u64) -> MessageQuery {
+        let end = head.min(u64::MAX - 1);
+        MessageQuery::new(thread)
+            .after_seq(end.saturating_sub(1))
+            .through_seq(end)
+            .visible_only()
+            .roles([crate::Role::User, crate::Role::Assistant])
+    }
+}
+
 /// The part of a thread a tailer polls for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThreadHead {
@@ -3033,6 +3058,46 @@ pub trait Store: Send + Sync + 'static {
     /// - **RD7.** With `roles` given, `messages` returns only messages of those roles, still in
     ///   `seq` order.
     fn messages<'a>(&'a self, query: &'a MessageQuery) -> StoreFuture<'a, Vec<StoredMessage>>;
+
+    /// Inspect one source position per conversation in input order, preserving repeats.
+    /// Filter out agent-only messages and assistant calls, even if the latter have
+    /// visible progress text. Do not look further back when this leaves an empty slot.
+    /// Wrappers may rely on the default to respect their own thread and message reads.
+    /// Callers check tombstones through [`Self::thread_heads`] after collecting all slots.
+    fn message_tails<'a>(
+        &'a self,
+        threads: &'a [crate::ThreadId],
+    ) -> StoreFuture<'a, Vec<MessageTail>> {
+        Box::pin(async move {
+            if threads.len() > MAX_OUTPUT_PAGE_SCAN as usize {
+                return Err(Error::invalid_argument("at most 100 threads per read"));
+            }
+            let mut rows = Vec::with_capacity(threads.len());
+            for thread in threads {
+                thread.validate()?;
+                let record = self.thread(&ExecutionScope::from(thread)).await?;
+                let head = record
+                    .filter(|r| r.deleted_at.is_none())
+                    .map_or(0, |r| r.last_message_seq);
+                let message = if head == 0 {
+                    None
+                } else {
+                    let mut page = self.messages(&MessageTail::query(thread, head)).await?;
+                    if page.len() > 1 {
+                        return Err(Error::store("unexpected message tail count"));
+                    }
+                    page.pop()
+                        .filter(|m| m.for_agent.is_none() && m.tool_calls.is_empty())
+                };
+                rows.push(MessageTail {
+                    thread: thread.clone(),
+                    head,
+                    message,
+                });
+            }
+            Ok(rows)
+        })
+    }
 
     /// Exact public message reads in input order, including repeats and misses.
     /// Preserve the same projection, visibility and tool calls as [`Self::messages`].

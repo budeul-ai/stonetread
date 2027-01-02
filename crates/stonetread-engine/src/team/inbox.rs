@@ -1,7 +1,7 @@
 //! The inbox is a projection of existing open questions, never another queue.
 //! A page belongs to one authenticated identity and one set of filters.
 
-use super::{Engine, Team, decode, invalid, question_team, root_of};
+use super::{Engine, Team, decode, invalid, question_team, root_of, state::Job};
 use futures::future::BoxFuture;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
@@ -263,21 +263,16 @@ impl Engine {
         previous: &mut Teams,
     ) -> Result<(Vec<(u64, QuestionRecord)>, Option<(UtcDateTime, u64)>)> {
         let mut teams = HashMap::new();
-        let now = millis(query.now);
         let mut batch = if query.recheck.is_empty() {
             self.inner.store.question_candidates(query).await?
         } else {
-            let mut known = BTreeMap::new();
-            for (root, (thread, version, team)) in previous.iter() {
-                if !team.due(now) && team.stops.is_empty() {
-                    known.insert(root.clone(), (thread.clone(), *version));
-                }
-            }
+            let known = previous
+                .iter()
+                .map(|(root, (thread, version, _))| (root.clone(), (thread.clone(), *version)))
+                .collect::<BTreeMap<_, _>>();
             let (result, unchanged) = self.inner.store.recheck_questions(query, &known).await?;
             for root in unchanged {
-                if known.contains_key(&root)
-                    && let Some(team) = previous.remove(&root)
-                {
+                if let Some(team) = previous.remove(&root) {
                     teams.insert(root, team);
                 }
             }
@@ -285,12 +280,13 @@ impl Engine {
             result
         };
         for row in batch.teams {
-            let team = decode(&row)?;
-            let (row, team) = if team.due(now) || !team.stops.is_empty() {
-                question_team(&self.inner, &row.root).await?
-            } else {
-                (row, team)
-            };
+            if row.active {
+                let team = decode(&row)?;
+                teams.insert(row.root, (row.thread, row.version, team));
+            }
+        }
+        for root in take_overdue(&mut teams, query, &batch.items) {
+            let (row, team) = question_team(&self.inner, &root).await?;
             if row.active {
                 teams.insert(row.root, (row.thread, row.version, team));
             }
@@ -309,16 +305,52 @@ impl Engine {
             let Some(job) = team.jobs.get(id) else {
                 return false;
             };
-            origin.thread.as_ref() == Some(thread)
-                && !job.view.status.is_terminal()
-                && job.reference() == RunRef::new(&q.scope, &q.run_id)
-                && job.view.agent == q.agent.as_str()
-                && job.view.agent_instance == q.body.agent_instance
-                && job.view.requested_by.as_deref() == q.body.requested_by.as_ref().map(Author::id)
+            current_question(job, thread, q)
         });
         previous.extend(teams);
         Ok((batch.items, scanned))
     }
+}
+
+fn current_question(job: &Job, thread: &ThreadId, q: &QuestionRecord) -> bool {
+    q.body.origin.thread.as_ref() == Some(thread)
+        && !job.view.status.is_terminal()
+        && job.reference() == RunRef::new(&q.scope, &q.run_id)
+        && job.view.agent == q.agent.as_str()
+        && job.view.agent_instance == q.body.agent_instance
+        && job.view.requested_by.as_deref() == q.body.requested_by.as_ref().map(Author::id)
+}
+
+// A revision check confirms the tree, not its private runs. Recheck open
+// questions on the final pass too. One blocking question still holds a run
+// after a partial answer. A missing sibling is never evidence of a pause.
+fn take_overdue(
+    teams: &mut Teams,
+    query: &QuestionSearch,
+    items: &[(u64, QuestionRecord)],
+) -> Vec<String> {
+    let now = millis(query.now);
+    let pending = std::cell::LazyCell::new(|| {
+        items
+            .iter()
+            .filter(|(_, q)| matches_query(q, query))
+            .filter_map(|(_, q)| Some((q.body.origin.task.as_deref()?, q)))
+            .collect::<HashMap<_, _>>()
+    });
+    let mut overdue = Vec::new();
+    teams.retain(|root, (thread, _, team)| {
+        let blocked = |job: &Job| {
+            pending
+                .get(job.view.id.as_str())
+                .is_some_and(|q| current_question(job, thread, q))
+        };
+        let refresh = !team.stops.is_empty() || (team.due(now) && !team.still_paused(now, blocked));
+        if refresh {
+            overdue.push(root.clone());
+        }
+        !refresh
+    });
+    overdue
 }
 
 fn millis(now: UtcDateTime) -> i64 {

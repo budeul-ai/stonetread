@@ -797,6 +797,58 @@ impl Engine {
         Ok(tasks)
     }
 
+    /// Fetch full task histories, preserving conversation order and repetitions.
+    /// The trusted host must authorize every conversation before reading it.
+    pub async fn tasks_by_thread(&self, threads: &[ThreadId]) -> Result<Vec<Vec<TaskSnapshot>>> {
+        const PAGE: u32 = 128;
+        if threads.len() > stonetread_core::store::MAX_OUTPUT_PAGE_SCAN as usize {
+            return Err(invalid("at most 100 conversations per task read"));
+        }
+        if threads.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut first = std::collections::BTreeMap::new();
+        for (index, thread) in threads.iter().enumerate() {
+            thread.validate()?;
+            first.entry(thread.clone()).or_insert(index);
+        }
+        let keys: Vec<_> = first.keys().cloned().collect();
+        let store = storage(&self.inner)?;
+        let mut tasks = vec![Vec::new(); threads.len()];
+        let mut after: Option<(ThreadId, String)> = None;
+        loop {
+            let cursor = after.as_ref().map(|(thread, root)| (thread, root.as_str()));
+            let page = store.teams_by_thread(&keys, cursor, PAGE).await?;
+            let done = page.len() < PAGE as usize;
+            for record in page {
+                let Some(&index) = first.get(&record.thread) else {
+                    return Err(Error::store("unexpected team conversation"));
+                };
+                if record.root.is_empty()
+                    || after.as_ref().is_some_and(|(thread, root)| {
+                        (&record.thread, &record.root) <= (thread, root)
+                    })
+                {
+                    return Err(Error::store("out of order task page"));
+                }
+                tasks[index].extend(decode(&record)?.jobs.into_values().map(|job| job.view));
+                after = Some((record.thread, record.root));
+            }
+            if done {
+                break;
+            }
+        }
+        for (index, thread) in threads.iter().enumerate() {
+            let original = first[thread];
+            if original < index {
+                let (prior, rest) = tasks.split_at_mut(index);
+                rest[0].clone_from(&prior[original]);
+            }
+        }
+        crate::visibility::ensure_threads(&*self.inner.store, &keys).await?;
+        Ok(tasks)
+    }
+
     // Cancellation only needs active root IDs. Do not materialize private
     // snapshots of every completed task or reopen each one as a public read.
     pub(crate) async fn stop_teams(&self, thread: &ThreadId) -> Result<()> {

@@ -143,6 +143,7 @@ async fn conversation_walk(builder: RuntimeBuilder) -> anyhow::Result<()> {
         .await?;
     let by = Author::user("reader");
     Box::pin(check_pages(&runtime, &by)).await?;
+    check_latest(&runtime, &by).await?;
     check_hidden_call(&runtime, &by).await?;
     runtime.shutdown().await;
     Ok(())
@@ -258,6 +259,72 @@ async fn reader_bound_conversation_pages_on_mysql() -> anyhow::Result<()> {
     conversation_walk(Runtime::builder().store(db.store())).await
 }
 
+async fn check_latest(runtime: &Runtime, by: &Author) -> anyhow::Result<()> {
+    let first = ThreadId::from("first");
+    let hidden = ThreadId::from("hidden");
+    runtime
+        .append(
+            &first,
+            [Message::user("start"), Message::assistant("latest")],
+        )
+        .await?;
+    runtime
+        .append(
+            &hidden,
+            [
+                Message::user("before"),
+                Message::assistant("private").for_agent("guide"),
+            ],
+        )
+        .await?;
+    let threads = [
+        hidden.clone(),
+        ThreadId::from("unknown"),
+        first.clone(),
+        hidden.clone(),
+    ];
+    let pages = runtime.latest_message_pages(&threads, by).await?;
+    assert_eq!(pages.len(), threads.len());
+    for (thread, page) in threads.iter().zip(&pages) {
+        assert_eq!(
+            page,
+            &runtime
+                .read_message_page(thread, by, MessageCursor::before(u64::MAX), 1)
+                .await?
+        );
+    }
+    assert_eq!(pages[2].messages[0].content, "latest");
+    assert!(pages[0].messages.is_empty());
+    let older = pages[0].next.clone().unwrap();
+    runtime.append(&hidden, [Message::user("newer")]).await?;
+    assert_eq!(
+        runtime
+            .read_message_page(&hidden, by, older.clone(), 1)
+            .await?
+            .messages[0]
+            .content,
+        "before"
+    );
+    assert_eq!(
+        runtime
+            .read_message_page(&first, by, older, 1)
+            .await
+            .unwrap_err()
+            .code(),
+        ErrorCode::InvalidArgument
+    );
+    runtime.delete_thread(&hidden).await?;
+    assert_eq!(
+        runtime
+            .latest_message_pages(&threads, by)
+            .await
+            .unwrap_err()
+            .code(),
+        ErrorCode::ThreadDeleted
+    );
+    Ok(())
+}
+
 async fn check_hidden_call(runtime: &Runtime, by: &Author) -> anyhow::Result<()> {
     let thread = ThreadId::generate();
     let request = RunRequest::new(&thread, "guide")
@@ -277,5 +344,15 @@ async fn check_hidden_call(runtime: &Runtime, by: &Author) -> anyhow::Result<()>
         .await?;
     assert_eq!(turns.messages.len(), 1);
     assert_eq!(turns.messages[0].content, "help");
+    let tail = runtime
+        .latest_message_pages(std::slice::from_ref(&thread), by)
+        .await?;
+    assert!(tail[0].messages.is_empty());
+    assert_eq!(
+        tail[0],
+        runtime
+            .read_message_page(&thread, by, MessageCursor::before(u64::MAX), 1)
+            .await?
+    );
     Ok(())
 }

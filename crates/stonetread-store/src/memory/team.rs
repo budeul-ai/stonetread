@@ -20,6 +20,27 @@ impl TeamStore for MemoryStore {
         })
     }
 
+    fn teams_by_thread<'a>(
+        &'a self,
+        threads: &'a [ThreadId],
+        after: Option<(&'a ThreadId, &'a str)>,
+        limit: u32,
+    ) -> StoreFuture<'a, Vec<TeamRecord>> {
+        Box::pin(async move {
+            let world = self.world();
+            let mut rows: Vec<_> = world
+                .teams
+                .values()
+                .filter(|row| {
+                    threads.binary_search(&row.thread).is_ok()
+                        && after.is_none_or(|cursor| (&row.thread, row.root.as_str()) > cursor)
+                })
+                .collect();
+            rows.sort_unstable_by(|a, b| a.thread.cmp(&b.thread).then_with(|| a.root.cmp(&b.root)));
+            Ok(rows.into_iter().take(limit as usize).cloned().collect())
+        })
+    }
+
     fn teams<'a>(
         &'a self,
         thread: Option<&'a ThreadId>,

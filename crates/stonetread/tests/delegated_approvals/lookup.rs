@@ -433,3 +433,115 @@ fn check_scope(
     assert!(all.next.is_none());
     assert!(all.cursor_after(3).is_none());
 }
+
+struct InboxReads {
+    inner: Arc<dyn Store>,
+    private_reads: std::sync::atomic::AtomicUsize,
+}
+
+impl InboxReads {
+    fn count(&self, method: &str) {
+        if matches!(method, "run" | "questions") {
+            self.private_reads
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+impl Store for InboxReads {
+    stonetread::forward_store_methods!((inner, count);
+        event_writes, run_state, sweeps, observers, grants, thread_admin, reads, recheck_questions
+    );
+
+    fn team_store(&self) -> Option<&dyn stonetread::store::TeamStore> {
+        self.inner.team_store()
+    }
+
+    fn supports_delegated_approvals(&self) -> bool {
+        self.inner.supports_delegated_approvals()
+    }
+}
+
+async fn long_approval_waits_do_not_reopen_private_runs(app: App) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    app.script(
+        "mail",
+        [
+            send("one").and_call("send", json!({"to":"declined"})),
+            send("two"),
+            Reply::text("Sent"),
+        ],
+    );
+    let rt = app
+        .builder(&app.store)
+        .limits(stonetread::ExecutionLimits {
+            operation_timeout: Some(Duration::from_secs(60)),
+            ..Default::default()
+        })
+        .build()
+        .await
+        .unwrap();
+    let first = rt.start_task(app.mail("one")).await.unwrap();
+    let mut questions = first.wait_for_questions(&app.user).await.unwrap().unwrap();
+    assert_eq!(questions.len(), 2);
+    let declined = questions.pop().unwrap();
+    let a = questions.pop().unwrap();
+    let second = rt.start_task(app.mail("two")).await.unwrap();
+    let b = app.question(&second).await;
+
+    // A separate reader with manual ticks records only the inbox reads.
+    let reads = Arc::new(InboxReads {
+        inner: app.peer.clone(),
+        private_reads: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let cancel = Arc::new(AtomicBool::new(false));
+    let withdraw = cancel.clone();
+    let reader = Runtime::builder()
+        .manual_ticks()
+        .store(reads.clone())
+        .may_view_question(move |q, by| {
+            let task = second.clone();
+            let withdraw = withdraw.clone();
+            async move {
+                if withdraw.swap(false, Ordering::Relaxed) {
+                    task.cancel().await.unwrap();
+                }
+                q.default_may_answer(&by)
+            }
+        })
+        .clock(app.clock.clone())
+        .delegated_approvals(true)
+        .model_provider(ScriptedProvider::new())
+        .agent(support::scripted_agent("viewer", vec![]))
+        .build()
+        .await
+        .unwrap();
+    let all = app.questions(&reader).await;
+    assert_eq!(all.len(), 3);
+    app.clock.advance(Duration::from_secs(600));
+    // The carrier has been reserved, but another question still blocks this run.
+    app.answer(&rt, Answer::reject(declined.id)).await;
+    assert!(app.sent().is_empty());
+    reads.private_reads.store(0, Ordering::Relaxed);
+    let page = reader
+        .questions_for(&app.user)
+        .thread(&app.thread)
+        .await
+        .unwrap();
+    assert_eq!(page.items, [a.clone(), b.clone()]);
+    assert_eq!(page.task_context(&a).unwrap().root_id, first.id());
+    assert!(page.task_context(&b).is_some());
+    assert_eq!(reads.private_reads.load(Ordering::Relaxed), 0);
+
+    app.answer(&rt, Answer::approve(a.id)).await;
+    completed(&first).await;
+    assert_eq!(app.questions(&reader).await, [b]);
+    // Close the remaining task between candidate selection and the final read.
+    cancel.store(true, Ordering::Relaxed);
+    assert_eq!(app.questions(&reader).await, []);
+    assert_eq!(app.sent().len(), 1);
+    reader.shutdown().await;
+    app.finish(rt).await;
+}
+
+both!(long_approval_waits_do_not_reopen_private_runs);

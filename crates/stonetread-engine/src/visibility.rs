@@ -26,6 +26,26 @@ pub async fn ensure_thread(store: &dyn Store, thread: &ThreadId) -> Result<()> {
     Ok(())
 }
 
+/// Recheck the tombstones of a batch after all reads and policy callbacks.
+/// Unused conversations do not have a head yet.
+pub async fn ensure_threads(store: &dyn Store, threads: &[ThreadId]) -> Result<()> {
+    if threads.is_empty() {
+        return Ok(());
+    }
+    let mut scopes = threads.iter().map(ExecutionScope::from).collect::<Vec<_>>();
+    scopes.sort_unstable();
+    scopes.dedup();
+    for head in store.thread_heads(&scopes).await? {
+        if head.deleted_at.is_some() && scopes.binary_search(&head.scope).is_ok() {
+            return Err(Error::new(
+                ErrorCode::ThreadDeleted,
+                format!("thread `{}` is deleted", head.scope),
+            ));
+        }
+    }
+    Ok(())
+}
+
 // A private journal is attached only through its persisted task or
 // delegation. An unrelated conversation can have the same textual ID.
 pub(crate) fn run_thread(run: &RunRecord) -> Option<&ThreadId> {

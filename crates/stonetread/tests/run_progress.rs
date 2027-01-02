@@ -38,6 +38,7 @@ async fn resume(rt: &Runtime, request: RunRequest, by: &Author) -> anyhow::Resul
                 .ok_or_else(|| anyhow::anyhow!("missing carrier"))?;
             assert_eq!(checked.current.run_ref(), progress.current.run_ref());
             assert_eq!(checked.origin, original);
+            assert!(!checked.has_task_launch);
             assert_eq!(checked.usage, progress.usage);
         }
         assert_eq!(progress.current.status, Some(RunStatus::Interrupted));

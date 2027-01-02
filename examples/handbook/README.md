@@ -36,6 +36,7 @@ uv run --locked --project examples/handbook python examples/handbook/python/quic
 | `shipping` | [문서 홈](https://budeul-ai.github.io/stonetread/)의 배송비 예제다. 기본 주문 금액은 32,000원이다. 무료 배송을 확인하려면 Python 명령 뒤에 `50000`, Cargo 명령 뒤에 `-- 50000`을 붙인다. |
 | `runtime-tasks` | [두 개의 독립 작업과 후속 질문](../../docs/design/task-and-run.md)을 실행한다. 첫 Task의 모델 호출을 멈춘 상태에서 둘째 Task가 완료되고 두 답을 공유하면 마지막 질문이 단풍실을 선택한다. |
 | `room-skills` | [회의실 조회와 예약](src/bin/room-skills.rs)에서 같은 정의를 쓰는 두 사람의 모의 캘린더를 구분한다. 조회 전용 Task에는 예약 도구가 보이지 않는다. 예약은 소유자가 승인한 뒤 한 번 실행한다. |
+| `circulation-inbox` | [대출 데스크](src/bin/circulation-inbox.rs)에서 담당자별 승인을 구분하고 허용된 대화 세 곳의 업무와 마지막 글을 모아 읽는다. |
 | `catalog-turns` | [자료실 두 곳](src/bin/catalog-turns.rs)이 담당자 정의를 공유해도 공개 이력이 섞이지 않는지 확인한다. 등록된 자원을 다시 조합하고, 새 Skill 등록이 필요한 경우에만 워커를 교체한다. [두 프로세스 시험](#catalog-turns)도 가능하다. |
 | `print-shop` | [인쇄소의 스캐너와 라벨 프린터](src/bin/print-shop.rs). 같은 스캐너를 쓰는 두 작업에는 `exclusive`를 지정한다. 라벨은 병렬로 출력하고, 지도 스캔 취소가 확인되면 사진 스캔을 시작한다. 장비와 모델은 모의 실행한다. |
 | `visit-request` | [도서관 열람 신청](src/bin/visit-request.rs). 실행 준비 시 열람실 업무인지 확인하고, 자료 도착과 방문 시간 입력 중 어느 실행에 답변이 남았는지 구분한다. 메모리 저장소와 합성 모델을 쓴다. |

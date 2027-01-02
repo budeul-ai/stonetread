@@ -24,6 +24,7 @@ pub use time::UtcDateTime;
 /// `public_messages` is a separate, opt-in group. Forward it only when
 /// the inner store already applies every projection of [`Store::messages`](crate::Store::messages).
 /// Otherwise the default uses the wrapper's own `messages` implementation.
+/// Opt into `message_tails` only when both `thread` and `messages` are unfiltered.
 /// Forward `run_admission` only if the wrapper preserves both `run` and `runs`.
 /// Forward `run_event_range` only when `run` and `thread_heads` are unfiltered.
 /// Enable `progress_rows` only on wrappers that preserve `run` and `questions` access.
@@ -55,6 +56,14 @@ macro_rules! forward_store_methods {
                 query: &'a $crate::store::QuestionSearch,
                 known: &'a std::collections::BTreeMap<String, ($crate::ThreadId, u64)>,
             ) -> $crate::StoreFuture<'a, ($crate::store::QuestionBatch, Vec<String>)>;
+        );
+    };
+    (@group $receiver:tt message_tails) => {
+        $crate::forward_store_methods!(@methods $receiver;
+            fn message_tails<'a>(
+                &'a self,
+                threads: &'a [$crate::ThreadId],
+            ) -> $crate::StoreFuture<'a, Vec<$crate::store::MessageTail>>;
         );
     };
     (@group $receiver:tt public_messages) => {
