@@ -2,7 +2,7 @@
 //! execute its turns. Each agent instance owns one private journal.
 mod approvals;
 mod inbox;
-pub use inbox::{QuestionPage, QuestionsFor};
+pub use inbox::{QuestionPage, QuestionTaskContext, QuestionsFor};
 mod board;
 mod clock;
 mod delegation;
@@ -10,7 +10,7 @@ pub(crate) use delegation::configuration;
 mod inputs;
 pub use inputs::{TaskEvent, TaskInputKey, TaskInputReceipt, TaskInputStatus};
 mod observer;
-pub use observer::{FinishedTask, TaskNotice, TaskObserverFn, WaitingTask};
+pub use observer::{FinishedTask, TaskMember, TaskNotice, TaskObserverFn, WaitingTask};
 mod observation;
 pub use observation::TaskInputObservation;
 mod outcomes;
@@ -518,6 +518,16 @@ impl TaskHandle {
         crate::visibility::ensure_thread(&*self.inner.store, &self.thread).await?;
         Ok(view)
     }
+    /// Read a single tree, including completed tasks, in the same order as
+    /// the conversation listing. The requester must own the root. Authorize
+    /// the conversation and the individual results before disclosing them.
+    pub async fn family(&self, by: &Author) -> Result<Vec<TaskSnapshot>> {
+        let team = self.outcome_team(by).await?;
+        let tasks = team.jobs.into_values().map(|j| j.view).collect();
+        crate::visibility::ensure_thread(&*self.inner.store, &self.thread).await?;
+        Ok(tasks)
+    }
+
     /// Stable server message ID used if this task's result is published.
     #[must_use]
     pub fn result_message_id(&self) -> stonetread_core::MessageId {
@@ -710,14 +720,63 @@ impl Engine {
 
     /// Attach to an authorized task in the given conversation.
     pub async fn task_handle(&self, thread: &ThreadId, id: &str) -> Result<TaskHandle> {
+        Ok(self.open_task(thread, id).await?.0)
+    }
+
+    /// Attach and read the current snapshot with one lookup. The handle
+    /// never caches it; later snapshot calls see subsequent commits.
+    pub async fn open_task(
+        &self,
+        thread: &ThreadId,
+        id: &str,
+    ) -> Result<(TaskHandle, TaskSnapshot)> {
         thread.validate()?;
         let handle = TaskHandle {
             inner: self.inner.clone(),
             thread: thread.clone(),
             id: id.into(),
         };
-        handle.snapshot().await?;
-        Ok(handle)
+        let task = handle.snapshot().await?;
+        Ok((handle, task))
+    }
+
+    /// Read the requested trees only. The trusted host authorizes the
+    /// conversation and checks each task before exposing its private fields.
+    pub async fn tasks_for_requests(
+        &self,
+        thread: &ThreadId,
+        ids: &[&str],
+    ) -> Result<Vec<TaskSnapshot>> {
+        thread.validate()?;
+        let mut keys = std::collections::BTreeMap::new();
+        for &id in ids {
+            stonetread_core::MessageId::from(id).validate()?;
+            keys.insert(root_key(thread, id), id);
+        }
+        let roots = keys.keys().cloned().collect::<Vec<_>>();
+        let mut tasks = Vec::new();
+        for chunk in roots.chunks(100) {
+            let mut rows = storage(&self.inner)?.teams_by_root(chunk).await?;
+            rows.sort_unstable_by(|a, b| a.root.cmp(&b.root));
+            for row in rows {
+                let Some(id) = keys.remove(&row.root) else {
+                    return Err(Error::store("unexpected task tree"));
+                };
+                let team = decode(&row)?;
+                let root = &team.job(&row.root)?.view;
+                if row.thread != *thread
+                    || root.id != row.root
+                    || root.root_id != row.root
+                    || root.parent_id.is_some()
+                    || root.request_id.as_deref().is_some_and(|v| v != id)
+                {
+                    return Err(Error::store("invalid task tree for request"));
+                }
+                tasks.extend(team.jobs.into_values().map(|j| j.view));
+            }
+        }
+        crate::visibility::ensure_thread(&*self.inner.store, thread).await?;
+        Ok(tasks)
     }
     /// Application-level task history. Enforce the caller's access before displaying it.
     pub async fn tasks(&self, thread: &ThreadId) -> Result<Vec<TaskSnapshot>> {

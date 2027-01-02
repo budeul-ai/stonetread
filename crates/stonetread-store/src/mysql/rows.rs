@@ -246,6 +246,30 @@ pub(super) fn stored_message(row: &MySqlRow) -> Res<StoredMessage> {
     })
 }
 
+/// Only the immutable fields required to reconstruct a model's tool request.
+pub(super) const MESSAGE_CALL_COLUMNS: &str = "c.tool_call_key, c.name, c.arguments, c.runs_on, \
+    c.account, c.account_owner, c.tool_target";
+
+pub(super) fn message_call(row: &MySqlRow) -> Res<stonetread_core::ToolCall> {
+    let name: String = row.try_get("name")?;
+    let runs_on: String = row.try_get("runs_on")?;
+    let runs_on = RunsOn::parse(&runs_on).ok_or_else(|| bad("place a tool runs", &runs_on))?;
+    let toolset = (runs_on == RunsOn::Toolset)
+        .then(|| stonetread_core::split_toolset_tool(&name).map(|(set, _)| set.to_owned()))
+        .flatten();
+    let mut call = stonetread_core::ToolCall::new(
+        row.try_get::<String, _>("tool_call_key")?,
+        name,
+        row.try_get::<String, _>("arguments")?,
+    )
+    .runs_on(runs_on);
+    call.toolset = toolset;
+    call.account = row.try_get("account")?;
+    call.account_owner = author(row.try_get("account_owner")?);
+    call.target = tool_target(row)?;
+    Ok(call)
+}
+
 /// A tool call's columns (`c`, its thread `t`).
 pub(super) const CALL_COLUMNS: &str = "t.scope_key, c.tool_call_key, \
      (SELECT cr.run_key FROM st_runs cr WHERE cr.id = c.run_id) AS run_key, c.message_seq, \

@@ -113,6 +113,30 @@ pub async fn rd1_public_id_seeks_within_one_scope_and_preserves_projection(h: &H
     let agent = seek("second").run("public").roles([Role::Assistant]);
     assert_eq!(h.second.messages(&agent).await.unwrap(), rows[6..]);
     assert_eq!(rows[6].tool_calls.len(), 2);
+    let keys: Vec<_> = [
+        "second",
+        "notice",
+        "Notice",
+        "hidden",
+        "only-targeted",
+        "missing",
+        "second",
+    ]
+    .into_iter()
+    .map(|key| (ThreadId::from("room"), key.into()))
+    .collect();
+    assert_eq!(
+        h.second.public_messages(&keys).await.unwrap(),
+        [
+            Some(rows[6].clone()),
+            Some(rows[3].clone()),
+            Some(rows[2].clone()),
+            None,
+            None,
+            None,
+            Some(rows[6].clone())
+        ]
+    );
     for query in [
         seek("missing"),
         seek("hidden"),

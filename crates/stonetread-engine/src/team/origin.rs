@@ -27,6 +27,27 @@ pub struct TaskOrigin {
 }
 
 impl TaskOrigin {
+    pub(super) async fn check_link(
+        &self,
+        inner: &super::Inner,
+        by: &Author,
+        root: &str,
+    ) -> Result<()> {
+        let run = visibility::read_run(&inner.reads(), &self.run).await?;
+        if run.requested_by.as_ref() != Some(by)
+            || run.request.task_roots.get(&self.call).map(String::as_str) != Some(root)
+            || run.request.agent_instance != self.agent_instance
+            || run.agent != self.launcher
+            || run.request.subagent_parent.is_some()
+            || run.request.team.is_some()
+            || run.request.dispatch_id.is_some()
+            || run.scope != self.request.scope
+        {
+            return Err(invalid("unknown task"));
+        }
+        Ok(())
+    }
+
     pub(super) async fn from_run(live: &Live, exec: &Exec, lead: &AgentKey) -> Result<Self> {
         let run = live.owned.record.run_ref();
         // begin_step can absorb a queued message since the worker was acquired.
@@ -71,18 +92,7 @@ impl TaskHandle {
             return Err(invalid("unknown task"));
         }
         if let Some(origin) = &team.origin {
-            let run = visibility::read_run(&self.inner.reads(), &origin.run).await?;
-            if run.requested_by.as_ref() != Some(by)
-                || run.request.task_roots.get(&origin.call) != Some(&record.root)
-                || run.request.agent_instance != origin.agent_instance
-                || run.agent != origin.launcher
-                || run.request.subagent_parent.is_some()
-                || run.request.team.is_some()
-                || run.request.dispatch_id.is_some()
-                || run.scope != origin.request.scope
-            {
-                return Err(invalid("unknown task"));
-            }
+            origin.check_link(&self.inner, by, &record.root).await?;
         }
         visibility::ensure_thread(&*self.inner.store, &self.thread).await?;
         Ok(team.origin)

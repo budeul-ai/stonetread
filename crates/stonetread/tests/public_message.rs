@@ -43,6 +43,16 @@ impl Store for Wrapped {
 }
 
 impl Intercept {
+    fn run<'a>(
+        &'a self,
+        run: &'a stonetread_core::RunRef,
+    ) -> StoreFuture<'a, Option<stonetread_core::RunRecord>> {
+        if run.run_id.as_str() == "filtered" {
+            return Box::pin(async { Err(stonetread::Error::store("filtered run")) });
+        }
+        self.store.run(run)
+    }
+
     fn record_input<'a>(
         &'a self,
         input: ThreadInput,
@@ -237,7 +247,7 @@ async fn verify(store: Arc<dyn Store>, legacy: bool) -> anyhow::Result<()> {
         runtime.public_message(&thread, &note.id).await?,
         Some(saved)
     );
-    // A wrapper deletes the conversation after reading the row but before returning it.
+    check_projection(&runtime, &thread, &other).await?;
     assert_eq!(
         runtime
             .public_message(&thread, "delete")
@@ -258,8 +268,120 @@ async fn verify(store: Arc<dyn Store>, legacy: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
+async fn check_projection(
+    runtime: &Runtime,
+    thread: &ThreadId,
+    other: &ThreadId,
+) -> anyhow::Result<()> {
+    let projected = runtime
+        .public_messages(&[
+            (thread.clone(), "restricted".into()),
+            (other.clone(), "notice".into()),
+            (thread.clone(), "redacted".into()),
+            (thread.clone(), "hidden".into()),
+            (thread.clone(), "personal".into()),
+            (thread.clone(), "restricted".into()),
+        ])
+        .await?;
+    assert_eq!(
+        projected[0].as_ref().expect("projected message").content,
+        "projected"
+    );
+    assert_eq!(
+        projected[1].as_ref().expect("other thread").content,
+        "different thread"
+    );
+    assert!(projected[2..5].iter().all(Option::is_none));
+    assert_eq!(projected[5], projected[0]);
+    assert_eq!(
+        runtime
+            .public_messages(&[
+                (other.clone(), "notice".into()),
+                (thread.clone(), "unavailable".into())
+            ])
+            .await
+            .expect_err("a projection error cannot return a partial page")
+            .code(),
+        ErrorCode::StoreFailed
+    );
+    // A wrapper deletes the conversation after reading the row but before returning it.
+    assert_eq!(
+        runtime
+            .public_messages(&[
+                (other.clone(), "notice".into()),
+                (thread.clone(), "delete".into())
+            ])
+            .await
+            .expect_err("batch tombstone")
+            .code(),
+        ErrorCode::ThreadDeleted
+    );
+    Ok(())
+}
+
+async fn exact_batch(store: impl Store + 'static) -> anyhow::Result<()> {
+    let rt = Runtime::builder()
+        .store(store)
+        .model_provider(ScriptedProvider::new())
+        .agent(support::scripted_agent("guide", vec![]))
+        .build()
+        .await?;
+    assert_eq!(rt.public_messages(&[]).await?, vec![]);
+    let mut keys = Vec::new();
+    for i in 0..100 {
+        let thread = ThreadId::from(format!("archive-{i}"));
+        let id = stonetread::MessageId::from(format!("record-{i}"));
+        rt.append(&thread, [Message::user(format!("copy-{i}")).id(&id)])
+            .await?;
+        keys.push((thread, id));
+    }
+    keys.reverse();
+    let rows = rt.public_messages(&keys).await?;
+    assert_eq!(rows.len(), 100);
+    for (i, row) in rows.iter().enumerate() {
+        assert_eq!(
+            row.as_ref().expect("entry").content,
+            format!("copy-{}", 99 - i)
+        );
+    }
+    let mut pairs = vec![
+        keys[0].clone(),
+        keys[1].clone(),
+        keys[0].clone(),
+        (keys[1].0.clone(), keys[0].1.clone()),
+        (ThreadId::from("unknown"), keys[1].1.clone()),
+    ];
+    let batch = rt.public_messages(&pairs).await?;
+    assert_eq!(batch[..2], rows[..2]);
+    assert_eq!(batch[0], batch[2]);
+    assert!(batch[3..].iter().all(Option::is_none));
+    keys.push(pairs[1].clone());
+    assert_eq!(
+        rt.public_messages(&keys)
+            .await
+            .expect_err("too many pairs")
+            .code(),
+        ErrorCode::InvalidArgument
+    );
+    pairs.push((ThreadId::from("bad thread"), "record".into()));
+    assert_eq!(
+        rt.public_messages(&pairs)
+            .await
+            .expect_err("dirty key")
+            .code(),
+        ErrorCode::InvalidId
+    );
+    rt.shutdown().await;
+    assert_eq!(
+        rt.public_messages(&[]).await.expect_err("closed").code(),
+        ErrorCode::ShutDown
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn public_message_on_memory() -> anyhow::Result<()> {
+    exact_batch(MemoryStore::new()).await?;
     verify(Arc::new(MemoryStore::new()), false).await
 }
 
@@ -301,5 +423,19 @@ async fn public_message_on_mysql() -> anyhow::Result<()> {
     let Some(db) = stonetread_store::testing::TestDatabase::create("st_public_id").await else {
         return Ok(());
     };
+    exact_batch(db.store()).await?;
     verify(Arc::new(db.store()), false).await
+}
+
+#[tokio::test]
+async fn batch_reads_do_not_opt_a_filtering_store_into_raw_progress() {
+    let wrapper = Wrapped {
+        inner: Intercept {
+            store: Arc::new(MemoryStore::new()),
+            reads: Arc::default(),
+            legacy: false,
+        },
+    };
+    let runs = [stonetread_core::RunRef::threadless("filtered")];
+    assert!(wrapper.progress_rows(&runs).await.is_err());
 }

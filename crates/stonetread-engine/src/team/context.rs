@@ -23,7 +23,7 @@ impl TaskHandle {
 }
 
 impl Team {
-    fn context_agents(&self, id: &str) -> Result<Vec<AgentKey>> {
+    pub(super) fn context_agents(&self, id: &str) -> Result<Vec<AgentKey>> {
         let mut agents = BTreeSet::new();
         let mut parent = self.job(id)?.view.parent_id.as_deref();
         let mut ancestors = BTreeSet::new();

@@ -20,6 +20,11 @@ pub use time::UtcDateTime;
 /// The `reads` group includes `run_history`, `execution_context` and
 /// `subscription_reads`. The latter includes `run_records` and `journal_reads`.
 /// The `grants` group includes `grant_lookup`.
+/// `recheck_questions` is opt-in. Use the default if your wrapper filters question candidates.
+/// `public_messages` is a separate, opt-in group. Forward it only when
+/// the inner store already applies every projection of [`Store::messages`](crate::Store::messages).
+/// Otherwise the default uses the wrapper's own `messages` implementation.
+/// Enable `progress_rows` only on wrappers that preserve `run` and `questions` access.
 /// To expose only run-body queries, forward `run_records, run_history, grant_lookup`.
 /// [`Store::team_store`](crate::Store::team_store),
 /// [`Store::supports_stop_observers`](crate::Store::supports_stop_observers),
@@ -41,6 +46,23 @@ macro_rules! forward_store_methods {
             self.$inner.$name($($arg),*)
         }
     };
+    (@group $receiver:tt recheck_questions) => {
+        $crate::forward_store_methods!(@methods $receiver;
+            fn recheck_questions<'a>(
+                &'a self,
+                query: &'a $crate::store::QuestionSearch,
+                known: &'a std::collections::BTreeMap<String, ($crate::ThreadId, u64)>,
+            ) -> $crate::StoreFuture<'a, ($crate::store::QuestionBatch, Vec<String>)>;
+        );
+    };
+    (@group $receiver:tt public_messages) => {
+        $crate::forward_store_methods!(@methods $receiver;
+            fn public_messages<'a>(
+                &'a self,
+                keys: &'a [($crate::ThreadId, $crate::MessageId)],
+            ) -> $crate::StoreFuture<'a, Vec<Option<$crate::StoredMessage>>>;
+        );
+    };
     (@group $receiver:tt run_records) => {
         $crate::forward_store_methods!(@methods $receiver;
             fn run<'a>(&'a self, run: &'a $crate::RunRef) -> $crate::StoreFuture<'a, Option<$crate::RunRecord>>;
@@ -60,6 +82,13 @@ macro_rules! forward_store_methods {
                 &'a self,
                 query: &'a $crate::QuestionQuery,
             ) -> $crate::StoreFuture<'a, Vec<$crate::QuestionRecord>>;
+        );
+    };
+    (@group $receiver:tt progress_rows) => {
+        $crate::forward_store_methods!(@methods $receiver;
+            fn progress_rows<'a>(
+                &'a self, runs: &'a [$crate::RunRef],
+            ) -> $crate::StoreFuture<'a, Vec<($crate::RunRecord, Vec<$crate::QuestionRecord>)>>;
         );
     };
     (@group $receiver:tt run_history) => {

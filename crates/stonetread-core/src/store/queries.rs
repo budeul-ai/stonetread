@@ -374,3 +374,64 @@ impl RunQuery {
         self
     }
 }
+
+// Keep intercepting stores on their own messages implementation.
+pub(super) async fn public_message(
+    store: &(impl crate::Store + ?Sized),
+    thread: &crate::ThreadId,
+    id: &crate::MessageId,
+) -> crate::Result<Option<crate::StoredMessage>> {
+    use crate::{Error, ErrorCode, store::MAX_OUTPUT_PAGE_SCAN};
+    thread.validate()?;
+    id.validate()?;
+    let mut query = MessageQuery::new(thread)
+        .visible_only()
+        .limit(MAX_OUTPUT_PAGE_SCAN);
+    query.public_id_hint = Some(id.clone());
+    // A projecting wrapper may filter an entire page after LIMIT. Without
+    // exact lookups, bound the scan once and advance by source positions.
+    let head = if store.supports_public_id_hint() {
+        None
+    } else {
+        match store.thread(&query.scope).await? {
+            None => return Ok(None),
+            Some(record) if record.deleted_at.is_some() => {
+                return Err(Error::new(
+                    ErrorCode::ThreadDeleted,
+                    "the conversation has been deleted",
+                ));
+            }
+            Some(record) => Some(record.last_message_seq),
+        }
+    };
+    let found = loop {
+        if let Some(head) = head {
+            if query.after_seq >= head {
+                break None;
+            }
+            query.through_seq = Some(
+                query
+                    .after_seq
+                    .saturating_add(u64::from(MAX_OUTPUT_PAGE_SCAN))
+                    .min(head),
+            );
+        }
+        let rows = store.messages(&query).await?;
+        if rows.iter().any(|row| {
+            row.seq <= query.after_seq || query.through_seq.is_some_and(|end| row.seq > end)
+        }) {
+            return Err(Error::store("unexpected conversation message position"));
+        }
+        if let Some(row) = rows
+            .into_iter()
+            .find(|row| &row.id == id && row.visible && row.for_agent.is_none())
+        {
+            break Some(row);
+        }
+        let Some(end) = query.through_seq else {
+            break None;
+        };
+        query.after_seq = end;
+    };
+    Ok(found)
+}

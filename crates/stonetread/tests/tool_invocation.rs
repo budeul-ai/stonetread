@@ -257,6 +257,8 @@ async fn assert_private_and_purge(
     assert!(rt.tool_invocation(&root, &requester()).await.is_err());
     for run in [&RunRef::threadless(&root), resumed] {
         let opened = rt.run_handle(run);
+        assert!(opened.tool_results(&requester()).await.is_err());
+        assert!(opened.tool_results(&owner()).await.is_err());
         assert!(matches!(
             opened.messages().await,
             Err(error) if error.code() == ErrorCode::RunNotFound

@@ -102,6 +102,9 @@ async fn restart(
         .await??
         .unwrap();
     assert_eq!(pending.len(), 2);
+    let batch = task.tool_results(&owner).await?;
+    assert_eq!(batch.len(), 2);
+    assert!(batch.iter().all(|(_, proof)| proof.is_none()));
     let pending_calls = task.tool_outcomes(&owner).await?;
     for candidate in &pending_calls {
         assert!(task.tool_result(&owner, candidate).await?.is_none());
@@ -146,6 +149,13 @@ async fn restart(
         assert!(task.tool_dispatch(&owner, &forged).await.is_err());
     }
     let result = task.tool_result(&owner, yes).await?.unwrap();
+    let batch = task.tool_results(&owner).await?;
+    assert_eq!(batch.len(), 2);
+    assert_eq!(batch.iter().filter(|(_, p)| p.is_some()).count(), 1);
+    assert!(batch.iter().any(
+        |(meta, proof)| meta.reason == Some(ToolOutcomeReason::UserRejected) && proof.is_none()
+    ));
+    assert!(task.tool_results(&Author::user("other")).await.is_err());
     assert_eq!(result.content, OUTPUT);
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&result.arguments)?["reader"],
@@ -206,6 +216,12 @@ async fn check_recovered(
     );
     let again = restored.task_handle(thread, id).await?;
     assert_eq!(again.tool_result(owner, yes).await?.unwrap().reference, old);
+    let rows = again.tool_results(owner).await?;
+    assert!(rows.iter().any(
+        |(meta, proof)| proof.as_ref().is_some_and(|p| p.reference == old
+            && meta == &p.call
+            && p.requested_by.as_ref() == Some(owner))
+    ));
     let sent = again.tool_dispatch(owner, yes).await?.unwrap();
     assert_eq!(sent.arguments, exact.arguments);
     assert_eq!(sent.approved_by.as_ref(), Some(owner));
@@ -226,6 +242,7 @@ async fn check_recovered(
     assert!(again.tool_result(&stranger, yes).await.is_err());
     assert!(again.tool_dispatch(&stranger, yes).await.is_err());
     assert!(again.tool_outcomes(&stranger).await.is_err());
+    assert!(again.tool_results(&stranger).await.is_err());
     let meta = original.tool_call(&yes.tool_call_id).await?.unwrap();
     assert_eq!(meta, exact.call);
     assert_redacted(&serde_json::to_string(&meta)?);
@@ -277,6 +294,10 @@ async fn unknown_is_not_a_successful_response() -> anyhow::Result<()> {
     let entry = task.tool_outcomes(&owner).await?.remove(0);
     assert_eq!(entry.reason, Some(ToolOutcomeReason::ResultUnknown));
     assert!(task.tool_result(&owner, &entry).await?.is_none());
+    let rows = task.tool_results(&owner).await?;
+    assert!(
+        matches!(rows.as_slice(), [(meta, None)] if meta.reason == Some(ToolOutcomeReason::ResultUnknown))
+    );
     let lost = task.tool_dispatch(&owner, &entry).await?.unwrap();
     assert_eq!(lost.admission.allowed_by, stonetread::AllowedBy::Gate);
     assert!(lost.approved_by.is_none());
@@ -400,6 +421,7 @@ async fn toolset_membership_is_pinned_and_a_second_task_cannot_claim_the_call() 
         .then_text("Other");
     let listing = ScriptedToolset::new("catalog")
         .account("private-account")
+        .target(stonetread::ToolTarget::new("library", "west")?)
         .tool("find", "Lookup")
         .returns("find", json!(OUTPUT))
         .effect("find", ToolEffect::ReadOnly)
@@ -431,18 +453,32 @@ async fn toolset_membership_is_pinned_and_a_second_task_cannot_claim_the_call() 
     assert!(!format!("{verified:?}").contains("private-account"));
     let sent = first.tool_dispatch(&owner, &entry).await?.unwrap();
     assert!(!format!("{sent:?}").contains("private-account"));
+    let rows = first.tool_results(&owner).await?;
+    assert!(
+        matches!(rows.as_slice(), [(meta, Some(proof))] if meta == &verified.call && proof.connection == sent.connection && proof.target == sent.target)
+    );
+    assert_eq!(
+        verified.target,
+        Some(stonetread::ToolTarget::new("library", "west")?)
+    );
+    assert_eq!(
+        verified.connection.as_ref().unwrap().id(),
+        "private-account"
+    );
     assert_eq!(sent.connection.unwrap().id(), "private-account");
     let second = rt
         .start_task(TaskRequest::new(&thread, "desk", &owner, "two", "Other"))
         .await?;
     second.wait().await?;
     assert!(second.tool_dispatch(&owner, &entry).await.is_err());
+    assert!(second.tool_results(&owner).await?.is_empty());
     assert!(second.tool_result(&owner, &entry).await?.is_none());
     let mut wrong = entry.clone();
     wrong.toolset = None;
     assert!(first.tool_dispatch(&owner, &wrong).await.is_err());
     assert!(first.tool_result(&owner, &wrong).await?.is_none());
     rt.delete_thread(&thread).await?;
+    assert!(first.tool_results(&owner).await.is_err());
     assert!(!matches!(
         first.tool_result(&owner, &entry).await,
         Ok(Some(_))
@@ -451,6 +487,33 @@ async fn toolset_membership_is_pinned_and_a_second_task_cannot_claim_the_call() 
     rt.shutdown().await;
     model.assert_done();
     Ok(())
+}
+
+async fn lookup_desk(model: &ScriptedProvider) -> anyhow::Result<Runtime> {
+    let tool = Tool::builder("locate")
+        .description("Locate")
+        .function(|_, _| async { Ok::<_, ToolError>(OUTPUT) })
+        .effect(ToolEffect::ReadOnly)
+        .open();
+    let rt = Runtime::builder()
+        .store(MemoryStore::new())
+        .model_provider(model.clone())
+        .agent(
+            Agent::builder("lead")
+                .model("scripted:lead")
+                .collaboration(Collaboration::new())
+                .subagent(Subagent::new("worker").description("Find books"))
+                .build()?,
+        )
+        .agent(
+            Agent::builder("worker")
+                .model("scripted:worker")
+                .tool(tool)
+                .build()?,
+        )
+        .build()
+        .await?;
+    Ok(rt)
 }
 
 #[tokio::test]
@@ -480,29 +543,7 @@ async fn a_reused_journal_does_not_give_the_followup_access_to_the_earlier_call(
                 Reply::text("Checked"),
             ],
         );
-    let tool = Tool::builder("locate")
-        .description("Locate")
-        .function(|_, _| async { Ok::<_, ToolError>(OUTPUT) })
-        .effect(ToolEffect::ReadOnly)
-        .open();
-    let rt = Runtime::builder()
-        .store(MemoryStore::new())
-        .model_provider(model.clone())
-        .agent(
-            Agent::builder("lead")
-                .model("scripted:lead")
-                .collaboration(Collaboration::new())
-                .subagent(Subagent::new("worker").description("Find books"))
-                .build()?,
-        )
-        .agent(
-            Agent::builder("worker")
-                .model("scripted:worker")
-                .tool(tool)
-                .build()?,
-        )
-        .build()
-        .await?;
+    let rt = lookup_desk(&model).await?;
     let thread = ThreadId::generate();
     let owner = Author::user("staff");
     let request = TaskRequest::new(&thread, "lead", &owner, "batch", "Find the copy twice");
@@ -542,6 +583,17 @@ async fn a_reused_journal_does_not_give_the_followup_access_to_the_earlier_call(
     );
     assert!(after.tool_result(&owner, &entry).await?.is_none());
     let later = after.tool_outcomes(&owner).await?.remove(0);
+    let current = after.tool_results(&owner).await?;
+    assert!(matches!(current.as_slice(), [(call,Some(_))] if call.run.run_id == later.run_id));
+    let tree = root.tool_results(&owner).await?;
+    for id in [&entry.run_id, &later.run_id] {
+        assert_eq!(
+            tree.iter()
+                .filter(|(c, p)| c.run.run_id == *id && p.is_some())
+                .count(),
+            1
+        );
+    }
     let mut forged = entry;
     forged.origin = later.origin.clone();
     assert!(after.tool_result(&owner, &forged).await?.is_none());
@@ -561,6 +613,7 @@ struct Reads {
     store: MemoryStore,
     change: AtomicUsize,
     payload_queries: AtomicUsize,
+    batch_queries: AtomicUsize,
 }
 
 impl std::ops::Deref for Reads {
@@ -584,10 +637,34 @@ impl Reads {
                 match self.change.load(Ordering::SeqCst) {
                     10 => snapshot.key = "other-agent".into(),
                     11 => snapshot.definition_revision = Some("changed-definition".into()),
+                    12 => snapshot.toolsets[0].account = Some("different-connection".into()),
+                    13 => snapshot.toolsets[0].owner_id = Some("user:other".into()),
+                    14 => {
+                        snapshot.toolsets[0].target =
+                            Some(stonetread::ToolTarget::new("library", "south")?);
+                    }
                     _ => (),
                 }
             }
             Ok(row)
+        })
+    }
+
+    fn questions<'a>(
+        &'a self,
+        query: &'a stonetread::store::QuestionQuery,
+    ) -> stonetread::store::StoreFuture<'a, Vec<stonetread::store::QuestionRecord>> {
+        Box::pin(async move {
+            let mut rows = stonetread::Store::questions(&self.store, query).await?;
+            for q in &mut rows {
+                match self.change.load(Ordering::SeqCst) {
+                    18 => q.answer = Some(Answer::reject(&q.question_id).to_stored()),
+                    19 => q.answered_by = None,
+                    20 => q.body.agent_instance = Some("other-instance".into()),
+                    _ => (),
+                }
+            }
+            Ok(rows)
         })
     }
 
@@ -598,6 +675,21 @@ impl Reads {
         Box::pin(async move {
             let mut rows = stonetread::Store::messages(&self.store, query).await?;
             let change = self.change.load(Ordering::SeqCst);
+            if query.roles == [Role::Assistant, Role::Tool] && query.run.is_some() {
+                self.batch_queries.fetch_add(1, Ordering::SeqCst);
+                match change {
+                    15 => rows.retain(|m| m.role != Role::Assistant),
+                    16 => rows.retain(|m| m.role != Role::Tool),
+                    17 | 19 => {
+                        for row in rows.iter_mut().filter(|m| m.role == Role::Tool) {
+                            row.message.approved_by =
+                                (change == 17).then(|| Author::user("stranger"));
+                        }
+                    }
+                    _ => (),
+                }
+                return Ok(rows);
+            }
             if change > 0 {
                 self.payload_queries.fetch_add(1, Ordering::SeqCst);
                 assert_eq!(query.after_seq + 1, query.through_seq.unwrap());
@@ -705,5 +797,118 @@ async fn changed_source_or_unrelated_turn_never_resolves_a_saved_pointer() -> an
     ));
     rt.shutdown().await;
     model.assert_done();
+    Ok(())
+}
+
+#[tokio::test]
+async fn batch_keeps_the_requester_connection_owner_and_target_across_carriers()
+-> anyhow::Result<()> {
+    let by = Author::user("visitor");
+    let librarian = Author::user("librarian");
+    let target = stonetread::ToolTarget::new("library", "north")?;
+    let provider = ScriptedProvider::new()
+        .then(Reply::call("library__lookup", json!({})).and_call("library__lookup", json!({})))
+        .then_text("done");
+    let listing = ScriptedToolset::new("library")
+        .account("north-01")
+        .account_owner(librarian.clone())
+        .target(target.clone())
+        .tool("lookup", "lookup")
+        .returns("lookup", json!(OUTPUT))
+        .effect("lookup", ToolEffect::ReadOnly);
+    let reads = Arc::new(Reads::default());
+    let rt = Runtime::builder()
+        .store(Wrapped {
+            reads: reads.clone(),
+        })
+        .model_provider(provider.clone())
+        .agent(
+            Agent::builder("desk")
+                .model("scripted")
+                .toolset(listing)
+                .build()?,
+        )
+        .build()
+        .await?;
+    let first = rt
+        .run(
+            RunRequest::threadless("desk")
+                .agent_instance("branch-desk")
+                .requested_by(&by)
+                .message("Find both books"),
+        )
+        .await?;
+    let questions = first.wait().await?.pending_questions;
+    assert_eq!(questions.len(), 2);
+    let carrier = first
+        .answer(
+            [
+                Answer::approve(&questions[0].id),
+                Answer::reject(&questions[1].id),
+            ],
+            &librarian,
+        )
+        .await?;
+    carrier.wait().await?;
+    for handle in [&first, &carrier] {
+        reads.batch_queries.store(0, Ordering::SeqCst);
+        assert!(handle.tool_results(&librarian).await.is_err());
+        assert_eq!(reads.batch_queries.load(Ordering::SeqCst), 0);
+        let batch = handle.tool_results(&by).await?;
+        assert_eq!(reads.batch_queries.load(Ordering::SeqCst), 2);
+        assert_eq!(batch.len(), 2);
+        assert!(
+            batch
+                .iter()
+                .any(|(c, p)| c.status == ToolCallStatus::Rejected && p.is_none())
+        );
+        let proof = batch.into_iter().find_map(|(_, p)| p).unwrap();
+        assert_eq!(proof.requested_by.as_ref(), Some(&by));
+        assert_eq!(
+            proof.agent_instance.as_ref().unwrap().as_str(),
+            "branch-desk"
+        );
+        assert_eq!(proof.approved_by.as_ref(), Some(&librarian));
+        let connection = proof.connection.unwrap();
+        assert_eq!(connection.id(), "north-01");
+        assert_eq!(connection.owner(), Some(&librarian));
+        assert_eq!(proof.target.as_ref(), Some(&target));
+    }
+    for change in [12, 13, 14, 16, 17, 18, 19, 20] {
+        reads.change.store(change, Ordering::SeqCst);
+        let rows = first.tool_results(&by).await?;
+        assert_eq!(rows.len(), 2);
+        assert!(
+            rows.iter().all(|(_, proof)| proof.is_none()),
+            "change {change}"
+        );
+    }
+    reads.change.store(15, Ordering::SeqCst);
+    assert!(first.tool_results(&by).await.is_err());
+    reads.change.store(0, Ordering::SeqCst);
+    provider.assert_done();
+    rt.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn stopped_pending_calls_do_not_disappear_from_a_batch() -> anyhow::Result<()> {
+    let model = ScriptedProvider::new().then_call("hold", json!({"reader":INPUT}));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let rt = host(&MemoryStore::new(), &model, &calls).build().await?;
+    let by = Author::user("staff");
+    let run = rt
+        .run(
+            RunRequest::threadless("desk")
+                .requested_by(&by)
+                .message("Hold"),
+        )
+        .await?;
+    assert_eq!(run.wait().await?.pending_questions.len(), 1);
+    run.cancel().await?;
+    let batch = run.tool_results(&by).await?;
+    assert!(matches!(batch.as_slice(),[(meta,None)] if meta.status != ToolCallStatus::Succeeded));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    rt.shutdown().await;
     Ok(())
 }

@@ -1272,6 +1272,17 @@ impl Store for MysqlStore {
         })
     }
 
+    fn progress_rows<'a>(
+        &'a self,
+        runs: &'a [RunRef],
+    ) -> StoreFuture<'a, Vec<(RunRecord, Vec<QuestionRecord>)>> {
+        Box::pin(async move {
+            crate::checks::runs(runs)?;
+            self.retry(|| Box::pin(reads::progress_rows(self, runs)))
+                .await
+        })
+    }
+
     fn runs<'a>(&'a self, query: &'a RunQuery) -> StoreFuture<'a, Vec<RunRecord>> {
         Box::pin(async move {
             query.scope.validate()?;
@@ -1322,6 +1333,17 @@ impl Store for MysqlStore {
         })
     }
 
+    fn public_messages<'a>(
+        &'a self,
+        keys: &'a [(stonetread_core::ThreadId, stonetread_core::MessageId)],
+    ) -> StoreFuture<'a, Vec<Option<StoredMessage>>> {
+        Box::pin(async move {
+            crate::checks::public_messages(keys)?;
+            self.retry(|| Box::pin(reads::public_messages(self, keys)))
+                .await
+        })
+    }
+
     fn supports_public_id_hint(&self) -> bool {
         true
     }
@@ -1353,8 +1375,19 @@ impl Store for MysqlStore {
         query: &'a stonetread_core::store::QuestionSearch,
     ) -> StoreFuture<'a, stonetread_core::store::QuestionBatch> {
         Box::pin(async move {
+            let known = std::collections::BTreeMap::new();
+            Ok(self.recheck_questions(query, &known).await?.0)
+        })
+    }
+
+    fn recheck_questions<'a>(
+        &'a self,
+        query: &'a stonetread_core::store::QuestionSearch,
+        known: &'a std::collections::BTreeMap<String, (stonetread_core::ThreadId, u64)>,
+    ) -> StoreFuture<'a, (stonetread_core::store::QuestionBatch, Vec<String>)> {
+        Box::pin(async move {
             crate::checks::question_search(query)?;
-            self.retry(|| Box::pin(reads::question_candidates(self, query)))
+            self.retry(|| Box::pin(reads::question_candidates(self, query, known)))
                 .await
         })
     }

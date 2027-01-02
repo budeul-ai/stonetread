@@ -15,7 +15,7 @@ from stonetread import (
     ToolTarget,
     tool,
 )
-from stonetread.errors import InvalidArgumentError
+from stonetread.errors import InvalidArgumentError, RunNotFoundError
 from stonetread.mcp import McpToolset
 from stonetread.testing import Call, Reply, ScriptedProvider, Text
 
@@ -71,6 +71,12 @@ async def test_connection_and_destination_survive_approval() -> None:
         continuation = await rt.answer("room", [Answer.approve(q.id)], by=owner)
         await continuation.wait()
         assert calls == ["ok"]
+        [(metadata, proof)] = await result.tool_results(by=user)
+        assert proof and proof.call == metadata
+        assert proof.requested_by == user and proof.approved_by == owner
+        assert proof.connection == card and proof.target == north
+        with pytest.raises(RunNotFoundError):
+            await result.tool_results(by=owner)
         grant = await rt.grant(
             "lead", "inspect", connection=card, target=north, granted_by=owner,
             requested_by=user, thread="room",

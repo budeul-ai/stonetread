@@ -1,15 +1,35 @@
 //! The inbox is a projection of existing open questions, never another queue.
 //! A page belongs to one authenticated identity and one set of filters.
 
-use super::{Engine, decode, invalid, question_team, root_of};
+use super::{Engine, Team, decode, invalid, question_team, root_of};
 use futures::future::BoxFuture;
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use stonetread_core::{
     AgentInstanceId, Author, Error, PendingQuestion, QuestionKind, QuestionRecord, QuestionStatus,
     Result, RunRef, ThreadId, store::QuestionSearch,
 };
 use time::UtcDateTime;
+
+type Teams = HashMap<String, (ThreadId, u64, Team)>;
+
+/// Host-only provenance for the original task requester. Never an authorization.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct QuestionTaskContext {
+    /// Root task that owns the asking task.
+    pub root_id: String,
+    /// Root admission key, when recorded by the submitting worker.
+    pub root_request_id: Option<String>,
+    /// Same sorted report sources as `TaskHandle::context_agents`.
+    pub context_agents: Vec<stonetread_core::AgentKey>,
+}
+
+// Bind the entire immutable projection, including journal, run and question.
+// Keeping an extra copy of its potentially large arguments is unnecessary.
+fn card_key(q: &PendingQuestion) -> Option<[u8; 32]> {
+    Some(Sha256::digest(serde_json::to_vec(q).ok()?).into())
+}
 
 /// Visible questions in ascending creation order.
 #[derive(Debug)]
@@ -19,9 +39,19 @@ pub struct QuestionPage {
     /// Pass to `after` for more. A partially filtered page can be empty.
     pub next: Option<String>,
     cursors: Vec<String>,
+    contexts: HashMap<[u8; 32], QuestionTaskContext>,
 }
 
 impl QuestionPage {
+    /// Return this exact card's task provenance at the final page check, without I/O.
+    /// Only the original requester gets it. Ordinary runs and other approvers get
+    /// `None`. Recheck current access before disclosure or an answer.
+    #[must_use]
+    pub fn task_context(&self, question: &PendingQuestion) -> Option<&QuestionTaskContext> {
+        question.origin.task.as_ref()?;
+        self.contexts.get(&card_key(question)?)
+    }
+
     /// Continue just after this zero-based item when combining several inboxes.
     /// The cursor alone never authorizes an operation.
     #[must_use]
@@ -157,11 +187,12 @@ impl Engine {
         query.limit += 1; // Look ahead by one visible item.
         let mut next = None;
         let mut selected = Vec::with_capacity(count);
+        let mut teams = Teams::new();
         let store = &self.inner.store;
         query.now = store.now().await?;
         // Bound the work when many stale or hidden candidates precede the next page.
         'scan: for _ in 0..4 {
-            let (candidates, scanned) = self.candidates(&query).await?;
+            let (candidates, scanned) = self.candidates(&query, &mut teams).await?;
             let full = scanned.is_some();
             for (order, q) in candidates {
                 let at = (q.created_at, order);
@@ -204,13 +235,14 @@ impl Engine {
             query.after = None;
             query.recheck = selected.iter().map(|(id, _)| *id).collect();
             let live = self
-                .candidates(&query)
+                .candidates(&query, &mut teams)
                 .await?
                 .0
                 .into_iter()
                 .collect::<HashMap<_, _>>();
             selected.retain(|(id, q)| live.get(id).is_some_and(|row| row.to_pending() == *q));
         }
+        let contexts = task_contexts(&selected, by, &teams)?;
         let (cursors, items) = selected
             .into_iter()
             .map(|(id, q)| (cursor(key, (q.created_at, id)), q))
@@ -219,6 +251,7 @@ impl Engine {
             items,
             next,
             cursors,
+            contexts,
         })
     }
 
@@ -227,10 +260,30 @@ impl Engine {
     async fn candidates(
         &self,
         query: &QuestionSearch,
+        previous: &mut Teams,
     ) -> Result<(Vec<(u64, QuestionRecord)>, Option<(UtcDateTime, u64)>)> {
-        let mut batch = self.inner.store.question_candidates(query).await?;
         let mut teams = HashMap::new();
-        let now = i64::try_from(query.now.unix_timestamp_nanos() / 1_000_000).unwrap_or(i64::MAX);
+        let now = millis(query.now);
+        let mut batch = if query.recheck.is_empty() {
+            self.inner.store.question_candidates(query).await?
+        } else {
+            let mut known = BTreeMap::new();
+            for (root, (thread, version, team)) in previous.iter() {
+                if !team.due(now) && team.stops.is_empty() {
+                    known.insert(root.clone(), (thread.clone(), *version));
+                }
+            }
+            let (result, unchanged) = self.inner.store.recheck_questions(query, &known).await?;
+            for root in unchanged {
+                if known.contains_key(&root)
+                    && let Some(team) = previous.remove(&root)
+                {
+                    teams.insert(root, team);
+                }
+            }
+            previous.clear();
+            result
+        };
         for row in batch.teams {
             let team = decode(&row)?;
             let (row, team) = if team.due(now) || !team.stops.is_empty() {
@@ -239,7 +292,7 @@ impl Engine {
                 (row, team)
             };
             if row.active {
-                teams.insert(row.root, (row.thread, team));
+                teams.insert(row.root, (row.thread, row.version, team));
             }
         }
         let scanned = if batch.items.len() >= query.limit as usize {
@@ -250,7 +303,7 @@ impl Engine {
         batch.items.retain(|(_, q)| {
             let origin = &q.body.origin;
             let Some(id) = &origin.task else { return true };
-            let Some((thread, team)) = teams.get(root_of(id)) else {
+            let Some((thread, _, team)) = teams.get(root_of(id)) else {
                 return false;
             };
             let Some(job) = team.jobs.get(id) else {
@@ -263,8 +316,41 @@ impl Engine {
                 && job.view.agent_instance == q.body.agent_instance
                 && job.view.requested_by.as_deref() == q.body.requested_by.as_ref().map(Author::id)
         });
+        previous.extend(teams);
         Ok((batch.items, scanned))
     }
+}
+
+fn millis(now: UtcDateTime) -> i64 {
+    i64::try_from(now.unix_timestamp_nanos() / 1_000_000).unwrap_or(i64::MAX)
+}
+
+fn task_contexts(
+    selected: &[(u64, PendingQuestion)],
+    by: &Author,
+    teams: &Teams,
+) -> Result<HashMap<[u8; 32], QuestionTaskContext>> {
+    let mut contexts = HashMap::new();
+    for (_, q) in selected {
+        let Some(id) = &q.origin.task else { continue };
+        let root_id = root_of(id);
+        let Some((_, _, team)) = teams.get(root_id) else {
+            continue;
+        };
+        if &team.by != by || q.requested_by.as_ref() != Some(by) {
+            continue;
+        }
+        let key = card_key(q).ok_or_else(|| invalid("invalid question card"))?;
+        contexts.insert(
+            key,
+            QuestionTaskContext {
+                root_id: root_id.to_owned(),
+                root_request_id: team.job(root_id)?.view.request_id.clone(),
+                context_agents: team.context_agents(id)?,
+            },
+        );
+    }
+    Ok(contexts)
 }
 
 fn matches_query(q: &QuestionRecord, query: &QuestionSearch) -> bool {

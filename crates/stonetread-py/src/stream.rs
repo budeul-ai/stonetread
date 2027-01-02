@@ -341,12 +341,16 @@ impl TaskSubscription {
         facade: Arc<Facade>,
         thread: ThreadId,
         by: Author,
+        task_id: Option<String>,
     ) -> PyResult<Opening<'_, Self>> {
         let state = StreamState::new(None);
-        let opening = state.open(
-            py,
-            async move { facade.get()?.watch_tasks(&thread, &by).await },
-        )?;
+        let opening = state.open(py, async move {
+            let runtime = facade.get()?;
+            match task_id {
+                Some(id) => runtime.watch_task(&thread, &id, &by).await,
+                None => runtime.watch_tasks(&thread, &by).await,
+            }
+        })?;
         Ok((Self { state }, opening))
     }
 }

@@ -30,7 +30,9 @@ async def main() -> None:
 
         page = await rt.questions_for(reader, kind="approval")
         print([q.agent_instance for q in page.items])
-        [east] = (await rt.questions_for(reader, agent_instance="east")).items
+        east = next(q for q in page.items if q.agent_instance == "east")
+        source = page.task_context(east)
+        assert source and source.root_id == holds["east"].id and source.root_request_id == "hold"
         # 사용자가 선택한 동부 분관 요청만 승인한다.
         await rt.run_handle(east.run_ref).answer_once(
             [Answer.approve(east.id)], by=reader, request_id="approve-east",

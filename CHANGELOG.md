@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.5.1
+
+- Read exact public messages, selected task families and run progress in batches. Watch one task with the same file access checks as a conversation subscription.
+- Inspect the requesting agent's task context on a verified question page. Recheck pending decisions without fetching an unchanged team's full state twice.
+- Open a task with its checked snapshot. Correlate completion events with the launching request, accepted background tasks and completed descendants.
+- Inspect tool outcomes on runs and tasks, including the authenticated connection, fixed destination and approver of verified results. Keep failed or uncertain calls visible to the host.
+- Rust and Python include independent examples of these reads and observer hooks. No database migration is required.
+
 ## 0.5.0
 
 Breaking release for Rust and Python. See the [0.5 upgrade guide](docs/development/upgrade-0.5.0.md).

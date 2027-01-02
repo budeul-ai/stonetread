@@ -144,11 +144,20 @@ async def output_pages(store: MemoryStore | MysqlStore) -> None:
         with pytest.raises(ThreadNotFoundError):
             await rt.read_output_page("missing")
         await rt.append("t", [
-            Message.user("question"), replace(Message.assistant("hidden"), visible=False),
+            Message.user("question"), replace(Message.assistant("hidden", id="hidden"), visible=False),
             replace(Message.assistant("partial"), incomplete=True), Message.reasoning("thought"),
             Message.assistant("  first\n", id="first"),
             replace(Message.assistant("second", id="second"), tool_calls=[ToolCall("c", "lookup", "{}")]),
         ])
+        await rt.append("other", [Message.user("other room", id="first")])
+        keys = [("t", "first"), ("other", "first"), ("t", "hidden"), ("t", "first"), ("other", "no")]
+        [one, two, hidden, duplicate, missing] = await rt.public_messages(keys)
+        assert one and one == duplicate and one.content == "  first\n"
+        assert two and two.content == "other room"
+        assert hidden is None and missing is None
+        assert await rt.public_messages([]) == []
+        with pytest.raises(InvalidArgumentError):
+            await rt.public_messages([("t", "first")] * 101)
         empty = await rt.read_output_page("t", None, scan_limit=4)
         assert empty == OutputPage([], OutputCursor("t", 4, 6))
         assert empty.cursor.has_more()
@@ -175,6 +184,8 @@ async def output_pages(store: MemoryStore | MysqlStore) -> None:
         with pytest.raises(TypeError):
             await rt.read_output_page("t", asdict(saved))  # type: ignore[arg-type]
         await rt.delete_thread("t")
+        with pytest.raises(ThreadDeletedError):
+            await rt.public_messages(keys)
         with pytest.raises(ThreadDeletedError):
             await rt.read_output_page("t", saved)
 

@@ -72,6 +72,12 @@ show_result(done, calls);
 
 ```rust
 let page = runtime.questions_for(&me).await?;
+for question in &page.items {
+    if let Some(context) = page.task_context(question) {
+        // 호스트가 원 요청과 현재 열람 권한을 대조할 자료다.
+        let _ = (&context.root_id, &context.root_request_id, &context.context_agents);
+    }
+}
 let pending = runtime.questions_for(&me)
     .thread(&thread)
     .kind(QuestionKind::Approval)
@@ -88,6 +94,10 @@ if let Some(cursor) = &page.next {
 - 커서는 SDK와 호스트 사이의 위치 정보다. 서버는 세션·테넌트·원천을 확인하고 클라이언트에는 서버가 발급한 참조만 전달한다. 페이지 사이에 승인·만료·철회된 질문은 사라질 수 있다.
 - 맞춤 `may_view_question` 또는 `may_answer` 콜백이 있으면 모든 응답자를 미리 알 수 없다. 이때 서버가 접근을 허용한 `thread`나 `run`을 지정해야 한다. 목록 조회는 가상의 답으로 승인 정책을 시험하지 않는다.
 - 제출할 때 원래 카드와 질문이 발생한 Run을 보존한다. 실행 권한, 연결 소유자와 답변 내용을 다시 검사하고 같은 제출의 재전송에는 같은 요청 ID를 쓴다.
+
+`page.task_context(question)`은 원 요청자가 조회한 Task 질문에만 추가 조회 없이 근거를 제공한다. `root_request_id`는 루트 접수 키로, 기존 자료에 키가 없으면 `None`이다. `context_agents`는 `TaskHandle::context_agents`와 같은 기준으로 위임한 상위 Agent와 실제로 전달받은 보고의 작성자를 포함한다. 후속 업무에서 이어진 보고도 확인한다. 일반 Run, 다른 계정 소유자에게만 보이는 승인 카드, 변경된 질문에는 근거를 제공하지 않는다.
+
+근거는 해당 페이지를 조립한 시점에만 유효하다. 호스트 내부에서만 쓰고 브라우저나 모델에 보내지 않는다. 같은 조회에서 대화·루트·활성 상태·판본이 유지된 경우에만 팀 상태를 재사용한다. 중단·삭제·기한과 응답 권한은 계속 검사한다. 예제는 `examples/handbook/src/bin/circulation-inbox.rs`에서 실행할 수 있다.
 
 ```python
 from stonetread import Answer
@@ -272,6 +282,12 @@ cargo run --offline --locked --manifest-path examples/handbook/Cargo.toml --bin 
 1. `task.tool_outcomes(&owner).await?`로 업무와 하위 업무의 상태를 확인한다. 일반 실행의 원 호출 한 건은 `run.tool_call(&id).await?`로 읽는다. 두 조회 모두 호출 인자와 결과 본문을 반환하지 않는다.
 2. 허용된 자료 한 건만 `task.tool_result(&owner, &entry).await?` 또는 `run.tool_result(&id, Some(&owner)).await?`로 읽는다. 요청자 없는 실행은 `None`을 넘긴다. SDK는 호출을 만든 실행, 호출 순서와 인자, 응답 순번, 승인 표시, 실행 연결을 대조한다. 다른 요청자는 거절하며 거절·만료·결과 불명이나 출처가 맞지 않는 호출에는 검증한 결과가 없다.
 3. 재조회용으로 `result.reference`만 보관한다. 처음 조회한 `ToolResultRef`의 `run`으로 핸들을 열고 `pointer.resolve(&run, Some(&owner)).await?`를 호출한다. 같은 저장소에 원문이 남아 있고 판본이 일치해야 한다. 응답이 바뀌거나 사라졌으면 확인을 보류한다. 조회 실패가 재실행 사유가 되지는 않는다.
+
+여러 호출의 결과를 함께 확인할 때는 `run.tool_results(&requester).await?` 또는 `task.tool_results(&requester).await?`를 쓴다. 두 API 모두 요청자를 먼저 인증하고, 앱에서 해당 범위의 비공개 원문을 읽을 권한을 확인한 뒤 호출한다. Run은 원 요청과 그 승인을 이어 처리한 실행, Task는 해당 업무와 하위 업무를 읽는다. 다른 요청이나 같은 담당자의 후속 업무가 같은 저장 공간을 써도 별도 업무의 호출을 섞지 않는다.
+
+각 항목은 `(RunToolOutcome, Option<VerifiedToolResult>)`다. 거절·중단·대기·결과 불명과 대조에 실패한 응답은 호출 정보와 함께 `None`으로 남는다. 원 호출이 누락되거나 요청자의 실행 연결을 확인할 수 없으면 전체 조회를 거절한다. 조회 시점 이후의 호출은 포함하지 않으므로 업무 종료도 확인한다. [도서관 예제](../../examples/handbook/src/bin/library-pickup.rs)는 함께 요청한 두 건 중 승인된 한 건의 결과만 사용한다.
+
+성공 응답의 `requested_by`는 원 요청자이고 `agent_instance`는 호스트가 지정한 담당자다. `connection`에는 원 호출에 고정된 연결 ID와 소유자가, `target`에는 고정된 실행 대상이 들어 있다. 연결과 대상은 독립적으로 생략할 수 있다. 두 값과 승인 주체를 현재 서비스 정책에 다시 대조한 뒤 허용된 내용만 공개한다.
 
 `VerifiedToolResult.arguments`와 `content`는 저장된 문자열이다. 저장 전에 적용한 출력 제한도 그대로 반영된다. 이 값은 공개 화면이나 로그에 그대로 옮기지 않는다. 승인한 사람과 요청자가 다를 수 있으므로 앱에 필요한 승인자 조건은 `approved_by`로 확인한다. 실제 외부 반영 여부와 응답의 업무상 의미도 앱이 판단한다.
 

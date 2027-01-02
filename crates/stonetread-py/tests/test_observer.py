@@ -207,7 +207,7 @@ async def test_task_observer_retries_only_the_failed_delivery() -> None:
         result = await root.wait()
         await wait_until(lambda: len(called) == 2, timeout=8)
         assert called == [root.id, root.id]
-        assert saved == [FinishedTask(thread="a", task=result)]
+        assert saved == [FinishedTask(thread="a", task=result, context_agents=("mail",))]
 
 
 @pytest.mark.asyncio

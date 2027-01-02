@@ -51,7 +51,9 @@ async def test_task_results_follow_approval_and_survive_restart() -> None:
         )
 
     async with asyncio.timeout(30), host() as rt:
-        task = await rt.start_task("library", "shelf", "Collect", by=owner, request_id="hold")
+        task = await rt.start_task(
+            "library", "shelf", "Collect", by=owner, request_id="hold", agent_instance="desk-east",
+        )
         questions = await task.wait_for_questions(by=owner)
         assert questions and len(questions) == 2
         pending = (await task.tool_outcomes(by=owner))[0]
@@ -79,6 +81,16 @@ async def test_task_results_follow_approval_and_survive_restart() -> None:
         result = await task.tool_result(yes, by=owner)
         assert result and result.content == "private-bin" and "private-copy" in result.arguments
         assert result.approved_by == owner and result.allowed_by == "approval"
+        assert result.agent_instance == "desk-east" and result.requested_by == owner
+        assert result.connection is None and result.target is None
+        with pytest.raises(InvalidArgumentError):
+            await task.tool_results(by="user:other")
+        bundle = await task.tool_results(by=owner)
+        assert len(bundle) == 2
+        [found] = [proof for _, proof in bundle if proof is not None]
+        assert found.reference == result.reference
+        assert all(proof is None for call, proof in bundle if call.status == "rejected")
+        assert "private-bin" not in repr(bundle)
         pointer = result.reference
         assert pointer.result_run_id and pointer.result_run_id != pointer.run.run_id
         for secret in ["private-copy", "private-bin"]:
@@ -121,6 +133,8 @@ async def test_unknown_is_not_a_successful_response() -> None:
         await task.wait()
         [call] = await task.tool_outcomes(by=owner)
         assert call.reason == "result_unknown" and await task.tool_result(call, by=owner) is None
+        [(metadata, unknown)] = await task.tool_results(by=owner)
+        assert metadata.reason == "result_unknown" and unknown is None
         lost = await task.tool_dispatch(call, by=owner)
         assert lost and lost.allowed_by == "gate" and lost.approved_by is None
     model.assert_done()

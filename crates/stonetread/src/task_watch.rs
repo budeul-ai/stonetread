@@ -44,8 +44,16 @@ fn deleted(thread: &ThreadId) -> Error {
     )
 }
 
-async fn owned(engine: &Engine, thread: &ThreadId, by: &Author) -> Result<Vec<TaskSnapshot>> {
-    let mut tasks = engine.tasks(thread).await?;
+async fn owned(
+    engine: &Engine,
+    thread: &ThreadId,
+    by: &Author,
+    id: Option<&str>,
+) -> Result<Vec<TaskSnapshot>> {
+    let mut tasks = match id {
+        Some(id) => vec![engine.open_task(thread, id).await?.1],
+        None => engine.tasks(thread).await?,
+    };
     tasks.retain(|task| task.requested_by.as_deref() == Some(by.id()));
     Ok(tasks)
 }
@@ -56,23 +64,47 @@ impl Runtime {
     /// Each call registers before reading the first snapshot. Reconnect by calling again.
     /// File access is checked on every delivery. A denial ends the watch with an error.
     pub async fn watch_tasks(&self, thread: &ThreadId, by: &Author) -> Result<TaskWatch> {
+        self.watch_selected(thread, by, None).await
+    }
+
+    /// Like [`Self::watch_tasks`], for one existing task only. A follow-up
+    /// in the same journal is a different task. Never reads unrelated trees.
+    pub async fn watch_task(&self, thread: &ThreadId, id: &str, by: &Author) -> Result<TaskWatch> {
+        self.watch_selected(thread, by, Some(id.to_owned())).await
+    }
+
+    async fn watch_selected(
+        &self,
+        thread: &ThreadId,
+        by: &Author,
+        id: Option<String>,
+    ) -> Result<TaskWatch> {
         by.validate()?;
         let watch = crate::agui::watch(self, [thread]).await?;
-        let engine = self.task_watch_engine();
-        let first = owned(&engine, thread, by).await?;
+        let (engine, store) = self.task_watch_parts();
+        let first = owned(&engine, thread, by, id.as_deref()).await?;
         engine.check_task_files(thread, by, &first).await?;
-        let state = (watch, engine, by.clone(), first, Some(thread.clone()));
+        let state = (
+            watch,
+            engine,
+            by.clone(),
+            first,
+            Some((thread.clone(), store)),
+            id,
+        );
         // Keep the consumed notification and its snapshot read in the same stream
         // state, so select! cancellation cannot skip the final transition.
         let changes = stream::try_unfold(
             state,
-            |(mut watch, engine, owner, previous, initial)| async move {
-                if let Some(thread) = initial {
-                    // The first poll can follow registration by an arbitrary interval.
+            |(mut watch, engine, owner, previous, initial, id)| async move {
+                if let Some((thread, store)) = initial {
+                    // Registration can precede delivery by an arbitrary interval.
+                    // A plain text snapshot needs a tombstone check too.
                     engine.check_task_files(&thread, &owner, &previous).await?;
+                    stonetread_engine::visibility::ensure_thread(store.as_ref(), &thread).await?;
                     return Ok(Some((
                         previous.clone(),
-                        (watch, engine, owner, previous, None),
+                        (watch, engine, owner, previous, None, id),
                     )));
                 }
                 while let Some(change) = watch.next().await {
@@ -80,12 +112,12 @@ impl Runtime {
                     if change.deleted {
                         return Err(deleted(&change.thread_id));
                     }
-                    let next = owned(&engine, &change.thread_id, &owner).await?;
+                    let next = owned(&engine, &change.thread_id, &owner, id.as_deref()).await?;
                     if next != previous {
                         engine
                             .check_task_files(&change.thread_id, &owner, &next)
                             .await?;
-                        return Ok(Some((next.clone(), (watch, engine, owner, next, None))));
+                        return Ok(Some((next.clone(), (watch, engine, owner, next, None, id))));
                     }
                 }
                 Ok(None)

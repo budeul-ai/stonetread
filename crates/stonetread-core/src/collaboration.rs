@@ -188,6 +188,19 @@ pub struct TeamSteer<'a> {
 pub trait TeamStore: Send + Sync {
     /// Load a root by stable identity.
     fn team<'a>(&'a self, root: &'a str) -> StoreFuture<'a, Option<TeamRecord>>;
+    /// Fetch distinct requested roots, including settled trees. The engine
+    /// verifies each identity against the authorized conversation.
+    fn teams_by_root<'a>(&'a self, roots: &'a [String]) -> StoreFuture<'a, Vec<TeamRecord>> {
+        Box::pin(async move {
+            let mut rows = Vec::new();
+            for root in roots {
+                if let Some(team) = self.team(root).await? {
+                    rows.push(team);
+                }
+            }
+            Ok(rows)
+        })
+    }
     /// List roots in a conversation, or active roots across conversations for recovery.
     fn teams<'a>(
         &'a self,

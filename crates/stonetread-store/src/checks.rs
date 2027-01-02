@@ -63,6 +63,19 @@ pub(crate) fn threads(threads: &[ExecutionScope]) -> Result<()> {
     threads.iter().try_for_each(ExecutionScope::validate)
 }
 
+pub(crate) fn public_messages(
+    keys: &[(stonetread_core::ThreadId, stonetread_core::MessageId)],
+) -> Result<()> {
+    if keys.len() > stonetread_core::store::MAX_OUTPUT_PAGE_SCAN as usize {
+        return Err(Error::invalid_argument("at most 100 message keys per read"));
+    }
+    for (thread, id) in keys {
+        thread.validate()?;
+        id.validate()?;
+    }
+    Ok(())
+}
+
 /// Both stores accept the same message keys, including on an empty thread.
 pub(crate) fn messages_query(query: &MessageQuery) -> Result<()> {
     query.scope.validate()?;

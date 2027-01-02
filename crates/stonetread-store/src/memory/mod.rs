@@ -1079,6 +1079,24 @@ impl Store for MemoryStore {
         })
     }
 
+    fn public_messages<'a>(
+        &'a self,
+        keys: &'a [(stonetread_core::ThreadId, stonetread_core::MessageId)],
+    ) -> StoreFuture<'a, Vec<Option<StoredMessage>>> {
+        Box::pin(async move {
+            crate::checks::public_messages(keys)?;
+            Ok(self.with(|world, _| {
+                keys.iter()
+                    .map(|(thread, id)| {
+                        let mut query = MessageQuery::new(thread).visible_only();
+                        query.public_id_hint = Some(id.clone());
+                        reads::messages(world, &query).pop()
+                    })
+                    .collect()
+            }))
+        })
+    }
+
     fn supports_public_id_hint(&self) -> bool {
         true
     }
@@ -1109,8 +1127,19 @@ impl Store for MemoryStore {
         query: &'a stonetread_core::store::QuestionSearch,
     ) -> StoreFuture<'a, stonetread_core::store::QuestionBatch> {
         Box::pin(async move {
+            let known = std::collections::BTreeMap::new();
+            Ok(self.recheck_questions(query, &known).await?.0)
+        })
+    }
+
+    fn recheck_questions<'a>(
+        &'a self,
+        query: &'a stonetread_core::store::QuestionSearch,
+        known: &'a std::collections::BTreeMap<String, (stonetread_core::ThreadId, u64)>,
+    ) -> StoreFuture<'a, (stonetread_core::store::QuestionBatch, Vec<String>)> {
+        Box::pin(async move {
             crate::checks::question_search(query)?;
-            self.with(|world, _| reads::question_candidates(world, query))
+            self.with(|world, _| reads::question_candidates(world, query, known))
         })
     }
 

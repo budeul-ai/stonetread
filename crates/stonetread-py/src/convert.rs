@@ -939,6 +939,14 @@ pub(crate) fn finished_run_to_py<'py>(
             opt_author_to_py(py, run.requested_by.as_ref())?,
         )?;
     outcome_fields(py, record, &run.outcome)?
+        .set(
+            "request",
+            run.request
+                .as_ref()
+                .map(|r| run_ref_to_py(py, r))
+                .transpose()?,
+        )?
+        .set("task_roots", PyTuple::new(py, &run.task_roots)?)?
         .set("run_summary", summary)?
         .set("usage", usage_to_py(py, &run.usage)?)?
         .set("started_at", run.started_at)?

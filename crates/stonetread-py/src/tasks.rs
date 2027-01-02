@@ -128,6 +128,34 @@ impl PyTaskHandle {
         )
     }
 
+    /// Retrieve this task's authorized family without listing the whole thread.
+    #[pyo3(signature = (*, by))]
+    fn family<'py>(&self, py: Python<'py>, by: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+        let task = self.inner.clone();
+        let by = convert::author(by, "by")?;
+        errors::coroutine(
+            py,
+            async move { Ok(task.family(&by).await?) },
+            snapshots_to_py,
+        )
+    }
+
+    /// Calls in the selected subtree. Only verified successes have private payloads.
+    #[pyo3(signature = (*, by))]
+    fn tool_results<'py>(
+        &self,
+        py: Python<'py>,
+        by: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let task = self.inner.clone();
+        let by = convert::author(by, "by")?;
+        errors::coroutine(
+            py,
+            async move { Ok(task.tool_results(&by).await?) },
+            crate::results::results_to_py,
+        )
+    }
+
     /// Return this requester's task and subtree totals after checking thread access.
     #[pyo3(signature = (*, by))]
     fn usage<'py>(&self, py: Python<'py>, by: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
@@ -454,7 +482,37 @@ pub(crate) fn snapshots_to_py(
     Ok(list.into_any())
 }
 
+/// Only the host sees this context. No implicit serialization or content in repr.
+#[pyclass(frozen, module = "stonetread.task", name = "QuestionTaskContext")]
+pub(crate) struct PyQuestionTaskContext(pub(crate) stonetread::QuestionTaskContext);
+
+#[pymethods]
+impl PyQuestionTaskContext {
+    #[getter]
+    fn root_id(&self) -> &str {
+        &self.0.root_id
+    }
+
+    #[getter]
+    fn root_request_id(&self) -> Option<&str> {
+        self.0.root_request_id.as_deref()
+    }
+
+    #[getter]
+    fn context_agents<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+        agent_keys(py, &self.0.context_agents)
+    }
+}
+
+pub(crate) fn agent_keys<'py>(
+    py: Python<'py>,
+    keys: &[stonetread::AgentKey],
+) -> PyResult<Bound<'py, PyTuple>> {
+    PyTuple::new(py, keys.iter().map(stonetread::AgentKey::as_str))
+}
+
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<PyQuestionTaskContext>()?;
     m.add_class::<PyCollaboration>()?;
     m.add_class::<PyTaskHandle>()?;
     Ok(())

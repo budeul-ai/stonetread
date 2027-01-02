@@ -171,7 +171,19 @@ for root in roots:
 
 `await task.wait_for_questions(by=me)`는 열람할 수 있는 질문 목록을 반환한다. 작업이 끝나면 `None`을 반환한다. 답은 `await runtime.answer(thread, answers, by=me)`로 제출한다. `await task.tool_outcomes(by=owner)`는 요청자에게 호출별 상태와 사유를 준다. [실행 예제](../components/permissions.mdx#task-approval) · [재접속](delegated-approvals.md#agui)
 
+### 여러 실행의 원문과 진행 상황 읽기
+
+목록의 키와 요청자는 앱이 현재 접근을 검사해 선택한다. `runtime.public_messages([(thread, message_id), ...])`는 100개까지 순서와 중복을 보존하며 숨겨진 항목이나 없는 메시지 자리에 `None`을 둔다. 삭제된 대화가 포함되면 전체 요청이 실패한다. `runtime.run_progress([(run.run_ref, user), ...])`도 순서를 유지한다. 없는 실행과 다른 요청자의 실행은 `None`이다.
+
+업무 하나는 `handle, snapshot = await runtime.open_task(thread, task_id)`로 연다. 같은 루트의 현재 상태는 `await handle.family(by=user)`로 조회한다. 여러 접수 키의 업무는 `await runtime.tasks_for_requests(thread, request_ids)`로 함께 읽는다. `runtime.watch_tasks(thread, by=user, task_id=handle.id)`는 그 업무의 상태만 전달한다.
+
+승인 목록은 `page.task_context(question)`로 원 질문의 루트 ID와 접수 키, 문맥에 참여한 담당자 키만 읽는다. 현재 페이지의 원래 카드 객체가 필요하다. 일반 대화와 타인 계정의 승인자에게는 `None`을 반환한다. [분관별 예제](../../examples/handbook/python/library-inbox.py)에서 질문한 실행에 직접 응답한다. 서버 전용 상태는 화면에 내보내지 않는다.
+
+완료 이벤트는 `FinishedRun.request`와 `task_roots`로 시작 요청과 접수된 업무를 구분한다. `FinishedTask.origin`은 자동 업무를 시작한 실행을, `context_agents`와 `descendants`는 문맥에 참여한 담당자와 하위 업무의 종료 상태를 제공한다. 공개 직전에는 현재 권한과 자료를 재검사한다.
+
 ### 도구 원문과 실행 관계
+
+`await run.tool_results(by=user)`와 `await task.tool_results(by=user)`는 각각 요청의 후속 실행과 해당 업무의 하위 업무를 포함한 `(RunToolOutcome, VerifiedToolResult | None)` 목록을 반환한다. 검증된 결과에는 `agent_instance`, `requested_by`, `connection`, `target`이 포함될 수 있다. 거부·실패한 호출의 원문은 제공하지 않는다. 도구 결과를 외부 변경의 성공으로 간주하지 않는다.
 
 답변을 받기 전에 서버가 실행을 시작했는지는 [`await task.tool_dispatch(entry, by=owner)`](delegated-approvals.md#tool-dispatch)로 확인한다. 결과가 불명확한 호출도 확인할 수 있다. 호출의 인자와 연결은 서버에서만 취급한다.
 

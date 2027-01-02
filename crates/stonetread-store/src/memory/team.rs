@@ -10,6 +10,16 @@ impl TeamStore for MemoryStore {
         Box::pin(async move { Ok(self.world().teams.get(root).cloned()) })
     }
 
+    fn teams_by_root<'a>(&'a self, roots: &'a [String]) -> StoreFuture<'a, Vec<TeamRecord>> {
+        Box::pin(async move {
+            let world = self.world();
+            Ok(roots
+                .iter()
+                .filter_map(|r| world.teams.get(r).cloned())
+                .collect())
+        })
+    }
+
     fn teams<'a>(
         &'a self,
         thread: Option<&'a ThreadId>,

@@ -204,7 +204,30 @@ impl stonetread::TaskObserver for TaskAdapter {
     ) -> BoxFuture<'a, std::result::Result<(), ObserverError>> {
         let event = event.clone();
         self.finished.call(&self.finished.hook, move |py| {
+            let origin = event
+                .origin
+                .as_ref()
+                .map(|o| crate::tasks::background::origin_to_py(py, o))
+                .transpose()?;
+            let descendants = event
+                .descendants
+                .into_iter()
+                .map(|member| {
+                    Record::new(py)
+                        .set("id", member.id)?
+                        .set("agent", member.agent)?
+                        .set("agent_instance", member.agent_instance.map(String::from))?
+                        .set("status", convert::serialized(py, &member.status)?)?
+                        .build("TaskMember")
+                })
+                .collect::<PyResult<Vec<_>>>()?;
             Record::new(py)
+                .set("origin", origin)?
+                .set(
+                    "context_agents",
+                    crate::tasks::agent_keys(py, &event.context_agents)?,
+                )?
+                .set("descendants", PyTuple::new(py, descendants)?)?
                 .set("thread", event.thread.as_str())?
                 .set("task", crate::tasks::snapshot_to_py(py, event.task)?)?
                 .build("FinishedTask")

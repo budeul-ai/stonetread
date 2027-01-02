@@ -4,7 +4,7 @@ use crate::{
     convert::{self, Record},
     errors,
 };
-use pyo3::{exceptions::PyTypeError, prelude::*};
+use pyo3::{exceptions::PyTypeError, prelude::*, types::PyList};
 use serde_json::json;
 use stonetread::{
     RunId, RunRelations, RunToolOutcome, ToolResultRef, VerifiedToolResult, task::TaskToolOutcome,
@@ -161,6 +161,25 @@ impl PyVerifiedToolResult {
         call_to_py(py, &self.0.call)
     }
     #[getter]
+    fn agent_instance(&self) -> Option<&str> {
+        self.0
+            .agent_instance
+            .as_ref()
+            .map(stonetread::AgentInstanceId::as_str)
+    }
+    #[getter]
+    fn connection(&self) -> Option<crate::tool::PyToolConnection> {
+        self.0.connection.clone().map(crate::tool::PyToolConnection)
+    }
+    #[getter]
+    fn target(&self) -> Option<crate::tool::PyToolTarget> {
+        self.0.target.clone().map(crate::tool::PyToolTarget)
+    }
+    #[getter]
+    fn requested_by<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        convert::opt_author_to_py(py, self.0.requested_by.as_ref())
+    }
+    #[getter]
     fn approved_by<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         convert::opt_author_to_py(py, self.0.approved_by.as_ref())
     }
@@ -184,6 +203,17 @@ impl PyVerifiedToolResult {
     fn content(&self) -> &str {
         &self.0.content
     }
+}
+
+pub(crate) fn results_to_py(
+    py: Python<'_>,
+    results: Vec<(RunToolOutcome, Option<VerifiedToolResult>)>,
+) -> PyResult<Bound<'_, PyAny>> {
+    let list = PyList::empty(py);
+    for (call, result) in results {
+        list.append((call_to_py(py, &call)?, optional_result(py, result)?))?;
+    }
+    Ok(list.into_any())
 }
 
 pub(crate) fn optional_result(
