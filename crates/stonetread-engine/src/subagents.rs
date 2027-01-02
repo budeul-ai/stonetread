@@ -522,7 +522,8 @@ async fn admit_one(
     let new = child_request(live, child, background);
     let plan = |moment: &ThreadMoment| inner.translator.news(moment);
     let requested = read(|| inner.store.request_run(new.clone(), &plan)).await?;
-    if let Err(error) = crate::queue::admitted_handle(inner, requested.run).await {
+    let replayed = requested.how == stonetread_core::RequestOutcome::Existing;
+    if let Err(error) = crate::queue::admitted_handle(inner, requested.run, replayed).await {
         tracing::warn!(%error, run = %child.run, "a sub-agent's run could not be started now");
     }
     Ok(())

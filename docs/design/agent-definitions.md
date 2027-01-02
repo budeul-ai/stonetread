@@ -409,7 +409,8 @@ let review = TaskRequest::new(&thread, "lead", &user, "request-2", "두 항목�
 ```
 
 - `RunRequest`와 `TaskRequest`의 `agent_instance`는 실행할 담당자, `delegate_instance`는 후보 키마다 지정한 담당자다. 위임할 수 있는 후보는 기존 규칙대로 검사한다. 부모의 담당자가 자식에게 자동으로 이어지지 않는다. 같은 정의의 두 담당자를 한 명단에 올릴 때는 각 후보에 고유한 Agent 키를 준다.
-- 같은 대화의 같은 Agent 키는 하나의 담당자만 사용한다. 이미 실행한 키에 다른 담당자를 지정하거나 지정을 빼면 요청을 거절한다. 공개 대화 기록은 방의 모든 참여자가 공유한다. 열람 범위가 다르면 대화도 나눈다.
+- 같은 대화의 같은 Agent 키는 첫 실행의 담당자를 유지한다. 처음에 담당자를 지정하지 않았어도 나중에 추가할 수 없다. 담당자를 바꿀 때는 접근 권한을 다시 확인하고 별도 대화를 시작한다. 공개 대화 기록은 방의 모든 참여자가 공유한다. 열람 범위가 다르면 대화도 나눈다.
+- 담당자 변경으로 접수가 거절되면 오류 코드는 `INVALID_ARGUMENT`이다. Rust에서는 `error.is_instance_binding_conflict()`, Python에서는 `error.is_instance_binding_conflict`로 구분한다. 이 값은 접수 시점에 반환한 오류에만 있다. 오류 문구로 판단하지 않는다.
 - 독립 업무는 같은 담당자에게 동시에 요청해도 각자 새 Task ID와 비공개 기록을 받는다. 동일한 요청 ID로 같은 입력을 다시 제출하면 앞의 업무에 연결된다. `TaskSnapshot.agent_instance`로 담당자를 확인한다. `instance_id`는 같은 팀 안에서 `followup_task`가 재사용할 기록의 주소다.
 - 앱은 `RunStart::agent_instance()`와 요청자의 현재 권한, 팀과 대화 범위를 확인하고 `ContextSource`에서 허용한 자료만 돌려준다. 다른 업무의 비공개 이력은 가져오지 않는다. [두 조사 담당자 예제](https://github.com/budeul-ai/stonetread/blob/main/examples/handbook/src/bin/app-field-notes.rs)에서 세 번의 배정을 확인할 수 있다.
 - 담당자를 비활성화하면 앱이 새 배정과 재개를 거절하고 필요한 작업을 중단한다. 하나의 Task를 중단해도 담당자의 다른 Task는 유지된다. 앱은 소유자나 테넌트, 접근 범위가 바뀔 때 기존 ID를 재사용하지 않는다. 모든 대화에 유효한 Grant도 해당 담당자로 한정된다.

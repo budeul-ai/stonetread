@@ -52,6 +52,7 @@ SQLx는 쿼리를 바인딩한다. 어떤 상태와 이벤트를 같은 트랜�
 
 | span | 속성 |
 | --- | --- |
+| `stonetread.admission` | 접수 경로 `stonetread.admission.kind`, 처리 결과 `stonetread.outcome`, 거부·실패 사유 `stonetread.admission.reason` |
 | `stonetread.dispatch`, `stonetread.answer` | 각각 계획 단계 수(`steps`), 답변 수(`count`) |
 | `stonetread.schedule`, `stonetread.takeover` | `run_id` |
 | `stonetread.run` | `run_id`, `attempt`, `agent`, 최초 실행의 `invoke_agent` |

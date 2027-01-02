@@ -338,6 +338,12 @@ pub async fn k5_an_archived_thread_refuses_requests_and_input(h: &Harness) {
         .await
         .unwrap_err();
     assert_eq!(refused.code(), ErrorCode::ThreadArchived);
+    let preflight = h
+        .store
+        .run_admission(&run_ref("t-1", "r-2"), &OTHER_AGENT.into())
+        .await
+        .unwrap_err();
+    assert_eq!(preflight.code(), ErrorCode::ThreadArchived);
     let mut sent = input("t-1", KIM);
     sent.messages.push(Message::user("안녕"));
     let refused = h.store.record_input(sent, &quiet).await.unwrap_err();
@@ -380,6 +386,12 @@ pub async fn k5_a_deleted_thread_refuses_requests_and_input(h: &Harness) {
         .await
         .unwrap_err();
     assert_eq!(refused.code(), ErrorCode::ThreadDeleted);
+    let preflight = h
+        .store
+        .run_admission(&run_ref("t-1", "r-2"), &OTHER_AGENT.into())
+        .await
+        .unwrap_err();
+    assert_eq!(preflight.code(), ErrorCode::ThreadDeleted);
     let answer =
         super::build::answering("t-1", KIM, vec![stonetread_core::Answer::approve("call-1")]);
     let refused = h.store.record_input(answer, &quiet).await.unwrap_err();

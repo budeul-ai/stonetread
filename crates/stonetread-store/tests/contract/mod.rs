@@ -530,6 +530,7 @@ macro_rules! contract_tests {
                 parity_repeated_scopes_have_one_head_each,
                 parity_created_before_preserves_submicrosecond_cutoffs,
                 rd1_messages_come_in_seq_order_by_their_filters,
+                run_admission_separates_existing_first_and_vacant,
                 rd1_public_id_seeks_within_one_scope_and_preserves_projection,
                 rd1_paged_messages_keep_only_their_own_calls_in_order,
                 rd2_tool_calls_come_in_message_and_ordinal_order_by_their_filters,

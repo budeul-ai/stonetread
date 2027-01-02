@@ -292,9 +292,7 @@ pub(crate) fn check_assignee(request: &StoredRunRequest, prior: &str) -> Result<
     {
         Ok(())
     } else {
-        Err(Error::invalid_argument(
-            "agent already bound to a different instance in this conversation",
-        ))
+        Err(Error::instance_binding_conflict())
     }
 }
 

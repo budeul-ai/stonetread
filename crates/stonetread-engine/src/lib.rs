@@ -60,6 +60,7 @@ mod throttle;
 mod tokenizer;
 mod tool_host;
 mod tools;
+mod trace;
 #[doc(hidden)]
 pub mod visibility;
 mod wait;

@@ -691,6 +691,8 @@ pub(crate) fn stopped(inner: &Inner, outcome: &CancelOutcome) {
         }
     }
     if !outcome.cancelled.is_empty() {
+        #[cfg(feature = "telemetry")]
+        inner.queue.links.forget(&outcome.cancelled);
         inner.notify();
     }
 }
@@ -840,8 +842,7 @@ impl Engine {
     /// api.md `run`: stores the request (or lets the queued run of the same agent and
     /// requester take it) and starts the run here when it can start now. Returns at once.
     pub async fn run(&self, request: RunRequest) -> Result<RunHandle> {
-        self.inner.open()?;
-        queue::request(&self.inner, request).await
+        crate::trace::admission("run", queue::request(&self.inner, request)).await
     }
 
     /// Atomically admits one external user message and obtains its actual response run.
@@ -852,29 +853,33 @@ impl Engine {
         by: &Author,
         message: ExternalMessage,
     ) -> Result<AcceptedMessage> {
-        self.inner.open()?;
-        let admission = stonetread_core::ExternalMessageAdmission {
-            scope: ExecutionScope::from(thread),
-            agent,
-            requester: by.clone(),
-            source: message.source,
-            request_key: message.request_key,
-            text: message.text,
-            candidate_run_id: stonetread_core::RunId::generate(),
-        };
-        admission.validate()?;
-        let plan = |moment: &stonetread_core::ThreadMoment| self.inner.translator.news(moment);
-        let accepted = self
-            .inner
-            .store
-            .accept_external_message(admission, &plan)
-            .await?;
-        let run = queue::admitted_handle(&self.inner, accepted.run).await?;
-        Ok(AcceptedMessage {
-            message_seq: accepted.message_seq,
-            replayed: accepted.replayed,
-            run,
+        crate::trace::admission("external_message", async {
+            self.inner.open()?;
+            let admission = stonetread_core::ExternalMessageAdmission {
+                scope: ExecutionScope::from(thread),
+                agent,
+                requester: by.clone(),
+                source: message.source,
+                request_key: message.request_key,
+                text: message.text,
+                candidate_run_id: stonetread_core::RunId::generate(),
+            };
+            admission.validate()?;
+            let plan = |moment: &stonetread_core::ThreadMoment| self.inner.translator.news(moment);
+            let accepted = self
+                .inner
+                .store
+                .accept_external_message(admission, &plan)
+                .await?;
+            let run = queue::admitted_handle(&self.inner, accepted.run, accepted.replayed).await?;
+            let message = AcceptedMessage {
+                message_seq: accepted.message_seq,
+                replayed: accepted.replayed,
+                run,
+            };
+            Ok((message, accepted.replayed))
         })
+        .await
     }
 
     /// The engine side of api.md `receive`: stores what the output part read from one AG-UI

@@ -12,6 +12,7 @@ readme = "../README.md"
 publish.workspace = true
 
 [features]
+telemetry = ["dep:opentelemetry", "dep:tracing-opentelemetry"]
 tiktoken = ["dep:tiktoken-rs"]
 huggingface = ["dep:tokenizers"]
 # TestControl and manual ticks for engine tests and stonetread::testing.
@@ -34,6 +35,10 @@ stonetread-core.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 tokio-util = { workspace = true, features = ["rt"] }
 tracing.workspace = true
+opentelemetry = { version = "0.33.1", default-features = false, features = [
+  "trace",
+], optional = true }
+tracing-opentelemetry = { version = "0.34.0", default-features = false, optional = true }
 unicode-segmentation.workspace = true
 uuid.workspace = true
 

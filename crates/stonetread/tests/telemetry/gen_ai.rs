@@ -495,3 +495,286 @@ async fn chat_json_observes_usage_without_recording_transport_data() -> anyhow::
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn admission_classifies_pre_run_refusals_without_exporting_input() -> anyhow::Result<()> {
+    let spans = capture(Box::pin(async {
+        let model = ScriptedProvider::new().then_text("ok");
+        let runtime = Runtime::builder()
+            .store(MemoryStore::new())
+            .model_provider(model.clone())
+            .agent(Agent::builder("desk").model("scripted").build()?)
+            .build()
+            .await?;
+        let submit = RunRequest::new("PRIVATE-room", "desk")
+            .run_id("first")
+            .message(Message::user("PRIVATE-content").id("PRIVATE-message"));
+        runtime.run(submit.clone()).await?.wait().await?;
+        runtime.run(submit.clone()).await?.wait().await?;
+        let changed = submit
+            .clone()
+            .run_id("second")
+            .agent_instance("PRIVATE-owner");
+        assert!(
+            runtime
+                .run(changed)
+                .await
+                .unwrap_err()
+                .is_instance_binding_conflict()
+        );
+        assert!(
+            runtime
+                .run(submit.clone().run_id("PRIVATE-id invalid"))
+                .await
+                .is_err()
+        );
+        runtime.shutdown().await;
+        assert!(runtime.run(submit).await.is_err());
+        model.assert_done();
+        Ok(())
+    }))
+    .await?;
+
+    let admissions = named(&spans, "stonetread.admission");
+    assert_eq!(named(&spans, "stonetread.run").len(), 1);
+    assert_eq!(named(&spans, "stonetread.model").len(), 1);
+    let expected = [
+        ("accepted", None),
+        ("replayed", None),
+        ("rejected", Some("instance_binding_conflict")),
+        ("rejected", Some("invalid_input")),
+        ("failed", Some("runtime_unavailable")),
+    ];
+    assert_eq!(admissions.len(), expected.len());
+    for (span, (outcome, reason)) in admissions.iter().zip(expected) {
+        assert_eq!(text(span, "stonetread.admission.kind"), "run");
+        assert_eq!(text(span, OUTCOME), outcome);
+        assert!(attr(span, OP).is_none() && attr(span, "run_id").is_none());
+        let reason_key = "stonetread.admission.reason";
+        match reason {
+            Some(reason) => {
+                assert_eq!(text(span, reason_key), reason);
+                assert_eq!(text(span, "error.type"), reason);
+                assert!(matches!(
+                    span.status,
+                    opentelemetry::trace::Status::Error { .. }
+                ));
+            }
+            None => assert!(attr(span, reason_key).is_none()),
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn admission_counts_one_span_per_submission_including_replays() -> anyhow::Result<()> {
+    use stonetread::{ExternalMessage, ToolInvocation};
+
+    let spans = capture(Box::pin(async {
+        let model = ScriptedProvider::new().then_text("ok").then_text("done");
+        let runtime = Runtime::builder()
+            .store(MemoryStore::new())
+            .model_provider(model.clone())
+            .agent(
+                Agent::builder("desk")
+                    .model("scripted")
+                    .collaboration(Collaboration::new())
+                    .tool(weekday)
+                    .build()?,
+            )
+            .build()
+            .await?;
+        let thread = ThreadId::generate();
+        let by = Author::user("PRIVATE-user");
+        for _ in 0..2 {
+            runtime
+                .accept_message(
+                    &thread,
+                    "desk",
+                    &by,
+                    ExternalMessage::new("mail", "m", "PRIVATE-message"),
+                )
+                .await?
+                .run
+                .wait()
+                .await?;
+            runtime
+                .start_task(TaskRequest::new(
+                    &thread,
+                    "desk",
+                    &by,
+                    "task",
+                    "PRIVATE-task",
+                ))
+                .await?
+                .wait()
+                .await?;
+            let call = ToolInvocation::new("tool", "desk", by.clone(), "weekday", json!({}))?;
+            runtime.invoke_tool(call).await?.wait().await?;
+        }
+        runtime.shutdown().await;
+        model.assert_done();
+        Ok(())
+    }))
+    .await?;
+    let admissions: Vec<_> = named(&spans, "stonetread.admission")
+        .into_iter()
+        .map(|s| (text(s, "stonetread.admission.kind"), text(s, OUTCOME)))
+        .collect();
+    assert_eq!(
+        admissions,
+        [
+            ("external_message", "accepted"),
+            ("task", "accepted"),
+            ("tool_invocation", "accepted"),
+            ("external_message", "replayed"),
+            ("task", "replayed"),
+            ("tool_invocation", "replayed"),
+        ]
+    );
+    Ok(())
+}
+
+fn linked(run: &SpanData, origin: &SpanData) -> bool {
+    run.links
+        .iter()
+        .any(|link| link.span_context == origin.span_context)
+}
+
+#[tokio::test]
+async fn a_local_queue_links_the_original_admission_not_the_replay() -> anyhow::Result<()> {
+    let spans = capture(Box::pin(async {
+        let paused = Pause::new();
+        let model = ScriptedProvider::new()
+            .then(Reply::text("first").pause_after(0, paused.clone()))
+            .then_text("second");
+        let runtime = Runtime::builder()
+            .store(MemoryStore::new())
+            .model_provider(model.clone())
+            .agent(Agent::builder("assistant").model("scripted").build()?)
+            .build()
+            .await?;
+        let thread = ThreadId::generate();
+        let first = runtime.run(request(&thread).run_id("first")).await?;
+        paused.entered().await;
+        let second = request(&thread).run_id("second");
+        let queued = runtime.run(second.clone()).await?;
+        let retry = runtime.run(second).await?;
+        assert_eq!(queued.run_ref(), retry.run_ref());
+        paused.release();
+        assert_eq!(first.wait().await?.text(), "first");
+        assert_eq!(queued.wait().await?.text(), "second");
+        runtime.shutdown().await;
+        model.assert_done();
+        Ok(())
+    }))
+    .await?;
+    let admissions = named(&spans, "stonetread.admission");
+    assert_eq!(admissions.len(), 3);
+    assert_eq!(text(admissions[2], OUTCOME), "replayed");
+    let runs = named(&spans, "stonetread.run");
+    let second = runs
+        .into_iter()
+        .find(|run| text(run, "run_id") == "second")
+        .unwrap();
+    assert!(linked(second, admissions[1]));
+    assert!(!linked(second, admissions[2]));
+    assert!(!linked(second, admissions[0]));
+    Ok(())
+}
+
+#[tokio::test]
+async fn background_work_links_each_root_and_child_run_to_its_own_source() -> anyhow::Result<()> {
+    let spans = capture(Box::pin(async {
+        let model = ScriptedProvider::new()
+            .script(
+                "chat",
+                [
+                    Reply::call("start_task", json!({"instruction":"PRIVATE-check stock"})),
+                    Reply::text("Working on it."),
+                ],
+            )
+            .script(
+                "lead",
+                [
+                    Reply::call(
+                        "spawn_agent",
+                        json!({"agent":"stock", "task":"PRIVATE-count crates"}),
+                    ),
+                    Reply::call(
+                        "wait_agent",
+                        json!({"tasks":[], "mode":"all", "timeout_ms":30_000}),
+                    ),
+                    Reply::text("Two left."),
+                ],
+            )
+            .script("stock", [Reply::text("PRIVATE-two")]);
+        let runtime = Runtime::builder()
+            .store(MemoryStore::new())
+            .model_provider(model.clone())
+            .agent(
+                Agent::builder("chat")
+                    .model("scripted:chat")
+                    .background_agent("lead")
+                    .build()?,
+            )
+            .agent(
+                Agent::builder("lead")
+                    .model("scripted:lead")
+                    .collaboration(Collaboration::new())
+                    .subagent(Subagent::new("stock").description("Count crates."))
+                    .build()?,
+            )
+            .agent(Agent::builder("stock").model("scripted:stock").build()?)
+            .build()
+            .await?;
+        let thread = ThreadId::generate();
+        let chat = RunRequest::new(&thread, "chat")
+            .message(Message::user("PRIVATE-quantity?").author("user:1"));
+        assert_eq!(
+            runtime.run(chat).await?.wait().await?.text(),
+            "Working on it."
+        );
+        let root = runtime
+            .tasks(&thread)
+            .await?
+            .into_iter()
+            .find(|task| task.parent_id.is_none())
+            .unwrap();
+        let task = runtime.task_handle(&thread, &root.id).await?;
+        let done = task.wait().await?;
+        assert_eq!(done.result.as_deref(), Some("Two left."), "{done:?}");
+        runtime.shutdown().await;
+        model.assert_done();
+        Ok(())
+    }))
+    .await?;
+    let runs = named(&spans, "stonetread.run");
+    let tools = named(&spans, "stonetread.tool.execute");
+    let tool = |name| {
+        *tools
+            .iter()
+            .find(|t| text(t, "gen_ai.tool.name") == name)
+            .unwrap()
+    };
+    let admission = named(&spans, "stonetread.admission")
+        .into_iter()
+        .find(|a| text(a, "stonetread.admission.kind") == "task")
+        .unwrap();
+    assert_eq!(
+        admission.parent_span_id,
+        tool("start_task").span_context.span_id()
+    );
+    let spawn = tool("spawn_agent");
+    let lead = runs
+        .iter()
+        .find(|r| r.span_context.trace_id() == spawn.span_context.trace_id())
+        .unwrap();
+    assert_eq!(text(lead, "agent"), "lead");
+    assert!(linked(lead, admission));
+    let stock = runs.iter().find(|r| text(r, "agent") == "stock").unwrap();
+    assert_ne!(stock.span_context.trace_id(), spawn.span_context.trace_id());
+    assert!(linked(stock, spawn));
+    assert!(!linked(stock, admission));
+    Ok(())
+}

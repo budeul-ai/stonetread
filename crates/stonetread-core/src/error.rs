@@ -123,6 +123,7 @@ impl fmt::Display for ErrorCode {
 #[derive(Debug, Clone)]
 pub struct Error {
     code: ErrorCode,
+    instance_binding_conflict: bool,
     message: String,
     source: Option<Arc<dyn std::error::Error + Send + Sync>>,
 }
@@ -139,6 +140,7 @@ impl Error {
     pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
         Self {
             code,
+            instance_binding_conflict: false,
             message: message.into(),
             source: None,
         }
@@ -178,6 +180,25 @@ impl Error {
     /// `INVALID_ARGUMENT`, with a message that says which rule was broken.
     pub fn invalid_argument(message: impl Into<String>) -> Self {
         Self::new(ErrorCode::InvalidArgument, message)
+    }
+
+    /// `INVALID_ARGUMENT`: the conversation's first run for this agent fixed a
+    /// different instance (including an unspecified one). For store implementors.
+    #[must_use]
+    pub fn instance_binding_conflict() -> Self {
+        Self {
+            instance_binding_conflict: true,
+            ..Self::invalid_argument(
+                "agent already bound to a different instance in this conversation",
+            )
+        }
+    }
+
+    /// Was admission refused because this agent would inherit another instance's
+    /// history? Only a live rejection carries this detail, never a stored run error.
+    #[must_use]
+    pub fn is_instance_binding_conflict(&self) -> bool {
+        self.instance_binding_conflict
     }
 
     /// `THREAD_NOT_FOUND`.
@@ -772,6 +793,19 @@ mod tests {
         for plain in [ToolError::new("refused"), ToolError::from_error("refused")] {
             assert!(!plain.is_stopped() && !plain.is_unknown());
         }
+    }
+
+    #[test]
+    fn only_the_binding_rejection_carries_the_detail() {
+        let rejection = Error::instance_binding_conflict();
+        assert_eq!(rejection.code(), ErrorCode::InvalidArgument);
+        assert!(
+            rejection
+                .clone()
+                .with_source(AppError)
+                .is_instance_binding_conflict()
+        );
+        assert!(!Error::invalid_argument(rejection.message()).is_instance_binding_conflict());
     }
 
     #[test]

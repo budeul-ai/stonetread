@@ -3,6 +3,10 @@
 # `python -m support.parity --write` (from tests/) brings it up to date.
 
 [[pair]]
+python = "crates/stonetread-py/tests/test_errors.py::test_role_binding_rejects_retargeting"
+rust = "crates/stonetread/tests/teams/instances.rs::role_binding_rejects_retargeting"
+
+[[pair]]
 python = "crates/stonetread-py/tests/test_files.py::test_ordered_parts_use_pinned_revisions_and_reject_raw_input"
 rust = "crates/stonetread-core/src/parts.rs::a_reference_pins_the_exact_edition_without_inline_payloads"
 

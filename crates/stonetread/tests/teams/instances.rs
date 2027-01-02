@@ -87,17 +87,13 @@ async fn role_binding_rejects_retargeting(store: Shared, clock: ClockOffset) {
     let ask = || make("a", "Private question").agent_instance("a");
     let a = rt.run(ask()).await.unwrap();
     pause.entered().await;
-    assert!(
-        rt.run(make("a", "Changed").agent_instance("a"))
-            .await
-            .is_err()
-    );
-    assert!(
-        rt.run(make("b", "Other").agent_instance("b"))
-            .await
-            .is_err()
-    );
-    assert!(rt.run(make("b", "Other")).await.is_err());
+    let changed_input = rt.run(make("a", "Changed").agent_instance("a")).await;
+    assert!(!changed_input.unwrap_err().is_instance_binding_conflict());
+    for req in [make("b", "Other").agent_instance("b"), make("b", "Other")] {
+        let err = rt.run(req).await.unwrap_err();
+        assert_eq!(err.code(), stonetread::ErrorCode::InvalidArgument);
+        assert!(err.is_instance_binding_conflict());
+    }
     let dispatch = stonetread::dispatch::DispatchPlan::start("quick");
     assert!(
         rt.dispatch(
@@ -106,7 +102,8 @@ async fn role_binding_rejects_retargeting(store: Shared, clock: ClockOffset) {
             dispatch
         )
         .await
-        .is_err()
+        .unwrap_err()
+        .is_instance_binding_conflict()
     );
     let same = rt.run(ask()).await.unwrap();
     pause.release();
@@ -114,7 +111,8 @@ async fn role_binding_rejects_retargeting(store: Shared, clock: ClockOffset) {
     assert_eq!(same.wait().await.unwrap().text(), "first");
     let old = RunRequest::new("legacy", "quick").message("Anonymous");
     rt.run(old.clone()).await.unwrap().wait().await.unwrap();
-    assert!(rt.run(old.agent_instance("a")).await.is_err());
+    let err = rt.run(old.agent_instance("a")).await.unwrap_err();
+    assert!(err.is_instance_binding_conflict());
     model.assert_done();
     rt.shutdown().await;
 }

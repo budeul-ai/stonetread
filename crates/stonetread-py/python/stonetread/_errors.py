@@ -49,6 +49,8 @@ class StoneTreadError(Exception):
 
     code: str = ""
     message: str
+    is_instance_binding_conflict: bool = False
+    """True only for a live admission refused to protect another instance's history."""
 
     def __init__(self, message: str = "") -> None:
         super().__init__(message)
@@ -268,9 +270,11 @@ ERROR_CLASSES: tuple[type[StoneTreadError], ...] = tuple(_BY_CODE.values())
 """Every subclass, in the order of core's `ErrorCode::ALL`."""
 
 
-def from_code(code: str, message: str) -> StoneTreadError:
+def from_code(code: str, message: str, instance_binding_conflict: bool = False) -> StoneTreadError:
     """The Python exception for an error emitted by the bundled Rust runtime."""
-    return _BY_CODE[code](message)
+    error = _BY_CODE[code](message)
+    error.is_instance_binding_conflict = instance_binding_conflict
+    return error
 
 
 class ToolError(Exception):

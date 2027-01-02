@@ -858,3 +858,60 @@ pub async fn parity_created_before_preserves_submicrosecond_cutoffs(h: &Harness)
         }
     }
 }
+
+/// Host preflight uses the exact pair before consulting the immutable role binding.
+pub async fn run_admission_separates_existing_first_and_vacant(h: &Harness) {
+    use stonetread_core::{Author, store::RunAdmission};
+
+    let read = async |id: &str, agent: &str| {
+        h.store
+            .run_admission(&run_ref("t-1", id), &agent.into())
+            .await
+            .unwrap()
+    };
+    assert_eq!(read("first", AGENT).await, RunAdmission::Vacant);
+    h.store
+        .request_run(new_run("t-1", "first", AGENT, Some(KIM)), &quiet)
+        .await
+        .unwrap();
+    // A different role cannot treat this ID as a new run.
+    assert_eq!(
+        read("first", OTHER_AGENT).await,
+        RunAdmission::Existing {
+            agent: AGENT.into(),
+            requested_by: Some(Author::new(KIM)),
+        }
+    );
+    assert_eq!(read("next", OTHER_AGENT).await, RunAdmission::Vacant);
+    assert_eq!(
+        read("next", AGENT).await,
+        RunAdmission::First {
+            requested_by: Some(Author::new(KIM)),
+            agent_instance: None,
+        }
+    );
+    let mut next = new_run("t-1", "next", OTHER_AGENT, Some(LEE));
+    next.request.agent_instance = Some("ranger-02".into());
+    h.store.request_run(next, &quiet).await.unwrap();
+    assert_eq!(
+        read("later", OTHER_AGENT).await,
+        RunAdmission::First {
+            requested_by: Some(Author::new(LEE)),
+            agent_instance: Some("ranger-02".into()),
+        }
+    );
+    assert_eq!(
+        read("next", AGENT).await,
+        RunAdmission::Existing {
+            agent: OTHER_AGENT.into(),
+            requested_by: Some(Author::new(LEE)),
+        }
+    );
+    assert_eq!(
+        h.store
+            .run_admission(&run_ref("t-2", "first"), &AGENT.into())
+            .await
+            .unwrap(),
+        RunAdmission::Vacant
+    );
+}

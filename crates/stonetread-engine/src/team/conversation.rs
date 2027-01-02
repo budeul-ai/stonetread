@@ -57,7 +57,17 @@ pub(super) struct TaskOptions {
 }
 
 impl TaskOptions {
-    pub(super) fn validate(&self, question: Option<&Message>, background: bool) -> Result<()> {
+    pub(super) fn validate(
+        &self,
+        question: Option<&Message>,
+        background: bool,
+        store: &dyn stonetread_core::Store,
+    ) -> Result<()> {
+        if (self.reuse_thread_grants || self.reuse_resource_grants)
+            && !store.supports_delegated_approvals()
+        {
+            return Err(invalid("store does not support delegated approvals"));
+        }
         if self.inherit_attachments
             && (!background || self.inherit_context || self.reply_to.is_some())
         {

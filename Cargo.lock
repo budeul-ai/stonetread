@@ -3143,7 +3143,7 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
 name = "stonetread"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "ag-ui",
  "anyhow",
@@ -3178,7 +3178,7 @@ dependencies = [
 
 [[package]]
 name = "stonetread-agui"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "ag-ui",
  "ag-ui-a2ui",
@@ -3204,7 +3204,7 @@ dependencies = [
 
 [[package]]
 name = "stonetread-core"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "futures",
  "hex",
@@ -3224,12 +3224,13 @@ dependencies = [
 
 [[package]]
 name = "stonetread-engine"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "futures",
  "hex",
  "indexmap",
  "json-patch",
+ "opentelemetry",
  "serde",
  "serde_json",
  "sha2",
@@ -3243,6 +3244,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "tracing-opentelemetry",
  "tracing-subscriber",
  "unicode-segmentation",
  "uuid",
@@ -3250,7 +3252,7 @@ dependencies = [
 
 [[package]]
 name = "stonetread-macros"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -3260,7 +3262,7 @@ dependencies = [
 
 [[package]]
 name = "stonetread-mcp"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -3289,7 +3291,7 @@ dependencies = [
 
 [[package]]
 name = "stonetread-model-provider"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "async-openai",
  "async-stream",
@@ -3311,7 +3313,7 @@ dependencies = [
 
 [[package]]
 name = "stonetread-py"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "futures",
  "http",
@@ -3329,7 +3331,7 @@ dependencies = [
 
 [[package]]
 name = "stonetread-store"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "hex",
  "proptest",

@@ -215,6 +215,55 @@ pub(super) async fn thread_heads(
         .collect())
 }
 
+// One statement snapshot. Neither probe fetches a run snapshot or a message body.
+pub(super) async fn run_admission(
+    store: &MysqlStore,
+    run: &RunRef,
+    agent: &AgentKey,
+) -> Res<stonetread_core::store::RunAdmission> {
+    use stonetread_core::store::RunAdmission;
+    let found = sqlx::query(
+        "SELECT t.archived_at IS NOT NULL AS archived, t.deleted_at IS NOT NULL AS deleted, \
+         r.run_key, r.agent_key, r.requested_by, r.request->>'$.agent_instance' AS assignee \
+         FROM st_execution_scopes t LEFT JOIN st_runs r ON r.id = COALESCE(\
+           (SELECT x.id FROM st_runs x WHERE x.scope_id = t.id AND x.run_key = ?), \
+           (SELECT h.id FROM st_runs h FORCE INDEX (ix_runs_agent) \
+            WHERE ? AND h.agent_key = ? AND h.scope_id = t.id ORDER BY h.id LIMIT 1)) \
+         WHERE t.scope_key = ?",
+    )
+    .bind(run.run_id.as_str())
+    .bind(run.scope.conversation_id().is_some())
+    .bind(agent.as_str())
+    .bind(run.scope.storage_key())
+    .fetch_optional(&store.pool)
+    .await?;
+    let Some(row) = found else {
+        return Ok(RunAdmission::Vacant);
+    };
+    crate::rules::refuse_closed(
+        &run.scope,
+        row.try_get("archived")?,
+        row.try_get("deleted")?,
+    )?;
+    let Some(key) = row.try_get::<Option<String>, _>("run_key")? else {
+        return Ok(RunAdmission::Vacant);
+    };
+    let requested_by = rows::author(row.try_get("requested_by")?);
+    if key == run.run_id.as_str() {
+        Ok(RunAdmission::Existing {
+            agent: row.try_get::<String, _>("agent_key")?.into(),
+            requested_by,
+        })
+    } else {
+        Ok(RunAdmission::First {
+            requested_by,
+            agent_instance: row
+                .try_get::<Option<String>, _>("assignee")?
+                .map(Into::into),
+        })
+    }
+}
+
 pub(super) async fn run(store: &MysqlStore, run: &RunRef) -> Res<Option<RunRecord>> {
     let sql = format!(
         "SELECT {RUN_COLUMNS} FROM st_runs r JOIN st_execution_scopes t ON t.id = r.scope_id \

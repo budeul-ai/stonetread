@@ -102,6 +102,9 @@ pub(super) struct Wait {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct Job {
     pub view: TaskSnapshot,
+    // An asynchronous task can start on another worker. Replays keep the original link.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace: Option<crate::trace::Link>,
     pub depth: u32,
     pub deadline: i64,
     /// A fixed upper bound on approval credit. Children also check their ancestors.
@@ -132,6 +135,10 @@ pub(super) struct Job {
 impl Job {
     pub fn new(view: TaskSnapshot, depth: u32, deadline: i64) -> Self {
         Self {
+            #[cfg(feature = "telemetry")]
+            trace: crate::trace::Link::current(),
+            #[cfg(not(feature = "telemetry"))]
+            trace: None,
             run: view.instance_id.clone().into(),
             input: view.instruction.clone(),
             view,
