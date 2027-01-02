@@ -98,4 +98,55 @@ async fn lookup_by_request(store: Shared, clock: ClockOffset) {
     model.assert_done();
 }
 
-on_both_stores!(lookup_by_request);
+async fn histories_by_thread(store: Shared, clock: ClockOffset) {
+    let model = ScriptedProvider::new()
+        .script("lead", [wait("any")])
+        .script("quick", [Reply::text("Filed")]);
+    let runtime = host(store, &clock, &model, Collaboration::new()).await;
+    let active = ThreadId::from("z");
+    let settled = ThreadId::from("a");
+    let pending = start(&runtime, &active).await;
+    waiting(&pending).await;
+    let job = runtime
+        .start_task(TaskRequest::new(
+            &settled,
+            "quick",
+            &author(),
+            "request-1",
+            "File a note",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(job.wait().await.unwrap().status, TaskStatus::Completed);
+    runtime.archive_thread(&settled).await.unwrap();
+    let mut ids = vec![ThreadId::from("unused"); 100];
+    ids[0].clone_from(&active);
+    ids[37].clone_from(&settled);
+    ids[99].clone_from(&active);
+    let batch = runtime.tasks_by_thread(&ids).await.unwrap();
+    assert_eq!(batch.len(), ids.len());
+    assert_eq!(batch[0], runtime.tasks(&active).await.unwrap());
+    assert_eq!(batch[0], batch[99]);
+    assert_eq!(batch[37], runtime.tasks(&settled).await.unwrap());
+    assert_eq!(batch[37].len(), 1);
+    assert_eq!(batch.iter().filter(|rows| rows.is_empty()).count(), 97);
+    assert!(runtime.tasks_by_thread(&[]).await.unwrap().is_empty());
+    ids.push(settled);
+    assert_eq!(
+        runtime.tasks_by_thread(&ids).await.unwrap_err().code(),
+        ErrorCode::InvalidArgument,
+    );
+    assert_eq!(
+        runtime
+            .tasks_by_thread(&["".into()])
+            .await
+            .unwrap_err()
+            .code(),
+        ErrorCode::InvalidId,
+    );
+    pending.cancel().await.unwrap();
+    runtime.shutdown().await;
+    model.assert_done();
+}
+
+on_both_stores!(lookup_by_request, histories_by_thread);

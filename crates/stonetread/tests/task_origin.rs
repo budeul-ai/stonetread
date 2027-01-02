@@ -288,6 +288,20 @@ async fn origins(store: Arc<dyn Store>, peer: Arc<dyn Store>) -> Result<()> {
     assert_eq!(event.run_id, turn.run_id);
     assert_eq!(event.request, Some(request.run_ref()));
     assert_eq!(event.task_roots, [admitted.id()]);
+    assert!(request.progress(&by).await?.has_task_launch);
+    let progress = first
+        .run_progress(&[
+            (request.run_ref(), by.clone()),
+            (turn.run_ref(), by.clone()),
+            (turn.run_ref(), Author::user("pat")),
+        ])
+        .await?;
+    assert!(
+        progress[..2]
+            .iter()
+            .all(|p| p.as_ref().is_some_and(|p| p.has_task_launch))
+    );
+    assert!(progress[2].is_none());
     assert_eq!(origin.run, turn.run_ref());
     assert_eq!(origin.request, request.run_ref());
     let input = origin.source.as_ref().context("exact input")?;

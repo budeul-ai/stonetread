@@ -98,6 +98,46 @@ impl TeamStore for MysqlStore {
         })
     }
 
+    fn teams_by_thread<'a>(
+        &'a self,
+        threads: &'a [ThreadId],
+        after: Option<(&'a ThreadId, &'a str)>,
+        limit: u32,
+    ) -> StoreFuture<'a, Vec<TeamRecord>> {
+        Box::pin(async move {
+            if threads.is_empty() || limit == 0 {
+                return Ok(Vec::new());
+            }
+            // Seek through ix_teams_thread in byte order. Bound the combined
+            // page, including the JSON state, even when one thread has many roots.
+            let sql = format!(
+                "SELECT CONVERT(root_key USING utf8mb4), CONVERT(thread_key USING utf8mb4), \
+                 revision, active, state FROM st_agent_teams FORCE INDEX (ix_teams_thread) \
+                 WHERE thread_key IN ({}) \
+                   AND (thread_key > ? OR (thread_key = ? AND root_key > ?)) \
+                 ORDER BY thread_key, root_key LIMIT ?",
+                super::tx::text_members(threads.len())
+            );
+            let mut query = sqlx::query_as::<_, Row>(sqlx::AssertSqlSafe(sql));
+            let keys = threads.iter().map(ToString::to_string).collect();
+            for key in super::tx::text_parameters(keys) {
+                query = query.bind(key);
+            }
+            let (at, root) = after.map_or(("", ""), |(at, key)| (at.as_str(), key));
+            Ok(query
+                .bind(at)
+                .bind(at)
+                .bind(root)
+                .bind(limit)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(store_failed)?
+                .into_iter()
+                .map(team_row)
+                .collect())
+        })
+    }
+
     fn teams<'a>(
         &'a self,
         thread: Option<&'a ThreadId>,

@@ -114,6 +114,26 @@ impl Team {
             })
     }
 
+    /// A read can project the pause only while the same blocking runs still
+    /// have open questions. Another worker may already have closed a sibling's
+    /// question without yet recording its continuation in this revision.
+    pub(super) fn still_paused(&self, now: i64, pending: impl Fn(&Job) -> bool) -> bool {
+        self.delegated_approvals
+            && self.jobs.values().all(|job| {
+                job.view.status.is_terminal()
+                    || (job.pauses.since.is_some()
+                        && job.effective(job.deadline, now) > now
+                        && match job.view.status {
+                            TaskStatus::WaitingInput => pending(job),
+                            TaskStatus::Waiting => job
+                                .waiting
+                                .as_ref()
+                                .is_some_and(|w| job.effective(w.until, now) > now),
+                            _ => false,
+                        })
+            })
+    }
+
     /// A command which could time out a job must first account for any
     /// already-committed run that the background scheduler has not observed.
     pub(super) fn due(&self, now: i64) -> bool {
@@ -161,6 +181,26 @@ mod tests {
     fn set_status(team: &mut Team, id: &str, status: TaskStatus, now: i64) {
         team.job_mut(id).unwrap().view.status = status;
         team.resume_ready(now);
+    }
+
+    #[test]
+    fn projecting_a_long_pause_needs_current_questions_and_both_clocks() {
+        let mut t = team(false);
+        set_status(&mut t, "a", TaskStatus::WaitingInput, 10);
+        set_status(&mut t, "b", TaskStatus::WaitingInput, 30);
+        let now = 600_000;
+        // Writes still have to reconcile missed answers even if a page can
+        // prove that both children remain blocked as of that read.
+        assert!(t.due(now));
+        assert!(t.still_paused(now, |_| true));
+        assert!(!t.still_paused(now, |j| j.view.id == "a"));
+        assert!(t.still_paused(TASK_PAUSE_LIMIT_MS + 49, |_| true));
+        assert!(!t.still_paused(TASK_PAUSE_LIMIT_MS + 50, |_| true));
+        t.job_mut("a").unwrap().deadline_cap = Some(now);
+        assert!(!t.still_paused(now, |_| true));
+        t.job_mut("a").unwrap().deadline_cap = None;
+        set_status(&mut t, "a", TaskStatus::Running, 60);
+        assert!(!t.still_paused(now, |_| true));
     }
 
     #[test]

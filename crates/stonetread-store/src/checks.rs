@@ -63,6 +63,15 @@ pub(crate) fn threads(threads: &[ExecutionScope]) -> Result<()> {
     threads.iter().try_for_each(ExecutionScope::validate)
 }
 
+pub(crate) fn message_tails(threads: &[stonetread_core::ThreadId]) -> Result<()> {
+    if threads.len() > stonetread_core::store::MAX_OUTPUT_PAGE_SCAN as usize {
+        return Err(Error::invalid_argument("at most 100 threads per read"));
+    }
+    threads
+        .iter()
+        .try_for_each(stonetread_core::ThreadId::validate)
+}
+
 pub(crate) fn public_messages(
     keys: &[(stonetread_core::ThreadId, stonetread_core::MessageId)],
 ) -> Result<()> {

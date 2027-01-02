@@ -27,6 +27,10 @@ pub struct RunProgress {
     pub current: RunHandle,
     /// Sum of committed totals for these runs only, once per run. No child usage.
     pub usage: Usage,
+    /// Whether any run in this request's verified chain recorded a task launch.
+    /// This is a snapshot, not a visibility grant. Use [`RunHandle::launched_tasks`]
+    /// with the authorized destination to resolve the tasks.
+    pub has_task_launch: bool,
 }
 
 enum Step {
@@ -250,6 +254,11 @@ impl RunHandle {
             row = read(store, &visit(id)?, by, Some(&row)).await?;
         }
 
+        let mut has_task_launch = false;
+        let mut inspect = |record: &RunRecord| {
+            has_task_launch |= !record.request.task_roots.is_empty();
+            inspect(record);
+        };
         let (origin, mut usage, waiting) =
             ancestors(store, by, &mut row, &mut visit, &mut inspect).await?;
         // A reservation returned by a partial answer still points at the open
@@ -283,6 +292,7 @@ impl RunHandle {
             agent: row.agent.clone(),
             current: RunHandle::new(&self.inner, &row),
             usage,
+            has_task_launch,
         })
     }
 }

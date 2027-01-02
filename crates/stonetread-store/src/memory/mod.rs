@@ -1112,6 +1112,36 @@ impl Store for MemoryStore {
         })
     }
 
+    fn message_tails<'a>(
+        &'a self,
+        threads: &'a [stonetread_core::ThreadId],
+    ) -> StoreFuture<'a, Vec<stonetread_core::store::MessageTail>> {
+        Box::pin(async move {
+            crate::checks::message_tails(threads)?;
+            Ok(self.with(|world, _| {
+                use stonetread_core::store::MessageTail;
+                threads
+                    .iter()
+                    .map(|thread| {
+                        let head = world
+                            .scopes
+                            .get(&ExecutionScope::from(thread))
+                            .filter(|s| s.rows.deleted_at.is_none())
+                            .map_or(0, |s| s.rows.last_message_seq);
+                        let message = reads::messages(world, &MessageTail::query(thread, head))
+                            .pop()
+                            .filter(|m| m.for_agent.is_none() && m.tool_calls.is_empty());
+                        MessageTail {
+                            thread: thread.clone(),
+                            head,
+                            message,
+                        }
+                    })
+                    .collect()
+            }))
+        })
+    }
+
     fn public_messages<'a>(
         &'a self,
         keys: &'a [(stonetread_core::ThreadId, stonetread_core::MessageId)],

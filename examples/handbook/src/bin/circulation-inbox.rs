@@ -92,6 +92,36 @@ async fn main() -> Result<()> {
         );
         task.cancel().await?;
     }
+    // The host has already checked this librarian's access to all three desks.
+    // Preserve the correspondence between each desk, its tasks and its last entry.
+    let desks = [ThreadId::from("west"), room, ThreadId::from("east")];
+    let tasks = runtime.tasks_by_thread(&desks).await?;
+    let pages = runtime.latest_message_pages(&desks, &librarian).await?;
+    ensure!(tasks[0].is_empty() && tasks[2].is_empty());
+    ensure!(tasks[1].len() == 2);
+    ensure!(
+        tasks[1]
+            .iter()
+            .all(|t| t.requested_by.as_deref() == Some(librarian.id()))
+    );
+    for (thread, page) in desks.iter().zip(pages) {
+        let last = runtime
+            .read_message_page(
+                thread,
+                &librarian,
+                stonetread::output::MessageCursor::before(u64::MAX),
+                1,
+            )
+            .await?;
+        ensure!(
+            page.messages
+                .iter()
+                .map(|m| &m.id)
+                .eq(last.messages.iter().map(|m| &m.id))
+        );
+    }
+    ensure!(!run.progress(&librarian).await?.has_task_launch);
+    println!("Three desks checked. Two independent loans.");
     model.assert_done();
     runtime.shutdown().await;
     Ok(())

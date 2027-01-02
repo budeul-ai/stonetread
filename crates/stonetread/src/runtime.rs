@@ -246,6 +246,18 @@ impl Runtime {
         self.inner.engine.tasks(thread).await
     }
 
+    /// Read the same private history as [`Self::tasks`] for up to 100 conversations.
+    /// Authorize each conversation first and check access before sharing results.
+    /// Each result occupies its input position, including empty and repeated threads.
+    /// A deleted conversation fails the entire read with `THREAD_DELETED`.
+    pub async fn tasks_by_thread(
+        &self,
+        threads: &[ThreadId],
+    ) -> Result<Vec<Vec<crate::TaskSnapshot>>> {
+        self.open()?;
+        self.inner.engine.tasks_by_thread(threads).await
+    }
+
     // A watch must not keep the last Runtime handle alive. The engine can
     // still read tasks while ThreadWatch owns the subscription lifetime.
     pub(crate) fn task_watch_parts(&self) -> (Engine, Arc<dyn Store>) {
@@ -591,26 +603,52 @@ impl Runtime {
         let page =
             crate::output::message_page(self.inner.store.as_ref(), thread, by, cursor, scan_limit)
                 .await?;
-        for message in &page.messages {
-            if !message.parts.is_empty() {
-                self.inner
-                    .engine
-                    .check_file_access(
-                        thread,
-                        by,
-                        &message.attachments().cloned().collect::<Vec<_>>(),
-                    )
-                    .await?;
-            }
-        }
-        if page
-            .messages
-            .iter()
-            .any(|m| m.attachments().next().is_some())
-        {
+        if self.check_page_files(thread, by, &page).await? {
             stonetread_engine::visibility::ensure_thread(self.inner.store.as_ref(), thread).await?;
         }
         Ok(page)
+    }
+
+    /// Inspect the last source position in up to 100 authorized conversations.
+    /// Equivalent to [`Self::read_message_page`] with `MessageCursor::before(u64::MAX)`
+    /// and a scan limit of one, in input order including duplicates. If the last
+    /// position is hidden, use that page's `next` cursor to continue walking back.
+    ///
+    /// Authorize every thread for this reader before calling and recheck access
+    /// before publishing. Deletion or a file access error fails the entire batch.
+    pub async fn latest_message_pages(
+        &self,
+        threads: &[ThreadId],
+        by: &Author,
+    ) -> Result<Vec<crate::output::MessagePage>> {
+        self.open()?;
+        let store = self.inner.store.as_ref();
+        let pages = crate::output::latest_pages(store, threads, by).await?;
+        for (thread, page) in threads.iter().zip(&pages) {
+            self.check_page_files(thread, by, page).await?;
+        }
+        stonetread_engine::visibility::ensure_threads(store, threads).await?;
+        Ok(pages)
+    }
+
+    async fn check_page_files(
+        &self,
+        thread: &ThreadId,
+        by: &Author,
+        page: &crate::output::MessagePage,
+    ) -> Result<bool> {
+        let mut checked = false;
+        for message in &page.messages {
+            if !message.parts.is_empty() {
+                let files = message.attachments().cloned().collect::<Vec<_>>();
+                self.inner
+                    .engine
+                    .check_file_access(thread, by, &files)
+                    .await?;
+                checked |= !files.is_empty();
+            }
+        }
+        Ok(checked)
     }
 
     /// Download one exact file edition after the host authorized this thread.

@@ -509,6 +509,62 @@ pub(super) async fn runs(store: &MysqlStore, query: &RunQuery) -> Res<Vec<RunRec
 const PICKED_RUNS: &str = "FROM picked JOIN st_runs r ON r.id = picked.id
     JOIN st_execution_scopes t ON t.id = r.scope_id";
 
+/// Seek one position by primary key per scope. A filtered message must leave
+/// the head in place so the caller can resume at the preceding position.
+pub(super) async fn message_tails(
+    store: &MysqlStore,
+    threads: &[stonetread_core::ThreadId],
+) -> Res<Vec<stonetread_core::store::MessageTail>> {
+    use stonetread_core::store::MessageTail;
+    if threads.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut binds = Vec::new();
+    let scopes = threads.iter().map(ExecutionScope::from).collect::<Vec<_>>();
+    let keys = text_set(
+        scopes
+            .iter()
+            .map(|scope| scope.storage_key().into_owned())
+            .collect(),
+        &mut binds,
+    );
+    // An assistant's calls are stored separately. Probe just the first ordinal
+    // and skip the whole turn without loading arguments or duplicating bodies.
+    let upper = u64::MAX - 1;
+    let sql = format!(
+        "SELECT t.scope_key, t.last_message_seq, {MESSAGE_COLUMNS} \
+         FROM st_execution_scopes t LEFT JOIN st_messages m \
+           ON m.scope_id = t.id AND m.seq = LEAST(t.last_message_seq, {upper}) \
+           AND m.visible = 1 AND m.for_agent_key = '' AND m.role IN ('user', 'assistant') \
+           AND (m.role <> 'assistant' OR (SELECT c.ordinal FROM st_tool_calls c \
+                WHERE c.scope_id = m.scope_id AND c.message_seq = m.seq LIMIT 1) IS NULL) \
+         WHERE t.scope_key IN ({keys}) AND t.deleted_at IS NULL"
+    );
+    let found = query_with(sql, &binds).fetch_all(&store.pool).await?;
+    let mut by_key = HashMap::new();
+    for row in &found {
+        let key = ExecutionScope::from_storage_key(row.try_get("scope_key")?);
+        let head: u64 = row.try_get("last_message_seq")?;
+        let message = row
+            .try_get::<Option<u64>, _>("seq")?
+            .map(|_| rows::stored_message(row))
+            .transpose()?;
+        by_key.insert(key, (head, message));
+    }
+    Ok(threads
+        .iter()
+        .zip(scopes)
+        .map(|(thread, scope)| {
+            let (head, message) = by_key.get(&scope).cloned().unwrap_or_default();
+            MessageTail {
+                thread: thread.clone(),
+                head,
+                message,
+            }
+        })
+        .collect())
+}
+
 /// The ordinality identifies an exact pair, including duplicates across scopes.
 /// Return the body only once per pair, even for parallel assistant calls.
 pub(super) async fn public_messages(

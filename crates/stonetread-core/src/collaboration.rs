@@ -201,6 +201,40 @@ pub trait TeamStore: Send + Sync {
             Ok(rows)
         })
     }
+    /// Page through all roots, active or settled, in the given conversations.
+    /// Return distinct rows ordered by (thread, root), strictly after the cursor.
+    /// A short page means exhaustion. The engine passes sorted, distinct IDs.
+    fn teams_by_thread<'a>(
+        &'a self,
+        threads: &'a [ThreadId],
+        after: Option<(&'a ThreadId, &'a str)>,
+        limit: u32,
+    ) -> StoreFuture<'a, Vec<TeamRecord>> {
+        Box::pin(async move {
+            let mut rows = Vec::new();
+            let mut remaining = limit;
+            for thread in threads {
+                if remaining == 0 {
+                    break;
+                }
+                let root = match after {
+                    Some((at, _)) if thread < at => continue,
+                    Some((at, key)) if thread == at => key,
+                    _ => "",
+                };
+                let page = self.teams(Some(thread), root, remaining).await?;
+                if page.iter().any(|row| row.thread != *thread) {
+                    return Err(Error::store("unexpected team conversation"));
+                }
+                remaining -= u32::try_from(page.len())
+                    .ok()
+                    .filter(|&len| len <= remaining)
+                    .ok_or_else(|| Error::store("oversized team page"))?;
+                rows.extend(page);
+            }
+            Ok(rows)
+        })
+    }
     /// List roots in a conversation, or active roots across conversations for recovery.
     fn teams<'a>(
         &'a self,

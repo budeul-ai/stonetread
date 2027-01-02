@@ -84,6 +84,13 @@ async fn selected(
         .unwrap();
     assert_eq!(picked, expected);
 
+    let requests = [ThreadId::generate(), thread.clone(), thread.clone()];
+    let batch = observer.tasks_by_thread(&requests).await.unwrap();
+    assert_eq!(batch.len(), requests.len());
+    assert!(batch[0].is_empty());
+    assert_eq!(batch[1], expected);
+    assert_eq!(batch[2], expected);
+
     let (handle, snapshot) = observer.open_task(thread, &child.id).await.unwrap();
     assert_eq!(&snapshot, child);
     assert_eq!(handle.family(sam).await.unwrap(), expected);
@@ -165,6 +172,10 @@ async fn changes(first: impl stonetread::IntoStore, second: impl stonetread::Int
     publisher.delete_thread(&thread).await.unwrap();
     let deleted = observer.tasks_for_requests(&thread, &["one"]).await;
     assert_eq!(deleted.unwrap_err().code(), ErrorCode::ThreadDeleted);
+    let batch = observer
+        .tasks_by_thread(&[ThreadId::generate(), thread.clone()])
+        .await;
+    assert_eq!(batch.unwrap_err().code(), ErrorCode::ThreadDeleted);
     assert!(handle.family(&sam).await.is_err());
     assert!(observer.open_task(&thread, &child.id).await.is_err());
     for watch in [

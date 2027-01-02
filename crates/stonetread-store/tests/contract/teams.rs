@@ -87,6 +87,44 @@ pub async fn revision_guards_state_and_news(h: &Harness) {
     );
 }
 
+/// A page may cross conversations or end in the middle of the next one.
+/// Key comparisons stay byte exact. An unrelated or settled tree must not
+/// change where a requested conversation resumes.
+pub async fn selected_team_pages(h: &Harness) {
+    let writer = h.store.team_store().unwrap();
+    let reader = h.second.team_store().unwrap();
+    for (thread, root) in [("b", "a"), ("B", "z"), ("b", "A"), ("other", "c")] {
+        let mut row = team(thread, root);
+        row.active = root != "A";
+        assert!(writer.save_team(row, vec![], &quiet).await.unwrap());
+    }
+    let ids = ["B".into(), "b".into(), "unused".into()];
+    let first = reader.teams_by_thread(&ids, None, 2).await.unwrap();
+    assert_eq!(first.len(), 2);
+    assert_eq!(first[0].root, "z");
+    assert_eq!(first[1].root, "A");
+    assert!(!first[1].active);
+    let after = Some((&first[1].thread, first[1].root.as_str()));
+    let last = reader.teams_by_thread(&ids, after, 2).await.unwrap();
+    assert_eq!(last.len(), 1);
+    assert_eq!(last[0].root, "a");
+    assert_eq!(last[0].thread, ids[1]);
+    assert!(
+        reader
+            .teams_by_thread(&ids, None, 0)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        reader
+            .teams_by_thread(&[], None, 1)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
 pub async fn question_sequence_fences_the_snapshot(h: &Harness) {
     use stonetread_core::TeamMessage;
     let teams = h.store.team_store().unwrap();

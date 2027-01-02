@@ -58,6 +58,19 @@ impl TeamStore for Waking {
         Box::pin(async move { self.team_backend()?.teams_by_root(roots).await })
     }
 
+    fn teams_by_thread<'a>(
+        &'a self,
+        threads: &'a [ThreadId],
+        after: Option<(&'a ThreadId, &'a str)>,
+        limit: u32,
+    ) -> StoreFuture<'a, Vec<TeamRecord>> {
+        Box::pin(async move {
+            self.team_backend()?
+                .teams_by_thread(threads, after, limit)
+                .await
+        })
+    }
+
     fn teams<'a>(
         &'a self,
         thread: Option<&'a ThreadId>,
@@ -171,7 +184,7 @@ impl Store for Waking {
     }
 
     stonetread_core::forward_store_methods!((inner);
-        run_state, sweeps, observers, grants, thread_admin, reads, progress_rows, public_messages, recheck_questions,
+        run_state, sweeps, observers, grants, thread_admin, reads, progress_rows, public_messages, message_tails, recheck_questions,
         maintenance, event_pages, run_event_range
     );
 

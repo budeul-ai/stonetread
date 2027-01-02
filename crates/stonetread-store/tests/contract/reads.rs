@@ -76,6 +76,51 @@ pub async fn rd1_messages_come_in_seq_order_by_their_filters(h: &Harness) {
     assert_eq!(call.arguments, r#"{"to":"team@example.com"}"#);
 }
 
+/// Preserve source positions for hidden turns. Standalone journals are never conversations.
+pub async fn rd1_tails_match_exact_scope_and_last_source_position(h: &Harness) {
+    let mut private = new_run("shared", "shared", AGENT, Some(KIM));
+    private.scope = stonetread_core::ExecutionScope::standalone(&private.run_id);
+    private.messages.push(said("note", "standalone"));
+    h.store.request_run(private, &quiet).await.unwrap();
+    for (room, message) in [
+        ("shared", said("note", "visible")),
+        ("target", said("note", "private").for_agent(AGENT)),
+        ("hidden", said("note", "hidden").visible(false)),
+    ] {
+        let mut run = new_run(room, "run", AGENT, Some(KIM));
+        run.messages = vec![said("older", "older"), message];
+        h.store.request_run(run, &quiet).await.unwrap();
+    }
+    let keys = ["target", "shared", "missing", "hidden", "shared"].map(ThreadId::from);
+    let rows = h.second.message_tails(&keys).await.unwrap();
+    assert!(rows.iter().map(|r| &r.thread).eq(keys.iter()));
+    assert_eq!(
+        rows.iter().map(|r| r.head).collect::<Vec<_>>(),
+        [2, 2, 0, 2, 2]
+    );
+    assert_eq!(rows[1].message.as_ref().unwrap().content, "visible");
+    assert_eq!(rows[1], rows[4]);
+    for n in [0, 2, 3] {
+        assert!(rows[n].message.is_none());
+    }
+    assert_eq!(
+        h.store
+            .message_tails(&[ThreadId::from(" shared")])
+            .await
+            .unwrap_err()
+            .code(),
+        ErrorCode::InvalidId
+    );
+    assert_eq!(
+        h.store
+            .message_tails(&vec![keys[0].clone(); 101])
+            .await
+            .unwrap_err()
+            .code(),
+        ErrorCode::InvalidArgument
+    );
+}
+
 /// Both built-in stores implement the exact-key hint before applying a page limit.
 pub async fn rd1_public_id_seeks_within_one_scope_and_preserves_projection(h: &Harness) {
     assert!(h.store.supports_public_id_hint());

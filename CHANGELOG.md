@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.4
+
+- Read up to 100 authorized conversations at once with Rust `Runtime::tasks_by_thread` and `Runtime::latest_message_pages`. Results follow the input order. Check application permissions before and after reads. See the [circulation desk example](examples/handbook/src/bin/circulation-inbox.rs).
+- `RunProgress::has_task_launch` reports whether the verified request chain recorded a launch. The destination and requester still need verification before loading any task.
+- Avoid repeated deadline checks against storage while a task is paused for a decision. No schema migration is required.
+
 ## 0.5.3
 
 - Rust callers can use `RunHandle::admitted_input()` to recognize a single newly stored public message in a conversation when its author matches the requester. Replayed and absorbed submissions expose no new input. See the [ticket example](examples/deskhand/examples/ticket_admission.rs).

@@ -1367,6 +1367,17 @@ impl Store for MysqlStore {
         })
     }
 
+    fn message_tails<'a>(
+        &'a self,
+        threads: &'a [stonetread_core::ThreadId],
+    ) -> StoreFuture<'a, Vec<stonetread_core::store::MessageTail>> {
+        Box::pin(async move {
+            crate::checks::message_tails(threads)?;
+            self.retry(|| Box::pin(reads::message_tails(self, threads)))
+                .await
+        })
+    }
+
     fn public_messages<'a>(
         &'a self,
         keys: &'a [(stonetread_core::ThreadId, stonetread_core::MessageId)],
