@@ -593,8 +593,9 @@ impl Engine {
         request: TaskRequest,
         source: Option<(&BackgroundRequest, u32)>,
     ) -> Result<(TaskHandle, bool)> {
+        let inner = &self.inner;
         let check = source
-            .filter(|_| self.inner.collaborators.background.is_some())
+            .filter(|_| inner.collaborators.background.is_some())
             .map(|(call, _)| (call, request.clone()));
         let TaskRequest {
             ref thread,
@@ -605,27 +606,21 @@ impl Engine {
         } = request;
         let origin = source.map(|(call, attempt)| (&call.origin.run, attempt));
         let (request_id, instruction, question) = input.parts(by, &options)?;
-        if (options.reuse_thread_grants || options.reuse_resource_grants)
-            && !self.inner.store.supports_delegated_approvals()
-        {
-            return Err(invalid("store does not support delegated approvals"));
-        }
-        options.validate(question, check.is_some())?;
-        self.inner.open()?;
+        options.validate(question, check.is_some(), &*inner.store)?;
+        inner.open()?;
         thread.validate()?;
         agent.validate()?;
         by.validate()?;
         stonetread_core::MessageId::from(request_id).validate()?;
-        let limits = &self.inner.settings.limits;
-        let policy = self
-            .inner
+        let limits = &inner.settings.limits;
+        let policy = inner
             .collaborators
             .resolve(thread, &agent, by, origin.is_none(), limits.hook_timeout)
             .await?
             .ok_or_else(|| invalid("enable collaboration on the team lead"))?;
-        self.inner.open()?;
+        inner.open()?;
         let root = root_key(thread, request_id);
-        let now = now_ms(&self.inner).await?;
+        let now = now_ms(inner).await?;
         let duration = options
             .task_timeout
             .or(limits.operation_timeout)
@@ -636,9 +631,9 @@ impl Engine {
         job.view.request_id = Some(request_id.to_owned());
         job.view.agent_instance.clone_from(&options.agent_instance);
         job.deadline_cap = options.task_timeout.map(|_| deadline);
-        team.delegated_approvals = self.inner.delegated_approvals && !options.refuse_questions;
+        team.delegated_approvals = inner.delegated_approvals && !options.refuse_questions;
         team.options = options;
-        for (name, _) in &self.inner.task_observers {
+        for (name, _) in &inner.task_observers {
             team.observers
                 .insert(name.clone(), observer::Attempt::new());
         }
@@ -655,12 +650,12 @@ impl Engine {
         let mut replayed = false;
         for attempt in 0..64 {
             let mut candidate = team.clone();
-            conversation::capture(&self.inner, thread, &agent, &mut candidate, question).await?;
+            conversation::capture(inner, thread, &agent, &mut candidate, question).await?;
             if let Some((call, approved)) = &check {
                 call.recheck(self, approved, &candidate.policy).await?;
             }
             if save(
-                &self.inner,
+                inner,
                 record.clone(),
                 &mut candidate,
                 origin,
@@ -671,7 +666,7 @@ impl Engine {
             {
                 break;
             }
-            if let Some(prior) = storage(&self.inner)?.team(&root).await? {
+            if let Some(prior) = storage(inner)?.team(&root).await? {
                 if prior.thread != *thread {
                     return Err(invalid("unknown task"));
                 }
@@ -686,9 +681,9 @@ impl Engine {
             }
             tokio::task::yield_now().await;
         }
-        kick(&self.inner, &root);
+        kick(inner, &root);
         let handle = TaskHandle {
-            inner: self.inner.clone(),
+            inner: inner.clone(),
             thread: thread.clone(),
             id: root,
         };

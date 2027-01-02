@@ -1,6 +1,7 @@
 //! Admission spans and optional causal links between spans with independent lifetimes.
 //! Never retain an open span, parent context, trace state or baggage.
 
+use futures::FutureExt;
 use serde::{Deserialize, Serialize};
 use stonetread_core::{Error, ErrorCode, Result};
 use tracing::{Instrument, field::Empty};
@@ -84,10 +85,10 @@ pub(crate) use enabled::PendingLinks;
 /// Observe a single host submission, including validation before a run exists.
 /// Whether the store reattached an existing request is supplied by the write,
 /// never inferred from the returned run's current state or an extra read.
-pub(crate) async fn admission<T>(
+pub(crate) fn admission<T>(
     kind: &'static str,
     submit: impl Future<Output = Result<(T, bool)>>,
-) -> Result<T> {
+) -> impl Future<Output = Result<T>> {
     let span = tracing::info_span!(
         "stonetread.admission",
         stonetread.admission.kind = kind,
@@ -96,21 +97,23 @@ pub(crate) async fn admission<T>(
         otel.status_code = Empty,
         error.type = Empty,
     );
-    match submit.instrument(span.clone()).await {
-        Ok((value, replayed)) => {
-            let outcome = if replayed { "replayed" } else { "accepted" };
-            span.record("stonetread.outcome", outcome);
-            Ok(value)
-        }
-        Err(error) => {
-            let (outcome, reason) = classify(&error);
-            span.record("stonetread.admission.reason", reason);
-            span.record("error.type", reason);
-            span.record("otel.status_code", "ERROR");
-            span.record("stonetread.outcome", outcome);
-            Err(error)
-        }
-    }
+    submit
+        .instrument(span.clone())
+        .map(move |result| match result {
+            Ok((value, replayed)) => {
+                let outcome = if replayed { "replayed" } else { "accepted" };
+                span.record("stonetread.outcome", outcome);
+                Ok(value)
+            }
+            Err(error) => {
+                let (outcome, reason) = classify(&error);
+                span.record("stonetread.admission.reason", reason);
+                span.record("error.type", reason);
+                span.record("otel.status_code", "ERROR");
+                span.record("stonetread.outcome", outcome);
+                Err(error)
+            }
+        })
 }
 
 // A failed call does not prove that nothing was stored. Never export the
