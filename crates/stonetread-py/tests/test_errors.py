@@ -28,7 +28,7 @@ from stonetread import (
     _native,
     tool,
 )
-from stonetread.errors import AgentNotFoundError, AgentSetupFailedError
+from stonetread.errors import AgentNotFoundError, AgentSetupFailedError, InvalidArgumentError
 from stonetread.testing import Call, ScriptedProvider, Text
 
 
@@ -59,6 +59,18 @@ def test_every_error_code_has_its_class() -> None:
         assert getattr(stonetread.errors, cls.__name__) is cls
         assert cls.__name__.endswith("Error")
         assert cls.__name__[:-5].upper() == cls.code.replace("_", "")
+
+
+@pytest.mark.asyncio
+async def test_role_binding_rejects_retargeting() -> None:
+    async with runtime(Text("ok")) as (rt, model):
+        await ask(rt)
+        with pytest.raises(InvalidArgumentError) as rejection:
+            await rt.run("t-1", "a", agent_instance="east", messages=[Message.user("continue")])
+        assert rejection.value.code == "INVALID_ARGUMENT"
+        assert rejection.value.is_instance_binding_conflict
+        assert not InvalidArgumentError(rejection.value.message).is_instance_binding_conflict
+        assert len(model.requests) == 1
 
 
 @pytest.mark.asyncio

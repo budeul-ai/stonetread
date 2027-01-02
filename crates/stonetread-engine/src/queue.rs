@@ -44,6 +44,8 @@ pub(crate) struct RunQueue {
     /// Starts awaiting a reply, including ones whose caller has gone away. The
     /// acquisition lock excludes live callers from sweep recovery.
     uncertain_starts: Mutex<HashMap<RunRef, (u32, Instant)>>,
+    #[cfg(feature = "telemetry")]
+    pub(crate) links: crate::trace::PendingLinks,
     supervisors: TaskTracker,
 }
 
@@ -91,6 +93,8 @@ impl RunQueue {
             bodies: Mutex::new(HashMap::new()),
             acquiring: Mutex::default(),
             uncertain_starts: Mutex::default(),
+            #[cfg(feature = "telemetry")]
+            links: crate::trace::PendingLinks::default(),
             supervisors: TaskTracker::new(),
         }
     }
@@ -214,7 +218,8 @@ impl RunQueue {
 
 /// api.md `run`: stores the request (or lets a queued run take it), and starts the run here
 /// when it can start now. Returns at once (runtime.md "연결과 따로 산다").
-pub(crate) async fn request(inner: &Arc<Inner>, request: RunRequest) -> Result<RunHandle> {
+pub(crate) async fn request(inner: &Arc<Inner>, request: RunRequest) -> Result<(RunHandle, bool)> {
+    inner.open()?;
     request.validate()?;
     validate_messages(&request.messages)?;
     // Who asked: the request's, else the author of its first person's message (runtime.md
@@ -278,14 +283,23 @@ pub(crate) async fn request(inner: &Arc<Inner>, request: RunRequest) -> Result<R
     };
     let plan = |moment: &ThreadMoment| inner.translator.news(moment);
     let requested = inner.store.request_run(new, &plan).await?;
-    admitted_handle(inner, requested.run).await
+    let replayed = requested.how == stonetread_core::RequestOutcome::Existing;
+    Ok((
+        admitted_handle(inner, requested.run, replayed).await?,
+        replayed,
+    ))
 }
 
 /// Attaches to a committed reservation and starts it here when the queue permits.
 pub(crate) async fn admitted_handle(
     inner: &Arc<Inner>,
     mut record: RunRecord,
+    #[cfg_attr(not(feature = "telemetry"), allow(unused_variables))] replayed: bool,
 ) -> Result<RunHandle> {
+    #[cfg(feature = "telemetry")]
+    if !replayed && record.status == RunStatus::Queued {
+        inner.queue.links.remember(&record);
+    }
     if record.status == RunStatus::Merged {
         // The id names a request a queued run took (core R4): the handle is that run's, as the
         // first call returned it.
@@ -547,6 +561,10 @@ fn spawn_body(
     );
     if !span.is_disabled() {
         span.follows_from(tracing::Span::current().id());
+    }
+    #[cfg(feature = "telemetry")]
+    if let Some(origin) = inner.queue.links.take(&run, owned.record.created_at) {
+        origin.attach(&span);
     }
     let body = tokio::spawn(tracing::Instrument::instrument(
         async move {

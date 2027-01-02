@@ -19,6 +19,7 @@ all-features = true
 a2ui = ["stonetread-agui/a2ui"]
 # The host chooses the subscriber and exporter. OTLP is an optional HTTP transport.
 telemetry = [
+  "stonetread-engine/telemetry",
   "dep:opentelemetry",
   "dep:opentelemetry_sdk",
   "dep:tracing-opentelemetry",

@@ -29,5 +29,6 @@ uuid = { version = "1", features = ["v4"] }
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
 
 [dev-dependencies]
+opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["testing"] }
 stonetread-store = { path = "../../crates/stonetread-store", features = ["testing"] }
-stonetread = { path = "../../crates/stonetread", features = ["mcp", "testing"] }
+stonetread = { path = "../../crates/stonetread", features = ["mcp", "testing", "telemetry"] }

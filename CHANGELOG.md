@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.2
+
+- Identify a conversation instance conflict in Rust and Python without parsing a message. The error code remains `INVALID_ARGUMENT`. An unbound history cannot be reassigned.
+- Check for an exact run or the agent's first conversation binding with `Store::run_admission`. An existing run still requires the original caller and replay proof. The check reserves nothing. The store rechecks the binding at admission.
+- Observe accepted, replayed, rejected and failed submissions with `stonetread.admission`. Link background execution to scheduling and task creation without exporting request text. Pending conversation links are best effort on the local worker.
+- No schema migration is required. See the [ticket example](examples/deskhand/examples/ticket_admission.rs).
+
 ## 0.5.1
 
 - Read exact public messages, selected task families and run progress in batches. Watch one task with the same file access checks as a conversation subscription.

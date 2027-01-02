@@ -24,6 +24,7 @@ pub use time::UtcDateTime;
 /// `public_messages` is a separate, opt-in group. Forward it only when
 /// the inner store already applies every projection of [`Store::messages`](crate::Store::messages).
 /// Otherwise the default uses the wrapper's own `messages` implementation.
+/// Forward `run_admission` only if the wrapper preserves both `run` and `runs`.
 /// Enable `progress_rows` only on wrappers that preserve `run` and `questions` access.
 /// To expose only run-body queries, forward `run_records, run_history, grant_lookup`.
 /// [`Store::team_store`](crate::Store::team_store),
@@ -61,6 +62,11 @@ macro_rules! forward_store_methods {
                 &'a self,
                 keys: &'a [($crate::ThreadId, $crate::MessageId)],
             ) -> $crate::StoreFuture<'a, Vec<Option<$crate::StoredMessage>>>;
+        );
+    };
+    (@group $receiver:tt run_admission) => {
+        $crate::forward_store_methods!(@methods $receiver;
+            fn run_admission<'a>(&'a self, run: &'a $crate::RunRef, agent: &'a $crate::AgentKey) -> $crate::StoreFuture<'a, $crate::store::RunAdmission>;
         );
     };
     (@group $receiver:tt run_records) => {

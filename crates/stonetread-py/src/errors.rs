@@ -23,9 +23,11 @@ pub(crate) fn instance<'py>(py: Python<'py>, error: &Error) -> PyResult<Bound<'p
             .getattr("from_code")
             .map(Bound::unbind)
     })?;
-    from_code
-        .bind(py)
-        .call1((error.code().as_str(), error.message()))
+    from_code.bind(py).call1((
+        error.code().as_str(),
+        error.message(),
+        error.is_instance_binding_conflict(),
+    ))
 }
 
 /// A Rust error raised in Python as the class of its code.

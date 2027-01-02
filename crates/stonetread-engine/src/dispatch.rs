@@ -40,7 +40,7 @@ impl Engine {
             .record_dispatch(thread, message, plan, &events)
             .await?;
         if let Some(run) = receipt.queued {
-            queue::admitted_handle(&self.inner, run).await?;
+            queue::admitted_handle(&self.inner, run, receipt.replayed).await?;
         }
         Ok(DispatchHandle {
             engine: self.clone(),

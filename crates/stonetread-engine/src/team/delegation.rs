@@ -67,6 +67,11 @@ pub(crate) async fn configuration(
     if run.request.skills != selected {
         return Err(invalid("task skill selection changed"));
     }
+    // Reuse this authenticated revision on each attempt, including takeover.
+    #[cfg(feature = "telemetry")]
+    if let Some(trace) = job.trace {
+        trace.attach(&tracing::Span::current());
+    }
     let origin = team.call_origin(&link.thread, &link.task)?;
     let mut latest = job.latest_deadline();
     let mut parent = &job.view.parent_id;

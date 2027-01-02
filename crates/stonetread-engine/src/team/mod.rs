@@ -585,6 +585,14 @@ impl Engine {
         request: TaskRequest,
         source: Option<(&BackgroundRequest, u32)>,
     ) -> Result<TaskHandle> {
+        crate::trace::admission("task", self.admit_task(request, source)).await
+    }
+
+    async fn admit_task(
+        &self,
+        request: TaskRequest,
+        source: Option<(&BackgroundRequest, u32)>,
+    ) -> Result<(TaskHandle, bool)> {
         let check = source
             .filter(|_| self.inner.collaborators.background.is_some())
             .map(|(call, _)| (call, request.clone()));
@@ -644,6 +652,7 @@ impl Engine {
             active: true,
             state: serde_json::Value::Null,
         };
+        let mut replayed = false;
         for attempt in 0..64 {
             let mut candidate = team.clone();
             conversation::capture(&self.inner, thread, &agent, &mut candidate, question).await?;
@@ -667,6 +676,7 @@ impl Engine {
                     return Err(invalid("unknown task"));
                 }
                 conversation::verify_replay(&decode(&prior)?, &team, &root)?;
+                replayed = true;
                 break;
             }
             if question.is_none() || attempt == 63 {
@@ -677,11 +687,12 @@ impl Engine {
             tokio::task::yield_now().await;
         }
         kick(&self.inner, &root);
-        Ok(TaskHandle {
+        let handle = TaskHandle {
             inner: self.inner.clone(),
             thread: thread.clone(),
             id: root,
-        })
+        };
+        Ok((handle, replayed))
     }
     /// Read only the original reservation. A lookup cannot create a team,
     /// wake its scheduler, or re-run admission against a different registry.

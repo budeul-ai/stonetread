@@ -79,15 +79,22 @@ impl std::fmt::Debug for ToolInvocationSnapshot {
 impl Engine {
     /// Atomically admit or reattach to one host request.
     pub async fn invoke_tool(&self, request: ToolInvocation) -> Result<RunHandle> {
-        self.inner.open()?;
-        request.validate()?;
-        let plan = |moment: &ThreadMoment| self.inner.translator.news(moment);
-        let admitted = self
-            .inner
-            .store
-            .request_tool_invocation(request, &plan)
-            .await?;
-        queue::admitted_handle(&self.inner, admitted.run).await
+        crate::trace::admission("tool_invocation", async {
+            self.inner.open()?;
+            request.validate()?;
+            let plan = |moment: &ThreadMoment| self.inner.translator.news(moment);
+            let admitted = self
+                .inner
+                .store
+                .request_tool_invocation(request, &plan)
+                .await?;
+            let replayed = admitted.how == stonetread_core::RequestOutcome::Existing;
+            Ok((
+                queue::admitted_handle(&self.inner, admitted.run, replayed).await?,
+                replayed,
+            ))
+        })
+        .await
     }
 
     /// Only an invocation receipt can open this view. Ordinary runs and

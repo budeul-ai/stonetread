@@ -281,6 +281,29 @@ impl ThreadActivity {
     }
 }
 
+/// A read-only check before a host publishes an input in another channel.
+/// This is neither authorization nor a reservation. The actual request validates
+/// its replay proof and binding again while holding the scope lock.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunAdmission {
+    /// The exact run ID already exists, even if it belongs to another agent.
+    Existing {
+        /// The agent on that run.
+        agent: AgentKey,
+        /// The original requester.
+        requested_by: Option<Author>,
+    },
+    /// The run ID is new. This agent has prior history in this conversation.
+    First {
+        /// Who requested the first run for this agent.
+        requested_by: Option<Author>,
+        /// Its immutable binding. An unbound history must stay unbound.
+        agent_instance: Option<crate::AgentInstanceId>,
+    },
+    /// Neither an exact run nor a binding was found.
+    Vacant,
+}
+
 /// A run (`st_runs`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct RunRecord {
@@ -2801,6 +2824,56 @@ pub trait Store: Send + Sync + 'static {
 
     /// A run, or `None`.
     fn run<'a>(&'a self, run: &'a RunRef) -> StoreFuture<'a, Option<RunRecord>>;
+
+    /// Check the exact run first, then the first run of this agent in this
+    /// conversation. Standalone operations never borrow a conversation binding.
+    /// A caller must verify the requester, input and live access before replay.
+    /// Archived and deleted conversations fail with their respective K5 errors.
+    /// The default uses the store's own filtered reads and may observe races.
+    fn run_admission<'a>(
+        &'a self,
+        run: &'a RunRef,
+        agent: &'a AgentKey,
+    ) -> StoreFuture<'a, RunAdmission> {
+        Box::pin(async move {
+            agent.validate()?;
+            if run.scope.conversation_id().is_some()
+                && let Some(thread) = self.thread(&run.scope).await?
+            {
+                if thread.deleted_at.is_some() {
+                    return Err(Error::new(
+                        crate::ErrorCode::ThreadDeleted,
+                        "thread is deleted",
+                    ));
+                }
+                if thread.archived_at.is_some() {
+                    return Err(Error::new(
+                        crate::ErrorCode::ThreadArchived,
+                        "thread is archived",
+                    ));
+                }
+            }
+            if let Some(existing) = self.run(run).await? {
+                return Ok(RunAdmission::Existing {
+                    agent: existing.agent,
+                    requested_by: existing.requested_by,
+                });
+            }
+            if run.scope.conversation_id().is_some()
+                && let Some(first) = self
+                    .runs(&RunQuery::new(&run.scope).agent(agent).limit(1))
+                    .await?
+                    .into_iter()
+                    .next()
+            {
+                return Ok(RunAdmission::First {
+                    requested_by: first.requested_by,
+                    agent_instance: first.request.agent_instance,
+                });
+            }
+            Ok(RunAdmission::Vacant)
+        })
+    }
 
     /// Read exact, distinct scopes and run IDs, together with their blocking
     /// questions. Missing runs are omitted. Never settles or creates a run.

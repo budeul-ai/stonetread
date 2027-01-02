@@ -142,7 +142,7 @@ async fn assigned(tx: &mut Tx, run: &RunRecord) -> Res<bool> {
 async fn insert(tx: &mut Tx, record: &Record) -> Res<RunRecord> {
     let run = record.reservation(tx.now);
     if assigned(tx, &run).await? {
-        return Err(Error::invalid_argument("dispatch requires an unassigned agent key").into());
+        return Err(Error::instance_binding_conflict().into());
     }
     tx.insert_run(&run, RunLinks::default()).await?;
     sqlx::query("INSERT INTO st_dispatches (scope_id, message_key, data) VALUES (?, ?, ?)")

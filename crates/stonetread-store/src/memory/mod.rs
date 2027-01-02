@@ -27,6 +27,7 @@ use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use stonetread_core::store::RunAdmission;
 use stonetread_core::{
     AgentKey, Author, CancelOutcome, CancelTarget, ClockOffset, CompactionRecord, EventBatch,
     EventDraft, EventPlan, EventRange, ExecutionScope, ExpiredQuestion, Fence, Fenced, Grant,
@@ -1000,6 +1001,38 @@ impl Store for MemoryStore {
         Box::pin(async move {
             scope.validate()?;
             self.with(|world, now| stop::purge_thread(world, now, scope, max_rows))
+        })
+    }
+
+    fn run_admission<'a>(
+        &'a self,
+        run: &'a RunRef,
+        agent: &'a AgentKey,
+    ) -> StoreFuture<'a, RunAdmission> {
+        Box::pin(async move {
+            crate::checks::run(run)?;
+            agent.validate()?;
+            self.with(|world, _| {
+                request::refuse_closed(world, &run.scope)?;
+                let Some(scope) = world.scopes.get(&run.scope) else {
+                    return Ok(RunAdmission::Vacant);
+                };
+                if let Some(row) = scope.rows.run(&run.run_id) {
+                    return Ok(RunAdmission::Existing {
+                        agent: row.agent.clone(),
+                        requested_by: row.requested_by.clone(),
+                    });
+                }
+                if run.scope.conversation_id().is_some()
+                    && let Some(row) = scope.rows.runs.iter().find(|row| &row.run.agent == agent)
+                {
+                    return Ok(RunAdmission::First {
+                        requested_by: row.run.requested_by.clone(),
+                        agent_instance: row.run.request.agent_instance.clone(),
+                    });
+                }
+                Ok(RunAdmission::Vacant)
+            })
         })
     }
 

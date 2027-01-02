@@ -33,6 +33,7 @@ use std::time::Duration;
 
 use sqlx::mysql::{MySqlConnectOptions, MySqlPool, MySqlPoolOptions};
 use sqlx::{AssertSqlSafe, ConnectOptions, Executor};
+use stonetread_core::store::RunAdmission;
 use stonetread_core::{
     AgentKey, Author, CancelOutcome, CancelTarget, ClockOffset, CompactionRecord, Error,
     EventBatch, EventDraft, EventPlan, EventRange, ExecutionScope, ExpiredQuestion, Fence, Fenced,
@@ -1261,6 +1262,19 @@ impl Store for MysqlStore {
         Box::pin(async move {
             scope.validate()?;
             self.retry(|| Box::pin(stop::purge_thread(self, scope, max_rows)))
+                .await
+        })
+    }
+
+    fn run_admission<'a>(
+        &'a self,
+        run: &'a RunRef,
+        agent: &'a AgentKey,
+    ) -> StoreFuture<'a, RunAdmission> {
+        Box::pin(async move {
+            crate::checks::run(run)?;
+            agent.validate()?;
+            self.retry(|| Box::pin(reads::run_admission(self, run, agent)))
                 .await
         })
     }

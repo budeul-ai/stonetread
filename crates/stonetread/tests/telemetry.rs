@@ -150,7 +150,12 @@ async fn a_background_run_links_to_admission_without_holding_the_request_open() 
             .iter()
             .find(|s| s.name == "stonetread.schedule")
             .unwrap();
-        assert_eq!(schedule.parent_span_id, request.span_context.span_id());
+        let origin = spans
+            .iter()
+            .find(|s| s.name == "stonetread.admission")
+            .unwrap();
+        assert_eq!(origin.parent_span_id, request.span_context.span_id());
+        assert_eq!(schedule.parent_span_id, origin.span_context.span_id());
         assert!(spans.iter().all(|s| s.name != "stonetread.run"));
         schedule.span_context.clone()
     };
@@ -359,6 +364,8 @@ async fn sends_otlp_protobuf_to_the_configured_http_path_on_shutdown() -> anyhow
     for field in [
         "meeting-service",
         "trace-meeting",
+        "stonetread.admission",
+        "stonetread.admission.kind",
         "stonetread.run",
         "stonetread.model",
         "stonetread.tool",
@@ -419,6 +426,11 @@ async fn tracing_cost() -> anyhow::Result<()> {
             let spans = collector.0.lock().unwrap();
             let runs = spans.iter().filter(|s| s.name == "stonetread.run").count();
             assert_eq!(runs, if enabled { 200 } else { 0 });
+            let admissions = spans
+                .iter()
+                .filter(|s| s.name == "stonetread.admission")
+                .count();
+            assert_eq!(admissions, runs);
             println!(
                 "round={round} enabled={enabled} spans={} elapsed200_us={elapsed}",
                 spans.len()

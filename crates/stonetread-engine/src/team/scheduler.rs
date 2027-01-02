@@ -539,7 +539,9 @@ pub(super) async fn reconcile(inner: &Arc<Inner>, root: &str, background: bool) 
             // A stale admission can leave our copy unchanged while a task is still queued.
             continue;
         }
-        if serde_json::to_value(&team).map_err(|e| Error::store(e.to_string()))? == row.state {
+        let state = serde_json::to_value(&team).map_err(|e| Error::store(e.to_string()))?;
+        if state == row.state {
+            drop(state);
             if background
                 && !inner.task_observers.is_empty()
                 && !super::observer::waiting(inner, &row, &team).await
@@ -555,14 +557,23 @@ pub(super) async fn reconcile(inner: &Arc<Inner>, root: &str, background: bool) 
             return Ok(());
         }
         // Completing a large wait can take more space than the individual
-        // completions. Fail explicitly instead of retrying the same write forever.
-        if stonetread_core::limits::check_json(
-            "team state",
-            &serde_json::to_value(&team).map_err(|err| Error::store(err.to_string()))?,
-        )
-        .is_err()
-        {
-            team.storage_failure(root);
+        // completions. Discard optional links first, then fail a genuine overrun.
+        let oversized = stonetread_core::limits::check_json("team state", &state).is_err();
+        drop(state);
+        if oversized {
+            let mut removed = false;
+            for job in team.jobs.values_mut() {
+                removed |= job.trace.take().is_some();
+            }
+            if !removed
+                || stonetread_core::limits::check_json(
+                    "team state",
+                    &serde_json::to_value(&team).map_err(|err| Error::store(err.to_string()))?,
+                )
+                .is_err()
+            {
+                team.storage_failure(root);
+            }
         }
         if inner
             .health
